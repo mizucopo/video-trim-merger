@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <title>Video Trim Merger</title>
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="app-header">
+        <h1>Video Trim Merger</h1>
+        <button id="choose-folder" class="primary" type="button">フォルダを選択</button>
+        <div class="folder-info" id="folder-info" hidden>
+          <strong id="folder-name"></strong>
+          <small>サブフォルダを含む</small>
+        </div>
+      </header>
+
+      <div class="app-content">
+        <div class="workspace">
+          <section class="panel library" aria-labelledby="library-heading">
+            <header class="panel-heading"><h2 id="library-heading">動画一覧</h2></header>
+            <div class="library-body">
+              <p class="empty" id="library-empty">
+                フォルダを選択すると、ここに動画が表示されます。
+              </p>
+              <ul id="clips" class="clip-list" aria-label="動画一覧"></ul>
+            </div>
+            <footer class="library-actions">
+              <button id="scan-caps" class="primary" type="button" disabled>
+                選択した動画をスキャン
+              </button>
+            </footer>
+          </section>
+
+          <section class="panel preview" aria-labelledby="preview-heading">
+            <header class="panel-heading">
+              <h2 id="preview-heading">プレビュー</h2>
+              <span id="preview-name"></span>
+            </header>
+            <div class="player-screen">
+              <video id="player" preload="metadata" playsinline aria-label="動画プレビュー"></video>
+              <p class="empty" id="preview-empty">動画を選ぶとプレビューできます。</p>
+            </div>
+            <div id="transport" class="transport" aria-label="再生コントロール">
+              <button id="play" class="play" type="button" aria-label="再生" title="再生">▶</button>
+              <output id="position" class="timestamp" aria-live="off">00:00:00.00</output>
+              <input
+                id="seek"
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                value="0"
+                aria-label="再生位置"
+              />
+              <output id="duration" class="timestamp" aria-live="off">00:00:00.00</output>
+              <select id="speed" aria-label="再生速度" title="再生速度">
+                <option value="1">1.0×</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2.0×</option>
+              </select>
+              <button id="back" type="button" aria-label="10秒戻る">−10秒</button>
+              <button id="forward" type="button" aria-label="10秒進む">+10秒</button>
+              <input
+                id="volume"
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                value="1"
+                aria-label="音量"
+                title="音量"
+              />
+            </div>
+          </section>
+
+          <section class="panel editor" aria-labelledby="editor-heading">
+            <header class="panel-heading">
+              <h2 id="editor-heading">除外区間</h2>
+              <span id="editor-note"></span>
+            </header>
+            <div class="timeline-body">
+              <div id="ruler" class="ruler" aria-hidden="true"></div>
+              <div id="timeline" class="timeline" aria-label="除外区間のタイムライン">
+                <div id="frames" class="frames" aria-hidden="true"></div>
+                <div id="ranges" class="ranges"></div>
+                <div id="playhead" class="playhead" aria-hidden="true" hidden></div>
+              </div>
+              <div class="editor-actions">
+                <select id="range-picker" aria-label="除外区間を選択" hidden></select>
+                <div class="range-controls" id="range-controls" hidden>
+                  <span id="range-kind" class="range-kind"></span>
+                  <label
+                    >開始
+                    <input
+                      id="range-start"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      inputmode="decimal"
+                      aria-label="開始秒"
+                    /><span>秒</span></label
+                  >
+                  <label
+                    >終了
+                    <input
+                      id="range-end"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      inputmode="decimal"
+                      aria-label="終了秒"
+                    /><span>秒</span></label
+                  >
+                  <button id="remove-range" type="button">取り消す</button>
+                  <input
+                    id="range-reason"
+                    type="text"
+                    maxlength="120"
+                    placeholder="除外理由（任意）"
+                    aria-label="手動除外の理由"
+                    hidden
+                  />
+                </div>
+                <div class="main-actions">
+                  <button id="add-range" type="button" disabled>区間を追加</button>
+                  <button id="apply-edits" class="primary" type="button" disabled>
+                    除外を適用
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <section class="panel ordering" aria-labelledby="order-heading">
+          <header class="panel-heading">
+            <h2 id="order-heading">結合順</h2>
+            <span id="reorder-hint" hidden>ドラッグ、または ⌥ + ← / → で並べ替え</span>
+          </header>
+          <p class="empty" id="order-empty">結合する動画にチェックを入れてください。</p>
+          <ol id="order" class="order-list" aria-label="結合順"></ol>
+        </section>
+      </div>
+
+      <footer class="app-footer">
+        <label class="output-name" for="output-name"
+          >出力ファイル名
+          <input
+            id="output-name"
+            type="text"
+            value="merged.mp4"
+            autocomplete="off"
+            spellcheck="false"
+        /></label>
+        <span class="apply-state" id="apply-state">除外未適用</span>
+        <button id="export" class="primary" type="button" disabled>名前を付けて保存…</button>
+        <p id="status" class="status" role="status" aria-live="polite" hidden></p>
+      </footer>
+    </main>
+
+    <dialog id="save-dialog" aria-labelledby="save-heading">
+      <form id="save-form">
+        <h2 id="save-heading">名前を付けて保存</h2>
+        <label class="dialog-field" for="save-name">出力ファイル名</label>
+        <input id="save-name" type="text" required autocomplete="off" spellcheck="false" />
+        <label class="dialog-field" for="save-directory">保存先</label>
+        <div class="dialog-row">
+          <output id="save-directory"></output>
+          <button id="choose-destination" type="button">変更…</button>
+        </div>
+        <p id="save-error" class="error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button id="cancel-save" type="button">キャンセル</button>
+          <button id="submit-save" class="primary" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="confirm-dialog" aria-labelledby="confirm-heading">
+      <form method="dialog">
+        <h2 id="confirm-heading"></h2>
+        <p id="confirm-message"></p>
+        <ul id="confirm-changes"></ul>
+        <div class="dialog-actions">
+          <button value="cancel" autofocus>キャンセル</button>
+          <button id="confirm-action" class="primary" value="confirm"></button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="result-dialog" aria-labelledby="result-heading">
+      <form method="dialog">
+        <h2 id="result-heading">書き出し完了</h2>
+        <p id="result-path" class="path"></p>
+        <details>
+          <summary>編集記録</summary>
+          <pre id="record"></pre>
+        </details>
+        <div class="dialog-actions"><button class="primary" autofocus>閉じる</button></div>
+      </form>
+    </dialog>
+  </body>
+</html>

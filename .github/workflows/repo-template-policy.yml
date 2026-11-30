@@ -1,0 +1,73 @@
+name: Repository Template Policy
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  repo-template-policy:
+    if: github.event.pull_request.state == 'open' && github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      POLICY_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      POLICY_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      POLICY_PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Require immutable PR event inputs
+        shell: bash
+        run: |
+          if ! [[ "$POLICY_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$POLICY_HEAD_SHA" =~ ^[0-9a-f]{40}$ &&
+                  "$POLICY_PR_NUMBER" =~ ^[1-9][0-9]*$ && "$GITHUB_SHA" == "$POLICY_BASE_SHA" ]]; then
+            echo "::error::GitHub did not provide matching base and PR event inputs."
+            exit 1
+          fi
+      - name: Check out trusted base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.POLICY_BASE_SHA }}
+          path: trusted-base
+          persist-credentials: false
+      - name: Fetch proposed merge objects without checking them out
+        shell: bash
+        env:
+          POLICY_READ_TOKEN: ${{ github.token }}
+        run: |
+          # Scope the read-only authentication header to this one subprocess.
+          authorization=$(printf 'x-access-token:%s' "$POLICY_READ_TOKEN" | base64 | tr -d '\n')
+          env -u POLICY_READ_TOKEN GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $authorization" \
+            git -C trusted-base fetch --no-tags --no-recurse-submodules --depth=2 origin \
+              "+refs/pull/$POLICY_PR_NUMBER/merge:refs/template-policy/candidate"
+      - name: Check out canonical template history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mizucopo/repo-template
+          ref: main
+          fetch-depth: 0
+          path: canonical-template
+          persist-credentials: false
+      - name: Set up policy runtime
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install Copier
+        run: python -m pip install copier==9.17.1
+      - name: Check policy on committed files
+        shell: bash
+        run: |
+          candidate=$(git -C trusted-base rev-parse --verify 'refs/template-policy/candidate^{commit}')
+          if [[ "$(git -C trusted-base rev-parse HEAD)" != "$POLICY_BASE_SHA" ||
+                "$(git -C trusted-base show -s --format='%P' "$candidate")" != "$POLICY_BASE_SHA $POLICY_HEAD_SHA" ]]; then
+            echo "::error::The proposed merge does not match this event; update or reopen the PR."
+            exit 1
+          fi
+          if ! git -C trusted-base cat-file -e 'HEAD:.github/scripts/check-template-policy.py'; then
+            echo "::error::Bootstrap and review the policy on the target base branch before relying on this check."
+            exit 1
+          fi
+          python -I trusted-base/.github/scripts/check-template-policy.py \
+            --base trusted-base --head trusted-base --head-commit "$candidate" --template canonical-template
