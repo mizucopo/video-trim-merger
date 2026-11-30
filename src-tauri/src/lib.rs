@@ -295,7 +295,7 @@ async fn prepare_export(
             .ok_or("入力フォルダを選択してください。")?;
         let plan = state.plan.as_ref().ok_or("先に除外を適用してください。")?;
         plan.verify()?;
-        let destination = Destination::new(&directory, &name, &source.root, &source.clips, plan)?;
+        let destination = Destination::new(&directory, &name, &source.clips, plan)?;
         let encode = render::needs_encoding(plan)
             .map(|reason| Encode::new(plan, reason))
             .transpose()?;

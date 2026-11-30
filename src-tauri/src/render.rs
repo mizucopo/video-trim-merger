@@ -159,7 +159,26 @@ fn display_size(clip: &Clip) -> Result<(u32, u32), String> {
     }
 }
 
-fn color_options(clip: &Clip) -> Result<(String, bool), String> {
+struct ColorConversion {
+    rgb_range: Option<String>,
+    filter: String,
+    assumptions: bool,
+}
+
+impl ColorConversion {
+    fn filters(&self, width: u32, height: u32) -> String {
+        let mut scale = format!("scale={width}:{height}");
+        if let Some(range) = &self.rgb_range {
+            // Convert RGB to the matrix and range declared to the colorspace filter.
+            scale.push_str(&format!(
+                ":in_range={range}:out_color_matrix=bt709:out_range=tv,format=yuv444p"
+            ));
+        }
+        format!("{scale},setsar=1,{}", self.filter)
+    }
+}
+
+fn color_options(clip: &Clip) -> Result<ColorConversion, String> {
     let video = clip.video();
     let mut assumptions = false;
     let mut value = |key: &str, supported: &[&str], default: &str| match video[key].as_str() {
@@ -173,10 +192,22 @@ fn color_options(clip: &Clip) -> Result<(String, bool), String> {
             clip.name
         )),
     };
+    let pixel = video["pix_fmt"].as_str().unwrap_or_default();
+    if pixel.starts_with("yuva")
+        || pixel.starts_with("gbrap")
+        || ["rgba", "bgra", "argb", "abgr"]
+            .iter()
+            .any(|prefix| pixel.starts_with(prefix))
+    {
+        return Err(format!("{} の透明度を維持できません。", clip.name));
+    }
+    let rgb_pixel = ["rgb", "bgr", "gbr", "0rgb", "0bgr", "x2rgb", "x2bgr"]
+        .iter()
+        .any(|prefix| pixel.starts_with(prefix));
     let space = value(
         "color_space",
         &["bt709", "smpte170m", "bt470bg", "smpte240m", "gbr"],
-        "bt709",
+        if rgb_pixel { "gbr" } else { "bt709" },
     )?;
     let primary = value(
         "color_primaries",
@@ -202,22 +233,25 @@ fn color_options(clip: &Clip) -> Result<(String, bool), String> {
         ],
         "bt709",
     )?;
-    let pixel = video["pix_fmt"].as_str().unwrap_or_default();
-    if pixel.starts_with("yuva") || pixel.contains("rgba") || pixel.contains("gbrap") {
-        return Err(format!("{} の透明度を維持できません。", clip.name));
-    }
     let default_range = if pixel.starts_with("yuvj") || space == "gbr" {
         "pc"
     } else {
         "tv"
     };
     let range = value("color_range", &["tv", "pc"], default_range)?;
-    Ok((
-        format!(
-            "colorspace=all=bt709:range=tv:format=yuv420p:ispace={space}:iprimaries={primary}:itrc={transfer}:irange={range}"
+    let rgb = space == "gbr";
+    let (space, input_range) = if rgb {
+        ("bt709", "tv")
+    } else {
+        (&*space, &*range)
+    };
+    Ok(ColorConversion {
+        filter: format!(
+            "colorspace=all=bt709:range=tv:format=yuv420p:ispace={space}:iprimaries={primary}:itrc={transfer}:irange={input_range}"
         ),
+        rgb_range: rgb.then_some(range),
         assumptions,
-    ))
+    })
 }
 
 impl Encode {
@@ -268,7 +302,7 @@ impl Encode {
             if display_size(clip)?.0 == 0 || clip.height == 0 {
                 return Err(format!("{} の解像度を取得できません。", clip.name));
             }
-            if color_options(clip)?.1 {
+            if color_options(clip)?.assumptions {
                 assumptions.push(clip.relative_path.as_str());
             }
         }
@@ -599,9 +633,9 @@ fn encode_part(
     let abs_start = clip.video_start() + span.start;
     let abs_end = clip.video_start() + span.end;
     let fps = format!("{}/{}", settings.fps.0, settings.fps.1);
-    let (color, _) = color_options(clip)?;
+    let color = color_options(clip)?.filters(w, h);
     let video = format!(
-        "[0:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,scale={w}:{h},setsar=1,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2[v]",
+        "[0:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2[v]",
         clip.video_index(),
         settings.width,
         settings.height,
@@ -917,6 +951,7 @@ fn verify_join_clock(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::destination::Destination;
 
     fn fixture(path: &Path, video_filter: &str, size: &str, date: &str) {
         media::run(
@@ -948,6 +983,33 @@ mod tests {
                 .arg(path),
         )
         .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn external_destination_must_be_a_verified_previous_output() {
+        let input = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let original = input.path().join("original.mp4");
+        fixture(&original, "", "160x90", "2025-11-19T12:00:00Z");
+        let external = destination.path().join("external.mp4");
+        fs::copy(&original, &external).unwrap();
+        let (clips, warnings) = media::discover(input.path()).unwrap();
+        let edits = serde_json::from_value(serde_json::json!([
+            { "id": clips[0].id, "exclusions": [] },
+        ]))
+        .unwrap();
+        let plan = Plan::new(&clips, edits, &warnings).unwrap();
+        assert!(Destination::new(destination.path(), "external.mp4", &clips, &plan).is_err());
+
+        let stage = tempfile::tempdir().unwrap();
+        let output = copy(&plan, stage.path()).unwrap();
+        fs::copy(output.path, &external).unwrap();
+        assert!(
+            Destination::new(destination.path(), "external.mp4", &clips, &plan)
+                .unwrap()
+                .overwrites()
+        );
     }
 
     #[test]
@@ -1071,6 +1133,52 @@ mod tests {
         let video = &probe.streams[0];
         assert_eq!(video["color_transfer"], "smpte2084");
         assert_eq!(rotation(video).unwrap(), 90);
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn converts_rgb_to_bt709_without_misinterpreting_the_channels() {
+        let input = tempfile::tempdir().unwrap();
+        let source = input.path().join("red.mp4");
+        media::run(
+            output_command()
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=160x90:r=25:d=1,format=rgb24",
+                    "-c:v",
+                    "libx264rgb",
+                    "-qp",
+                    "0",
+                ])
+                .arg(&source),
+        )
+        .unwrap();
+        let (clips, warnings) = media::discover(input.path()).unwrap();
+        let edits = serde_json::from_value(serde_json::json!([
+            { "id": clips[0].id, "exclusions": [] },
+        ]))
+        .unwrap();
+        let plan = Plan::new(&clips, edits, &warnings).unwrap();
+        let settings = Encode::new(&plan, "変換テスト".into()).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let output = encode(&plan, stage.path(), &settings).unwrap();
+        let pixels = media::run(output_command().arg("-i").arg(output.path).args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-",
+        ]))
+        .unwrap();
+        let y_size = 160 * 90;
+        for (actual, expected) in [pixels[0], pixels[y_size], pixels[y_size * 5 / 4]]
+            .into_iter()
+            .zip([63, 102, 240])
+        {
+            assert!(actual.abs_diff(expected) <= 3, "{actual} != {expected}");
+        }
     }
 
     #[test]

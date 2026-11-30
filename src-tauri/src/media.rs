@@ -447,6 +447,7 @@ fn capture_value(text: &str) -> Option<Capture> {
         (date.date_naive(), date.to_rfc3339(), date.naive_utc())
     } else if let Ok(date) = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f"))
+        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y:%m:%d %H:%M:%S%.f"))
     {
         (
             date.date(),
@@ -869,6 +870,18 @@ mod tests {
         assert_eq!(capture.day.to_string(), "2026-11-19");
         assert_eq!(capture.order.to_string(), "2026-11-18 15:10:00");
         assert_eq!(capture.text, "2026-11-19T00:10:00+09:00");
+    }
+
+    #[test]
+    fn exif_capture_metadata_takes_precedence_over_container_creation() {
+        let probe: Probe = serde_json::from_value(json!({
+            "format": {"tags": {"creation_time": "2026-11-30T12:00:00Z"}},
+            "streams": [{"tags": {"DateTimeOriginal": "2026:11:19 21:43:00"}}]
+        }))
+        .unwrap();
+        let capture = capture_date(&probe, &probe.streams[0]).unwrap();
+        assert_eq!(capture.day.to_string(), "2026-11-19");
+        assert_eq!(capture.text, "2026-11-19T21:43:00");
     }
 
     #[test]

@@ -43,7 +43,6 @@ impl Destination {
     pub(crate) fn new(
         folder: &Path,
         name: &str,
-        input: &Path,
         source: &[Clip],
         plan: &Plan,
     ) -> Result<Self, String> {
@@ -68,21 +67,22 @@ impl Destination {
             {
                 return Err("結合に使う元動画と同じ保存先は選べません。".into());
             }
-            let known_source = source.iter().any(|clip| clip.identity.same_file(identity));
-            if folder.starts_with(input) || known_source {
-                let previous_output = media::probe(&path)
-                    .ok()
-                    .and_then(|probe| edit_record(&probe.format))
-                    .is_some();
-                if !previous_output {
-                    return Err("元動画を保護するため、この保存先は選べません。".into());
-                }
-                identity.verify(&path).map_err(|error| error.to_string())?;
-                // A hard-linked alias of a source is never an overwrite target.
-                if known_source && !source.iter().any(|clip| clip.path == path) {
-                    return Err("元動画と同じファイルを指す保存先は選べません。".into());
-                }
+            // A hard-linked alias of a source is never an overwrite target.
+            if source.iter().any(|clip| clip.identity.same_file(identity))
+                && !source.iter().any(|clip| clip.path == path)
+            {
+                return Err("元動画と同じファイルを指す保存先は選べません。".into());
             }
+            let previous_output = media::probe(&path)
+                .ok()
+                .and_then(|probe| edit_record(&probe.format))
+                .is_some();
+            if !previous_output {
+                return Err(
+                    "本アプリの書き出し結果と確認できない既存ファイルは上書きできません。".into(),
+                );
+            }
+            identity.verify(&path).map_err(|error| error.to_string())?;
         }
         Ok(Self {
             path,
