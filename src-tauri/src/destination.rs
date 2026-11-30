@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
@@ -48,8 +48,7 @@ impl Destination {
         plan: &Plan,
     ) -> Result<Self, String> {
         let filename = Path::new(name);
-        if filename.components().count() != 1
-            || !matches!(filename.components().next(), Some(Component::Normal(part)) if part == name)
+        if !filename.file_name().is_some_and(|part| part == name)
             || !filename
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))

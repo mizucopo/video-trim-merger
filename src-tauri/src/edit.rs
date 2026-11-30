@@ -109,8 +109,9 @@ impl Plan {
         Ok(Self {
             date: plan
                 .iter()
-                .filter_map(|edit| edit.clip.capture_day.clone())
-                .min(),
+                .filter_map(|edit| edit.clip.capture_day.as_deref())
+                .min()
+                .map(str::to_owned),
             duration,
             edits: plan,
             unselected: source
