@@ -1,0 +1,950 @@
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import {
+  addRange,
+  formatTime,
+  moveClip,
+  outputName,
+  resizeRange,
+  type Clip,
+  type Exclusion,
+  type Range,
+} from "./lib/edits";
+
+type Folder = { root: string; clips: Clip[]; warnings: string[] };
+type Scan = { clips: { id: number; ranges: Range[]; error?: string | null }[] };
+type Applied = { root: string; suggestedName: string; duration: number };
+type Reencode = { reason: string; changes: string[] };
+type ExportPlan = { path: string; overwrite: boolean; reencode: Reencode | null };
+type ExportResult = {
+  path: string;
+  record: string;
+  retry?: Reencode | null;
+};
+type DraggedRange = { index: number; edge: "start" | "end"; pointerId: number };
+
+function element<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  id: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.querySelector<HTMLElementTagNameMap[K]>(`${tag}#${id}`);
+  if (!node) throw new Error(`Missing ${tag}#${id}`);
+  return node;
+}
+
+const ui = {
+  chooseFolder: element("button", "choose-folder"),
+  folderInfo: element("div", "folder-info"),
+  folderName: element("strong", "folder-name"),
+  libraryEmpty: element("p", "library-empty"),
+  clips: element("ul", "clips"),
+  scan: element("button", "scan-caps"),
+  previewName: element("span", "preview-name"),
+  player: element("video", "player"),
+  previewEmpty: element("p", "preview-empty"),
+  play: element("button", "play"),
+  position: element("output", "position"),
+  seek: element("input", "seek"),
+  duration: element("output", "duration"),
+  speed: element("select", "speed"),
+  back: element("button", "back"),
+  forward: element("button", "forward"),
+  volume: element("input", "volume"),
+  editorNote: element("span", "editor-note"),
+  ruler: element("div", "ruler"),
+  timeline: element("div", "timeline"),
+  frames: element("div", "frames"),
+  ranges: element("div", "ranges"),
+  rangePicker: element("select", "range-picker"),
+  playhead: element("div", "playhead"),
+  rangeControls: element("div", "range-controls"),
+  rangeKind: element("span", "range-kind"),
+  rangeStart: element("input", "range-start"),
+  rangeEnd: element("input", "range-end"),
+  rangeReason: element("input", "range-reason"),
+  removeRange: element("button", "remove-range"),
+  addRange: element("button", "add-range"),
+  apply: element("button", "apply-edits"),
+  reorderHint: element("span", "reorder-hint"),
+  orderEmpty: element("p", "order-empty"),
+  order: element("ol", "order"),
+  outputName: element("input", "output-name"),
+  applyState: element("span", "apply-state"),
+  export: element("button", "export"),
+  status: element("p", "status"),
+  save: element("dialog", "save-dialog"),
+  saveForm: element("form", "save-form"),
+  saveName: element("input", "save-name"),
+  saveDirectory: element("output", "save-directory"),
+  chooseDestination: element("button", "choose-destination"),
+  saveError: element("p", "save-error"),
+  cancelSave: element("button", "cancel-save"),
+  submitSave: element("button", "submit-save"),
+  confirm: element("dialog", "confirm-dialog"),
+  confirmHeading: element("h2", "confirm-heading"),
+  confirmMessage: element("p", "confirm-message"),
+  confirmChanges: element("ul", "confirm-changes"),
+  confirmAction: element("button", "confirm-action"),
+  result: element("dialog", "result-dialog"),
+  resultPath: element("p", "result-path"),
+  record: element("pre", "record"),
+};
+
+let folder: Folder | null = null;
+let clips = new Map<number, Clip>();
+let order: number[] = [];
+let manuallyOrdered = false;
+let activeId: number | null = null;
+let activeRange = -1;
+let draggedClip: number | null = null;
+let draggedRange: DraggedRange | null = null;
+let exclusions = new Map<number, Exclusion[]>();
+let applied: Applied | null = null;
+let customName = false;
+let destination = "";
+let saveNameEdited = false;
+let busy = false;
+let folderVersion = 0;
+let previewVersion = 0;
+let proxy = false;
+let wantedTime = 0;
+let resumePlayer = false;
+let mediaReady = false;
+let thumbnailLoading = false;
+const thumbnails = new Map<string, string | null>();
+const thumbnailQueue = new Map<string, { id: number; time: number }>();
+
+function activeClip(): Clip | undefined {
+  return activeId === null ? undefined : clips.get(activeId);
+}
+
+function rangesFor(id: number): Exclusion[] {
+  return exclusions.get(id) ?? [];
+}
+
+function activeExclusions(): Exclusion[] {
+  return activeId !== null && order.includes(activeId) ? rangesFor(activeId) : [];
+}
+
+function selectedClips(): Clip[] {
+  return order.flatMap((id) => clips.get(id) ?? []);
+}
+
+function status(message = "", error = false): void {
+  ui.status.textContent = message;
+  ui.status.hidden = message === "";
+  ui.status.classList.toggle("error", error);
+}
+
+function saveError(message = ""): void {
+  ui.saveError.textContent = message;
+  ui.saveError.hidden = message === "";
+}
+
+function setBusy(value: boolean): void {
+  busy = value;
+  renderButtons();
+  if (!busy) void queueThumbnail();
+}
+
+async function run(
+  message: string,
+  operation: () => Promise<void>,
+  onError = status,
+): Promise<void> {
+  if (busy) return;
+  if (message) status(message);
+  setBusy(true);
+  try {
+    await operation();
+  } catch (error) {
+    onError(String(error), true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+function invalidate(updateName = false): void {
+  applied = null;
+  if (updateName && !customName) ui.outputName.value = outputName(selectedClips());
+  renderButtons();
+}
+
+function renderButtons(): void {
+  const selected = activeId !== null && order.includes(activeId);
+  ui.chooseFolder.disabled = busy;
+  ui.scan.disabled = busy || order.length === 0;
+  ui.scan.textContent = order.length
+    ? `選択した${order.length}本をスキャン`
+    : "選択した動画をスキャン";
+  ui.addRange.disabled = busy || !selected;
+  ui.apply.disabled = busy || order.length === 0;
+  ui.export.disabled = busy || applied === null;
+  ui.outputName.disabled = busy;
+  ui.rangeStart.disabled = busy;
+  ui.rangeEnd.disabled = busy;
+  ui.rangePicker.disabled = busy;
+  ui.rangeReason.disabled = busy;
+  ui.removeRange.disabled = busy;
+  ui.chooseDestination.disabled = busy;
+  ui.cancelSave.disabled = busy;
+  ui.submitSave.disabled = busy;
+  ui.saveName.disabled = busy;
+  for (const checkbox of ui.clips.querySelectorAll("input")) checkbox.disabled = busy;
+  if (applied) ui.applyState.textContent = `除外適用済み · ${formatTime(applied.duration, true)}`;
+  else ui.applyState.textContent = "除外未適用";
+  ui.applyState.classList.toggle("applied", applied !== null);
+}
+
+const thumbnailObserver = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting || !(entry.target instanceof HTMLImageElement)) continue;
+    const key = entry.target.dataset.thumbnail;
+    if (key !== undefined && !thumbnails.has(key)) {
+      thumbnailQueue.set(key, {
+        id: Number(entry.target.dataset.clip),
+        time: Number(entry.target.dataset.time),
+      });
+    }
+    thumbnailObserver.unobserve(entry.target);
+  }
+  void queueThumbnail();
+});
+
+async function queueThumbnail(): Promise<void> {
+  if (busy || thumbnailLoading) return;
+  const entry = thumbnailQueue.entries().next().value;
+  if (!entry) return;
+  const [key, request] = entry;
+  thumbnailQueue.delete(key);
+  if (!document.querySelector(`img[data-thumbnail="${key}"]`)) {
+    void queueThumbnail();
+    return;
+  }
+  const version = folderVersion;
+  thumbnailLoading = true;
+  let image: string | null = null;
+  try {
+    image = convertFileSrc(await invoke<string>("thumbnail", request));
+  } catch {
+    // A thumbnail failure does not prevent editing or exporting the clip.
+  } finally {
+    if (version === folderVersion) {
+      thumbnails.set(key, image);
+      if (image) {
+        for (const target of document.querySelectorAll<HTMLImageElement>(
+          `img[data-thumbnail="${key}"]`,
+        ))
+          target.src = image;
+      }
+    }
+    thumbnailLoading = false;
+    void queueThumbnail();
+  }
+}
+
+function thumbnail(clip: Clip, time = Math.min(clip.duration / 3, 1)): HTMLImageElement {
+  const image = document.createElement("img");
+  const key = `${clip.id}-${time.toFixed(3)}`;
+  image.alt = "";
+  image.className = "thumbnail";
+  image.dataset.thumbnail = key;
+  image.dataset.clip = String(clip.id);
+  image.dataset.time = String(time);
+  image.draggable = false;
+  const cached = thumbnails.get(key);
+  if (cached) image.src = cached;
+  else if (cached === undefined) thumbnailObserver.observe(image);
+  return image;
+}
+
+function clearThumbnails(container: HTMLElement): void {
+  for (const image of container.querySelectorAll("img")) thumbnailObserver.unobserve(image);
+  container.replaceChildren();
+}
+
+function clipDetails(clip: Clip, full: boolean): HTMLElement {
+  const info = document.createElement("span");
+  info.className = "clip-info";
+  const title = document.createElement("strong");
+  title.textContent = clip.name;
+  const dates = document.createElement("small");
+  dates.textContent = `${clip.captureDay ?? "撮影日不明"}　${formatTime(clip.duration)}`;
+  if (clip.capturedAt) dates.title = clip.capturedAt;
+  info.append(title, dates);
+  if (full) {
+    const details = document.createElement("small");
+    details.textContent = `${clip.width} × ${clip.height}`;
+    info.append(details);
+    if (clip.relativePath !== clip.name) {
+      const relativePath = document.createElement("small");
+      relativePath.textContent = clip.relativePath;
+      info.append(relativePath);
+    }
+  }
+  return info;
+}
+
+function renderLibrary(): void {
+  ui.libraryEmpty.hidden = clips.size > 0;
+  ui.libraryEmpty.textContent = folder
+    ? "このフォルダに対応する動画はありません。"
+    : "フォルダを選択すると、ここに動画が表示されます。";
+  clearThumbnails(ui.clips);
+  for (const clip of clips.values()) {
+    const row = document.createElement("li");
+    row.className = "clip-row";
+    row.classList.toggle("current", clip.id === activeId);
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = order.includes(clip.id);
+    check.disabled = busy;
+    check.setAttribute("aria-label", `${clip.relativePath} を結合対象にする`);
+    check.addEventListener("change", () => {
+      order = check.checked ? [...order, clip.id] : order.filter((id) => id !== clip.id);
+      if (!manuallyOrdered) order = [...clips.keys()].filter((id) => order.includes(id));
+      if (order.length === 0) manuallyOrdered = false;
+      invalidate(true);
+      renderOrder();
+      if (check.checked && (activeId === null || !order.includes(activeId))) {
+        selectClip(clip.id);
+      } else if (clip.id === activeId) {
+        activeRange = -1;
+        renderRuler(clip);
+        renderRanges();
+      }
+    });
+    const select = document.createElement("button");
+    select.type = "button";
+    select.className = "clip-target";
+    select.title = clip.relativePath;
+    select.dataset.clip = String(clip.id);
+    select.setAttribute("aria-current", clip.id === activeId ? "true" : "false");
+    select.append(thumbnail(clip), clipDetails(clip, true));
+    select.addEventListener("click", () => {
+      if (!busy) selectClip(clip.id);
+    });
+    row.append(check, select);
+    ui.clips.append(row);
+  }
+}
+
+function reorder(from: number, to: number): void {
+  if (busy || from === to) return;
+  order = moveClip(order, from, to);
+  manuallyOrdered = true;
+  invalidate();
+  renderOrder();
+  ui.order.querySelector<HTMLElement>(`[data-clip="${from}"]`)?.focus();
+}
+
+function renderOrder(): void {
+  ui.orderEmpty.hidden = order.length > 0;
+  ui.reorderHint.hidden = order.length < 2;
+  clearThumbnails(ui.order);
+  for (const [index, clip] of selectedClips().entries()) {
+    const card = document.createElement("li");
+    card.className = "order-card";
+    card.dataset.clip = String(clip.id);
+    card.tabIndex = 0;
+    card.draggable = true;
+    card.title = clip.relativePath;
+    card.setAttribute("aria-current", clip.id === activeId ? "true" : "false");
+    const number = document.createElement("span");
+    number.className = "order-number";
+    number.textContent = String(index + 1);
+    card.append(number, thumbnail(clip), clipDetails(clip, false));
+    card.addEventListener("click", () => {
+      if (!busy) selectClip(clip.id);
+    });
+    card.addEventListener("keydown", (event) => {
+      if (busy) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        selectClip(clip.id);
+      }
+      if (!event.altKey) return;
+      const target =
+        event.key === "ArrowLeft"
+          ? order[index - 1]
+          : event.key === "ArrowRight"
+            ? order[index + 1]
+            : undefined;
+      if (target !== undefined) {
+        event.preventDefault();
+        reorder(clip.id, target);
+      }
+    });
+    card.addEventListener("dragstart", (event) => {
+      if (busy || !event.dataTransfer) {
+        event.preventDefault();
+        return;
+      }
+      draggedClip = clip.id;
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", String(clip.id));
+      card.classList.add("dragging");
+    });
+    card.addEventListener("dragover", (event) => {
+      if (!busy && draggedClip !== null && draggedClip !== clip.id) {
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        card.classList.add("drop-target");
+      }
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("drop-target"));
+    card.addEventListener("drop", (event) => {
+      event.preventDefault();
+      card.classList.remove("drop-target");
+      if (draggedClip !== null) reorder(draggedClip, clip.id);
+      draggedClip = null;
+    });
+    card.addEventListener("dragend", () => {
+      draggedClip = null;
+      card.classList.remove("dragging");
+    });
+    ui.order.append(card);
+  }
+}
+
+function percent(time: number, duration: number): string {
+  return `${duration > 0 ? (100 * time) / duration : 0}%`;
+}
+
+function renderRuler(clip: Clip | undefined): void {
+  ui.ruler.replaceChildren();
+  clearThumbnails(ui.frames);
+  if (!clip) return;
+  const divisions = 8;
+  for (let i = 0; i <= divisions; i++) {
+    const tick = document.createElement("span");
+    tick.textContent = formatTime((i * clip.duration) / divisions);
+    ui.ruler.append(tick);
+    if (i < divisions && order.includes(clip.id))
+      ui.frames.append(thumbnail(clip, ((i + 0.5) * clip.duration) / divisions));
+  }
+}
+
+function kindLabel(kind: Exclusion["kind"]): string {
+  return kind === "cap" ? "キャップ候補" : "手動追加";
+}
+
+function rangeStyle(node: HTMLElement, range: Range, duration: number): void {
+  node.style.left = percent(range.start, duration);
+  node.style.width = percent(range.end - range.start, duration);
+  node.classList.toggle("narrow", (range.end - range.start) / duration < 0.11);
+}
+
+function renderRanges(): void {
+  ui.ranges.replaceChildren();
+  const clip = activeClip();
+  const ranges = activeExclusions();
+  ui.rangePicker.hidden = ranges.length === 0;
+  const placeholder = new Option("除外区間を選択", "");
+  placeholder.disabled = true;
+  ui.rangePicker.replaceChildren(
+    placeholder,
+    ...ranges.map((range, index) => new Option(rangeTitle(range), String(index))),
+  );
+  ui.rangePicker.value = activeRange < 0 ? "" : String(activeRange);
+  ui.editorNote.textContent =
+    clip && !order.includes(clip.id) ? "この動画を結合対象にすると編集できます。" : "";
+  for (const [index, range] of ranges.entries()) {
+    if (!clip) break;
+    const item = document.createElement("div");
+    item.className = `exclusion ${range.kind}`;
+    item.classList.toggle("selected", index === activeRange);
+    item.dataset.range = String(index);
+    rangeStyle(item, range, clip.duration);
+    const button = document.createElement("button");
+    button.type = "button";
+    const label = kindLabel(range.kind);
+    button.title = rangeTitle(range);
+    button.setAttribute("aria-label", button.title);
+    button.setAttribute("aria-pressed", index === activeRange ? "true" : "false");
+    const name = document.createElement("span");
+    name.textContent = label;
+    button.append(name);
+    button.addEventListener("click", () => {
+      if (busy) return;
+      activeRange = index;
+      seekTo(range.start);
+      renderRanges();
+      ui.ranges
+        .querySelector<HTMLButtonElement>(`[data-range="${index}"] button`)
+        ?.focus({ preventScroll: true });
+    });
+    item.append(button);
+    for (const edge of ["start", "end"] as const) {
+      const handle = document.createElement("span");
+      handle.className = `handle ${edge}`;
+      handle.setAttribute("aria-hidden", "true");
+      handle.addEventListener("pointerdown", (event) => {
+        if (busy || event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        ui.timeline.setPointerCapture(event.pointerId);
+        draggedRange = { index, edge, pointerId: event.pointerId };
+      });
+      item.append(handle);
+    }
+    ui.ranges.append(item);
+  }
+  renderRangeInputs();
+}
+
+function renderRangeInputs(): void {
+  const range = activeExclusions()[activeRange];
+  ui.rangeControls.hidden = range === undefined;
+  if (!range) return;
+  ui.rangeKind.textContent = kindLabel(range.kind);
+  ui.rangeKind.className = `range-kind ${range.kind}`;
+  ui.rangeStart.value = String(Number(range.start.toFixed(3)));
+  ui.rangeEnd.value = String(Number(range.end.toFixed(3)));
+  ui.rangeReason.hidden = range.kind !== "manual";
+  ui.rangeReason.value = range.reason ?? "";
+}
+
+function rangeTitle(range: Exclusion): string {
+  return `${kindLabel(range.kind)} ${formatTime(range.start, true)} – ${formatTime(range.end, true)}`;
+}
+
+function editRange(index: number, edge: "start" | "end", time: number): Exclusion | undefined {
+  const clip = activeClip();
+  const range = activeExclusions()[index];
+  if (!clip || !range) return undefined;
+  const resized = resizeRange(range, edge, time, clip.duration);
+  if (resized.start !== range.start || resized.end !== range.end) {
+    Object.assign(range, resized);
+    invalidate();
+  }
+  return range;
+}
+
+function timelineTime(clientX: number, duration: number): number {
+  const bounds = ui.timeline.getBoundingClientRect();
+  return Math.max(0, Math.min(1, (clientX - bounds.left) / bounds.width)) * duration;
+}
+
+ui.timeline.addEventListener("pointermove", (event) => {
+  const clip = activeClip();
+  if (!draggedRange || draggedRange.pointerId !== event.pointerId || !clip || busy) return;
+  const { index, edge } = draggedRange;
+  const range = editRange(index, edge, timelineTime(event.clientX, clip.duration));
+  const node = ui.ranges.querySelector<HTMLElement>(`[data-range="${index}"]`);
+  if (range && node) {
+    rangeStyle(node, range, clip.duration);
+    renderRangeInputs();
+  }
+});
+
+function endRangeDrag(event: PointerEvent): void {
+  if (draggedRange?.pointerId !== event.pointerId) return;
+  const range = activeExclusions()[draggedRange.index];
+  if (range) seekTo(range[draggedRange.edge]);
+  draggedRange = null;
+  renderRanges();
+}
+
+ui.timeline.addEventListener("pointerup", endRangeDrag);
+ui.timeline.addEventListener("lostpointercapture", endRangeDrag);
+ui.timeline.addEventListener("pointerdown", (event) => {
+  const clip = activeClip();
+  if (
+    !clip ||
+    busy ||
+    event.button !== 0 ||
+    !(event.target instanceof Element) ||
+    event.target.closest(".exclusion")
+  )
+    return;
+  seekTo(timelineTime(event.clientX, clip.duration));
+});
+
+function renderTransport(): void {
+  const clip = activeClip();
+  const playing = !ui.player.paused && !ui.player.ended;
+  ui.play.textContent = playing ? "❚❚" : "▶";
+  ui.play.title = playing ? "一時停止" : "再生";
+  ui.play.setAttribute("aria-label", ui.play.title);
+  ui.seek.max = String(clip?.duration ?? 1);
+  ui.duration.value = formatTime(clip?.duration ?? 0, true);
+  for (const input of [ui.play, ui.seek, ui.back, ui.forward, ui.volume])
+    input.disabled = !mediaReady;
+  ui.speed.disabled = !clip;
+  renderPosition();
+}
+
+function renderPosition(): void {
+  const clip = activeClip();
+  const current = currentTime();
+  ui.seek.value = String(current);
+  ui.position.value = formatTime(current, true);
+  ui.playhead.hidden = !clip;
+  ui.playhead.style.left = percent(Math.min(current, clip?.duration ?? 0), clip?.duration ?? 0);
+}
+
+function currentTime(): number {
+  const clip = activeClip();
+  return clip && mediaReady
+    ? Math.max(0, Math.min(clip.duration, ui.player.currentTime - (clip.previewOffset ?? 0)))
+    : wantedTime;
+}
+
+function seekTo(time: number): void {
+  const clip = activeClip();
+  if (!clip) return;
+  wantedTime = Math.max(0, Math.min(clip.duration, time));
+  if (mediaReady) {
+    const offset = clip.previewOffset ?? 0;
+    ui.player.currentTime = Math.min(
+      ui.player.duration || clip.duration + offset,
+      wantedTime + offset,
+    );
+  }
+  renderPosition();
+}
+
+function previewMessage(message: string): void {
+  ui.previewEmpty.textContent = message;
+  ui.previewEmpty.hidden = !message;
+}
+
+async function loadPreview(clip: Clip, version: number): Promise<void> {
+  previewMessage(proxy ? "再生用のプレビューを準備しています…" : "プレビューを読み込んでいます…");
+  try {
+    const path = await invoke<string>("preview_path", { id: clip.id, proxy });
+    if (version === previewVersion) ui.player.src = convertFileSrc(path);
+  } catch (error) {
+    if (version === previewVersion) previewMessage(`プレビューを読み込めません。${String(error)}`);
+  }
+}
+
+function selectClip(id: number | null, reload = false): void {
+  if (id === activeId && !reload) return;
+  activeId = id;
+  activeRange = -1;
+  previewVersion++;
+  proxy = false;
+  wantedTime = 0;
+  resumePlayer = false;
+  mediaReady = false;
+  ui.player.pause();
+  ui.player.removeAttribute("src");
+  ui.player.load();
+  const clip = activeClip();
+  ui.previewName.textContent = clip?.relativePath ?? "";
+  for (const select of ui.clips.querySelectorAll<HTMLButtonElement>("button[data-clip]")) {
+    const isCurrent = Number(select.dataset.clip) === id;
+    select.setAttribute("aria-current", String(isCurrent));
+    select.parentElement?.classList.toggle("current", isCurrent);
+  }
+  for (const card of ui.order.querySelectorAll<HTMLElement>("[data-clip]"))
+    card.setAttribute("aria-current", String(Number(card.dataset.clip) === id));
+  renderRuler(clip);
+  renderRanges();
+  renderTransport();
+  renderButtons();
+  if (clip) void loadPreview(clip, previewVersion);
+  else previewMessage("動画を選ぶとプレビューできます。");
+}
+
+ui.player.addEventListener("loadedmetadata", () => {
+  mediaReady = true;
+  previewMessage("");
+  ui.player.playbackRate = Number(ui.speed.value);
+  ui.player.volume = ui.volume.valueAsNumber;
+  seekTo(wantedTime);
+  if (resumePlayer) void ui.player.play().catch((error: unknown) => status(String(error), true));
+  renderTransport();
+});
+ui.player.addEventListener("error", () => {
+  const clip = activeClip();
+  if (!clip || !ui.player.hasAttribute("src")) return;
+  if (mediaReady) {
+    wantedTime = currentTime();
+    resumePlayer = !ui.player.paused;
+  }
+  mediaReady = false;
+  renderTransport();
+  if (proxy) {
+    previewMessage("この動画をプレビューできません。");
+    return;
+  }
+  proxy = true;
+  void loadPreview(clip, previewVersion);
+});
+ui.player.addEventListener("timeupdate", () => {
+  const clip = activeClip();
+  if (clip && mediaReady && !ui.player.paused && currentTime() >= clip.duration) ui.player.pause();
+  renderPosition();
+});
+for (const event of ["play", "pause", "ended"]) ui.player.addEventListener(event, renderTransport);
+ui.player.addEventListener("click", () => ui.play.click());
+ui.play.addEventListener("click", () => {
+  if (ui.player.paused) {
+    if (ui.player.ended || currentTime() >= (activeClip()?.duration ?? 0)) seekTo(0);
+    void ui.player.play().catch((error: unknown) => status(String(error), true));
+  } else ui.player.pause();
+});
+ui.seek.addEventListener("input", () => seekTo(ui.seek.valueAsNumber));
+ui.speed.addEventListener("change", () => {
+  ui.player.playbackRate = Number(ui.speed.value);
+});
+ui.back.addEventListener("click", () => seekTo(currentTime() - 10));
+ui.forward.addEventListener("click", () => seekTo(currentTime() + 10));
+ui.volume.addEventListener("input", () => {
+  ui.player.volume = ui.volume.valueAsNumber;
+});
+
+ui.chooseFolder.addEventListener("click", () => {
+  void run("動画一覧を読み込んでいます…", async () => {
+    const next = await invoke<Folder | null>("open_folder");
+    if (!next) {
+      status();
+      return;
+    }
+    folder = next;
+    folderVersion++;
+    thumbnailObserver.disconnect();
+    thumbnails.clear();
+    thumbnailQueue.clear();
+    clips = new Map(next.clips.map((clip) => [clip.id, clip]));
+    order = [];
+    manuallyOrdered = false;
+    exclusions = new Map();
+    customName = false;
+    invalidate(true);
+    ui.folderInfo.hidden = false;
+    ui.folderName.textContent = next.root.split("/").filter(Boolean).at(-1) ?? next.root;
+    ui.folderName.title = next.root;
+    renderLibrary();
+    renderOrder();
+    selectClip(next.clips[0]?.id ?? null, true);
+    status(next.warnings.join("\n"), next.warnings.length > 0);
+  });
+});
+
+ui.scan.addEventListener("click", () => {
+  void run("レンズキャップ区間をスキャンしています…", async () => {
+    invalidate();
+    const scan = await invoke<Scan>("scan_caps", { ids: order });
+    let count = 0;
+    const errors: string[] = [];
+    for (const outcome of scan.clips) {
+      if (outcome.error) {
+        const clip = clips.get(outcome.id);
+        errors.push(`${clip?.relativePath ?? outcome.id}　${outcome.error}`);
+        continue;
+      }
+      const existing = rangesFor(outcome.id).filter((range) => range.kind === "manual");
+      exclusions.set(outcome.id, [
+        ...outcome.ranges.map((range): Exclusion => ({ ...range, kind: "cap" })),
+        ...existing,
+      ]);
+      count += outcome.ranges.length;
+    }
+    activeRange = -1;
+    renderRanges();
+    status([`${count}件のキャップ候補を検出しました。`, ...errors].join("\n"), errors.length > 0);
+  });
+});
+
+ui.addRange.addEventListener("click", () => {
+  const clip = activeClip();
+  if (!clip || !order.includes(clip.id)) return;
+  const next = [
+    ...activeExclusions(),
+    {
+      ...addRange(currentTime(), clip.duration),
+      kind: "manual",
+    } satisfies Exclusion,
+  ];
+  exclusions.set(clip.id, next);
+  activeRange = next.length - 1;
+  invalidate();
+  renderRanges();
+  ui.rangeStart.focus({ preventScroll: true });
+});
+ui.rangePicker.addEventListener("change", () => {
+  const index = Number(ui.rangePicker.value);
+  const range = activeExclusions()[index];
+  if (!range || busy) return;
+  activeRange = index;
+  seekTo(range.start);
+  renderRanges();
+});
+ui.rangeReason.addEventListener("input", () => {
+  const range = activeExclusions()[activeRange];
+  if (!range || range.kind !== "manual" || busy) return;
+  const reason = ui.rangeReason.value.trim();
+  if (reason) range.reason = reason;
+  else delete range.reason;
+  invalidate();
+});
+ui.removeRange.addEventListener("click", () => {
+  if (activeId === null || activeRange < 0) return;
+  exclusions.set(
+    activeId,
+    activeExclusions().filter((_, index) => index !== activeRange),
+  );
+  activeRange = -1;
+  invalidate();
+  renderRanges();
+  ui.addRange.focus({ preventScroll: true });
+});
+for (const [input, edge] of [
+  [ui.rangeStart, "start"],
+  [ui.rangeEnd, "end"],
+] as const) {
+  input.addEventListener("change", () => {
+    const resized = editRange(activeRange, edge, input.valueAsNumber);
+    if (resized) seekTo(resized[edge]);
+    renderRanges();
+  });
+}
+ui.apply.addEventListener("click", () => {
+  void run("除外区間を確認しています…", async () => {
+    invalidate();
+    const next = await invoke<Applied>("apply_edits", {
+      clips: order.map((id) => ({ id, exclusions: rangesFor(id) })),
+    });
+    applied = next;
+    if (!customName) ui.outputName.value = next.suggestedName;
+    status();
+  });
+});
+
+ui.outputName.addEventListener("input", () => {
+  customName = true;
+});
+ui.export.addEventListener("click", () => {
+  const plan = applied;
+  if (!plan) return;
+  void run("", async () => {
+    destination = plan.root;
+    const initialName = customName
+      ? ui.outputName.value
+      : await invoke<string>("suggest_name", { directory: destination });
+    if (!customName) ui.outputName.value = initialName;
+    ui.saveDirectory.value = destination;
+    ui.saveName.value = initialName;
+    saveNameEdited = customName;
+    saveError();
+    ui.save.showModal();
+  }).then(() => {
+    if (ui.save.open) {
+      ui.saveName.focus();
+      ui.saveName.select();
+    }
+  });
+});
+ui.saveName.addEventListener("input", () => {
+  saveNameEdited = true;
+});
+ui.cancelSave.addEventListener("click", () => ui.save.close());
+ui.save.addEventListener("cancel", (event) => {
+  if (busy) event.preventDefault();
+});
+ui.chooseDestination.addEventListener("click", () => {
+  void run(
+    "",
+    async () => {
+      const next = await invoke<string | null>("pick_destination", { directory: destination });
+      if (!next) return;
+      const name = saveNameEdited
+        ? ui.saveName.value
+        : await invoke<string>("suggest_name", { directory: next });
+      destination = next;
+      ui.saveDirectory.value = next;
+      ui.saveName.value = name;
+      saveError();
+    },
+    saveError,
+  );
+});
+
+function confirm(
+  title: string,
+  message: string,
+  action: string,
+  changes: string[] = [],
+): Promise<boolean> {
+  ui.confirmHeading.textContent = title;
+  ui.confirmMessage.textContent = message;
+  ui.confirmAction.textContent = action;
+  ui.confirmChanges.replaceChildren(
+    ...changes.map((change) => {
+      const row = document.createElement("li");
+      row.textContent = change;
+      return row;
+    }),
+  );
+  ui.confirmChanges.hidden = changes.length === 0;
+  ui.confirm.returnValue = "";
+  ui.confirm.showModal();
+  return new Promise((resolve) =>
+    ui.confirm.addEventListener("close", () => resolve(ui.confirm.returnValue === "confirm"), {
+      once: true,
+    }),
+  );
+}
+
+function approveReencode(reencode: Reencode): Promise<boolean> {
+  return confirm("再エンコードの確認", reencode.reason, "承認して書き出す", reencode.changes);
+}
+
+function formatRecord(record: string): string {
+  try {
+    const data: unknown = JSON.parse(record);
+    return JSON.stringify(data, null, 2);
+  } catch {
+    return record;
+  }
+}
+
+ui.saveForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveError();
+  void run(
+    "",
+    async () => {
+      if (!applied) return;
+      const name = ui.saveName.value;
+      const plan = await invoke<ExportPlan>("prepare_export", { directory: destination, name });
+      if (
+        plan.overwrite &&
+        !(await confirm("既存の出力を上書きしますか？", plan.path, "上書きする"))
+      )
+        return;
+      if (plan.reencode && !(await approveReencode(plan.reencode))) return;
+      ui.save.close();
+      ui.player.pause();
+      status("MP4を書き出して検証しています…");
+      const overwrite = plan.overwrite;
+      let result = await invoke<ExportResult>("export_video", {
+        overwrite,
+        reencode: plan.reencode !== null,
+      });
+      if (result.retry) {
+        if (!(await approveReencode(result.retry))) {
+          status("書き出しを取り消しました。");
+          return;
+        }
+        status("MP4を書き出して検証しています…");
+        result = await invoke<ExportResult>("export_video", { overwrite, reencode: true });
+      }
+      if (result.retry || !result.path) throw new Error("書き出しを完了できませんでした。");
+      status(`書き出しました。${result.path}`);
+      ui.resultPath.textContent = result.path;
+      ui.record.textContent = formatRecord(result.record);
+      ui.result.showModal();
+    },
+    (error) => {
+      if (ui.save.open) saveError(error);
+      else status(error, true);
+    },
+  );
+});
+
+renderTransport();
+renderButtons();
