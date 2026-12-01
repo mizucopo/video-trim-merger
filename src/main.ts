@@ -127,7 +127,8 @@ let activeId: number | null = null;
 let activeRange = -1;
 let draggedClip: number | null = null;
 let draggedRange: DraggedRange | null = null;
-let exclusions = new Map<number, Exclusion[]>();
+const exclusions = new Map<number, Exclusion[]>();
+const unappliedExclusions = new Set<number>();
 let appliedDuration: number | null = null;
 let busy = false;
 let folderVersion = 0;
@@ -155,6 +156,14 @@ function activeExclusions(): Exclusion[] {
 
 function selectedClips(): Clip[] {
   return order.flatMap((id) => clips.get(id) ?? []);
+}
+
+function selectedEdits(): { id: number; exclusions: Exclusion[] }[] {
+  return order.map((id) => ({ id, exclusions: rangesFor(id) }));
+}
+
+function hasUnappliedExclusions(): boolean {
+  return order.some((id) => unappliedExclusions.has(id));
 }
 
 function status(message = "", error = false): void {
@@ -223,9 +232,14 @@ async function run(message: string, operation: () => Promise<void>): Promise<voi
   }
 }
 
-function invalidate(): void {
+function clearAppliedDuration(): void {
   appliedDuration = null;
-  renderButtons();
+  if (!busy) renderButtons();
+}
+
+function markExclusionsEdited(id: number): void {
+  unappliedExclusions.add(id);
+  clearAppliedDuration();
 }
 
 function renderButtons(): void {
@@ -236,7 +250,7 @@ function renderButtons(): void {
   ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
-  ui.export.disabled = busy || appliedDuration === null;
+  ui.export.disabled = busy || order.length === 0;
   ui.rangeStart.disabled = busy;
   ui.rangeEnd.disabled = busy;
   ui.rangePicker.disabled = busy;
@@ -245,10 +259,14 @@ function renderButtons(): void {
   ui.timelineZoom.disabled = busy || !selected || maxTimelineScale() === 1;
   ui.timelineFit.disabled = ui.timelineZoom.disabled || ui.timelineZoom.valueAsNumber === 0;
   for (const checkbox of ui.clips.querySelectorAll("input")) checkbox.disabled = busy;
-  if (appliedDuration !== null)
+  const unapplied = hasUnappliedExclusions();
+  const applied =
+    !unapplied && (appliedDuration !== null || order.some((id) => rangesFor(id).length));
+  if (unapplied) ui.applyState.textContent = "除外未適用";
+  else if (appliedDuration !== null)
     ui.applyState.textContent = `除外適用済み · ${formatTime(appliedDuration, true)}`;
-  else ui.applyState.textContent = "除外未適用";
-  ui.applyState.classList.toggle("applied", appliedDuration !== null);
+  else ui.applyState.textContent = applied ? "除外適用済み" : "除外区間なし";
+  ui.applyState.classList.toggle("applied", applied);
 }
 
 const thumbnailObserver = new IntersectionObserver((entries) => {
@@ -359,7 +377,7 @@ function renderLibrary(): void {
       order = check.checked ? [...order, clip.id] : order.filter((id) => id !== clip.id);
       if (!manuallyOrdered) order = [...clips.keys()].filter((id) => order.includes(id));
       if (order.length === 0) manuallyOrdered = false;
-      invalidate();
+      clearAppliedDuration();
       renderOrder();
       if (check.checked && (activeId === null || !order.includes(activeId))) {
         selectClip(clip.id);
@@ -388,7 +406,6 @@ function reorder(from: number, to: number): void {
   if (busy || from === to) return;
   order = moveClip(order, from, to);
   manuallyOrdered = true;
-  invalidate();
   renderOrder();
   ui.order.querySelector<HTMLElement>(`[data-clip="${from}"]`)?.focus();
 }
@@ -655,7 +672,7 @@ function editRange(index: number, edge: "start" | "end", time: number): Exclusio
   const resized = resizeRange(range, edge, time, clip.duration);
   if (resized.start !== range.start || resized.end !== range.end) {
     Object.assign(range, resized);
-    invalidate();
+    markExclusionsEdited(clip.id);
   }
   return range;
 }
@@ -848,8 +865,9 @@ ui.chooseFolder.addEventListener("click", () => {
     clips = new Map(next.clips.map((clip) => [clip.id, clip]));
     order = [];
     manuallyOrdered = false;
-    exclusions = new Map();
-    invalidate();
+    exclusions.clear();
+    unappliedExclusions.clear();
+    clearAppliedDuration();
     ui.folderInfo.hidden = false;
     ui.folderName.textContent = next.name;
     ui.folderName.title = next.root;
@@ -862,7 +880,6 @@ ui.chooseFolder.addEventListener("click", () => {
 
 ui.scan.addEventListener("click", () => {
   void run("", async () => {
-    invalidate();
     status();
     const label = "レンズキャップ区間をスキャン中";
     showProgress(label);
@@ -885,12 +902,22 @@ ui.scan.addEventListener("click", () => {
         errors.push(`${clip?.relativePath ?? outcome.id}　${outcome.error}`);
         continue;
       }
-      const existing = rangesFor(outcome.id).filter((range) => range.kind === "manual");
+      count += outcome.ranges.length;
+      const existing = rangesFor(outcome.id);
+      const previousCaps = existing.filter((range) => range.kind === "cap");
+      if (
+        previousCaps.length === outcome.ranges.length &&
+        previousCaps.every(({ start, end }, index) => {
+          const range = outcome.ranges[index];
+          return range !== undefined && start === range.start && end === range.end;
+        })
+      )
+        continue;
       exclusions.set(outcome.id, [
         ...outcome.ranges.map((range): Exclusion => ({ ...range, kind: "cap" })),
-        ...existing,
+        ...existing.filter((range) => range.kind === "manual"),
       ]);
-      count += outcome.ranges.length;
+      markExclusionsEdited(outcome.id);
     }
     activeRange = -1;
     renderRanges();
@@ -912,7 +939,7 @@ ui.addRange.addEventListener("click", () => {
   exclusions.set(clip.id, next);
   activeRange = next.length - 1;
   revealTimelineTime(range.start, clip.duration);
-  invalidate();
+  markExclusionsEdited(clip.id);
   renderRanges();
   ui.rangeStart.focus({ preventScroll: true });
 });
@@ -927,12 +954,14 @@ ui.rangePicker.addEventListener("change", () => {
   renderRanges();
 });
 ui.rangeReason.addEventListener("input", () => {
+  const clip = activeClip();
   const range = activeExclusions()[activeRange];
-  if (!range || range.kind !== "manual" || busy) return;
+  if (!clip || !range || range.kind !== "manual" || busy) return;
   const reason = ui.rangeReason.value.trim();
+  if (reason === (range.reason ?? "")) return;
   if (reason) range.reason = reason;
   else delete range.reason;
-  invalidate();
+  markExclusionsEdited(clip.id);
 });
 ui.removeRange.addEventListener("click", () => {
   if (activeId === null || activeRange < 0) return;
@@ -941,7 +970,7 @@ ui.removeRange.addEventListener("click", () => {
     activeExclusions().filter((_, index) => index !== activeRange),
   );
   activeRange = -1;
-  invalidate();
+  markExclusionsEdited(activeId);
   renderRanges();
   ui.addRange.focus({ preventScroll: true });
 });
@@ -962,10 +991,9 @@ for (const [input, edge] of [
 }
 ui.apply.addEventListener("click", () => {
   void run("除外区間を確認しています…", async () => {
-    invalidate();
-    appliedDuration = await invoke<number>("apply_edits", {
-      clips: order.map((id) => ({ id, exclusions: rangesFor(id) })),
-    });
+    const edits = selectedEdits();
+    appliedDuration = await invoke<number>("apply_edits", { clips: edits });
+    for (const { id } of edits) unappliedExclusions.delete(id);
     status();
   });
 });
@@ -1056,10 +1084,11 @@ function removeMovedClips(ids: number[]): void {
   for (const id of moved) {
     clips.delete(id);
     exclusions.delete(id);
+    unappliedExclusions.delete(id);
   }
   order = order.filter((id) => !moved.has(id));
   if (!order.length) manuallyOrdered = false;
-  invalidate();
+  clearAppliedDuration();
   renderLibrary();
   renderOrder();
   if (activeId !== null && moved.has(activeId)) {
@@ -1172,9 +1201,17 @@ async function showExportResult(result: SavedExport): Promise<void> {
 }
 
 ui.export.addEventListener("click", () => {
-  if (appliedDuration === null) return;
+  if (busy || order.length === 0) return;
+  if (hasUnappliedExclusions()) {
+    ui.progress.hidden = true;
+    status(
+      "除外区間に未適用の変更があります。『除外区間を適用』を押してから保存してください",
+      true,
+    );
+    return;
+  }
   void run("保存先を選択してください。", async () => {
-    const plan = await invoke<ExportPlan | null>("prepare_export");
+    const plan = await invoke<ExportPlan | null>("prepare_export", { clips: selectedEdits() });
     if (!plan) {
       status("書き出しを取り消しました。");
       return;

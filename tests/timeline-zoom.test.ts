@@ -149,7 +149,10 @@ it("keeps viewing and editing independent on a long clip and previews each adjus
   expectPreview(6200.47, "01:43:20.47");
   expectEdges(6200.27, 6200.47);
   finishEnd();
-  expect(exportButton.disabled).toBe(true);
+  expect(exportButton.disabled).toBe(false);
+  exportButton.click();
+  expect(find("#status").textContent).toContain("除外区間に未適用の変更があります。");
+  expect(invoke.mock.calls.some(([command]) => command === "prepare_export")).toBe(false);
 
   find("#timeline-fit").click();
   expect(find<HTMLInputElement>("#timeline-zoom").valueAsNumber).toBe(0);
@@ -158,7 +161,7 @@ it("keeps viewing and editing independent on a long clip and previews each adjus
   expectPreview(6200.47, "01:43:20.47");
   expectEdges(6200.27, 6200.47);
   find("#apply-edits").click();
-  await vi.waitFor(() => expect(exportButton.disabled).toBe(false));
+  await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
   expect(invoke).toHaveBeenLastCalledWith("apply_edits", {
     clips: [{ id: 0, exclusions: [{ start: 6200.27, end: 6200.47, kind: "manual" }] }],
   });
