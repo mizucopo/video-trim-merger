@@ -167,12 +167,17 @@ impl FileIdentity {
         self.size
     }
 
-    // A rename can update ctime without changing the inode or the data.
     pub(crate) fn same_contents(&self, other: &Self) -> bool {
-        self.same_file(other)
-            && self.size == other.size
-            && self.modified == other.modified
-            && self.created == other.created
+        self.same_file_and_data(other) && self.created == other.created
+    }
+
+    pub(crate) fn same_after_rename(&self, other: &Self) -> bool {
+        // Renames can update ctime. Windows can also retain the old name's creation time.
+        self.same_file_and_data(other) && (cfg!(windows) || self.created == other.created)
+    }
+
+    fn same_file_and_data(&self, other: &Self) -> bool {
+        self.same_file(other) && self.size == other.size && self.modified == other.modified
     }
 }
 

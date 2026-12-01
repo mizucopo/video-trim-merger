@@ -184,7 +184,7 @@ impl Destination {
         })?;
         let moved = FileIdentity::read(&backup);
         let result = match &moved {
-            Ok(moved) if approved.same_contents(moved) => publish(),
+            Ok(moved) if approved.same_after_rename(moved) => publish(),
             _ => Err(RESELECT_DESTINATION.into()),
         };
         let Err(error) = result else {
@@ -209,7 +209,7 @@ fn place_exclusive(from: &Path, to: &Path, expected: &FileIdentity) -> io::Resul
     match move_exclusive(from, to) {
         Ok(()) => {
             let saved = FileIdentity::read(to)?;
-            if !expected.same_contents(&saved) {
+            if !expected.same_after_rename(&saved) {
                 return Err(io::Error::other(
                     "保存した動画が変更または置換されています。",
                 ));
@@ -301,7 +301,7 @@ fn quarantine_partial_copy(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     }
-    if FileIdentity::read(&displaced).is_ok_and(|moved| partial.same_contents(&moved)) {
+    if FileIdentity::read(&displaced).is_ok_and(|moved| partial.same_after_rename(&moved)) {
         return quarantine.close();
     }
     let recovery = quarantine.keep().join(name);
