@@ -24,6 +24,17 @@ npm run tauri dev
 
 macOS のアプリバンドルは `npm run tauri -- build --bundles app` で作成できます。
 
+### アプリアイコンの再生成
+
+原本は `src-tauri/icons/app-icon.svg` です。編集後、`npm ci` を済ませたリポジトリのルートで、Tauri のバンドル設定が参照する6ファイルを更新します。
+
+```sh
+icon_dir=$(mktemp -d)
+npm run tauri -- icon src-tauri/icons/app-icon.svg --output "$icon_dir" &&
+  cp "$icon_dir/32x32.png" "$icon_dir/128x128.png" "$icon_dir/128x128@2x.png" \
+    "$icon_dir/icon.icns" "$icon_dir/icon.ico" "$icon_dir/icon.png" src-tauri/icons/
+```
+
 ## 動画を結合する
 
 1. **フォルダを選択**して、結合に使う素材をチェックします。サブフォルダ内も対象です。撮影日時には動画内のメタデータを使い、不明な場合は「撮影日不明」と表示します。
