@@ -240,6 +240,11 @@ fn copy_exclusive(
             "配置するファイルが変更または置換されています。",
         ));
     }
+    let folder = to.parent().expect("destination has a directory");
+    // Reserve space for a private cleanup entry before copying can fill the volume.
+    let quarantine = tempfile::Builder::new()
+        .prefix(media::STAGING_PREFIX)
+        .tempdir_in(folder)?;
     // The open file is ours even if someone later changes the directory entry.
     let mut output = fs::OpenOptions::new()
         .write(true)
@@ -266,16 +271,44 @@ fn copy_exclusive(
     let Err(error) = result else {
         return result;
     };
-    if FileIdentity::from_file(&output)
-        .and_then(|identity| identity.verify(to))
-        .is_ok()
-        && let Err(cleanup) = fs::remove_file(to)
-    {
+    if let Err(cleanup) = remove_partial_copy(to, &output, quarantine) {
         return Err(io::Error::other(format!(
             "{error} コピー途中のファイルを削除できません: {cleanup}"
         )));
     }
     Err(error)
+}
+
+#[cfg(target_os = "macos")]
+fn remove_partial_copy(path: &Path, output: &fs::File, quarantine: TempDir) -> io::Result<()> {
+    let partial = FileIdentity::from_file(output)?;
+    if partial.verify(path).is_err() {
+        return Ok(());
+    }
+    quarantine_partial_copy(path, &partial, quarantine)
+}
+
+#[cfg(target_os = "macos")]
+fn quarantine_partial_copy(
+    path: &Path,
+    partial: &FileIdentity,
+    quarantine: TempDir,
+) -> io::Result<()> {
+    let name = path.file_name().expect("destination has a filename");
+    let displaced = quarantine.path().join(name);
+    // The entry may change after verify. Delete only after moving it to a private directory.
+    match fs::rename(path, &displaced) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    }
+    if FileIdentity::read(&displaced).is_ok_and(|moved| partial.same_contents(&moved)) {
+        return quarantine.close();
+    }
+    let recovery = quarantine.keep().join(name);
+    Err(io::Error::other(format!(
+        "削除前に保存先が変更されました。待避したファイル: {}",
+        recovery.display()
+    )))
 }
 
 pub(crate) fn edit_record(format: &serde_json::Value) -> Option<serde_json::Value> {
@@ -508,6 +541,24 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(fs::read(path).unwrap(), b"competitor");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copy_cleanup_keeps_a_file_that_replaces_the_partial_before_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.mp4");
+        fs::write(&path, b"partial").unwrap();
+        let partial = FileIdentity::read(&path).unwrap();
+        partial.verify(&path).unwrap();
+        fs::rename(&path, dir.path().join("displaced.mp4")).unwrap();
+        fs::write(&path, b"competitor").unwrap();
+
+        let quarantine = tempfile::tempdir_in(dir.path()).unwrap();
+        let kept = quarantine.path().join("saved.mp4");
+        let error = quarantine_partial_copy(&path, &partial, quarantine).unwrap_err();
+        assert!(error.to_string().contains(kept.to_str().unwrap()));
+        assert_eq!(fs::read(kept).unwrap(), b"competitor");
     }
 
     #[test]

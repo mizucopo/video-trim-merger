@@ -1331,7 +1331,16 @@ mod tests {
         let record = crate::destination::edit_record(&output.format).unwrap();
         assert_eq!(record["adopted"][0]["source"], "後の動画.mp4");
         // Some volumes normalize Unicode when enumerating the folder name.
-        assert_eq!(record["adopted"][1]["source"], clips[0].relative_path);
+        let recorded_first = Path::new(record["adopted"][1]["source"].as_str().unwrap());
+        assert!(recorded_first.is_relative());
+        assert_eq!(
+            directory
+                .path()
+                .join(recorded_first)
+                .canonicalize()
+                .unwrap(),
+            first.canonicalize().unwrap()
+        );
         assert_eq!(record["adopted"][1]["outputRange"]["end"], 4.0);
         assert!(clips.iter().all(|clip| clip.verify().is_ok()));
     }
