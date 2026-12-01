@@ -159,6 +159,19 @@
         /></label>
         <span class="apply-state" id="apply-state">除外未適用</span>
         <button id="export" class="primary" type="button" disabled>名前を付けて保存…</button>
+        <div id="task-progress" class="task-progress" hidden>
+          <div class="progress-heading">
+            <span id="progress-label" role="status"></span>
+            <span id="progress-percent" aria-hidden="true"></span>
+          </div>
+          <progress
+            id="progress-bar"
+            max="100"
+            aria-labelledby="progress-label"
+            aria-describedby="progress-detail"
+          ></progress>
+          <p id="progress-detail" class="progress-detail" hidden></p>
+        </div>
         <p id="status" class="status" role="status" aria-live="polite" hidden></p>
       </footer>
     </main>

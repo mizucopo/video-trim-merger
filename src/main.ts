@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
   addRange,
   formatTime,
@@ -12,6 +12,15 @@ import {
 
 type Folder = { root: string; clips: Clip[]; warnings: string[] };
 type Scan = { clips: { id: number; ranges: Range[]; error?: string | null }[] };
+type ScanProgress = {
+  index: number;
+  count: number;
+  name: string;
+  processed: number | null;
+  duration: number;
+  scanned: number | null;
+  total: number;
+};
 type Applied = { root: string; suggestedName: string; duration: number };
 type Reencode = { reason: string; changes: string[] };
 type ExportPlan = { path: string; overwrite: boolean; reencode: Reencode | null };
@@ -20,6 +29,9 @@ type ExportResult = {
   record: string;
   retry?: Reencode | null;
 };
+type ExportProgress =
+  | { stage: "preparing" | "verify" | "save" }
+  | { stage: "concat" | "encode"; processed: number | null; duration: number };
 type DraggedRange = { index: number; edge: "start" | "end"; pointerId: number };
 
 function element<K extends keyof HTMLElementTagNameMap>(
@@ -71,6 +83,11 @@ const ui = {
   applyState: element("span", "apply-state"),
   export: element("button", "export"),
   status: element("p", "status"),
+  progress: element("div", "task-progress"),
+  progressLabel: element("span", "progress-label"),
+  progressPercent: element("span", "progress-percent"),
+  progressBar: element("progress", "progress-bar"),
+  progressDetail: element("p", "progress-detail"),
   save: element("dialog", "save-dialog"),
   saveForm: element("form", "save-form"),
   saveName: element("input", "save-name"),
@@ -135,6 +152,45 @@ function status(message = "", error = false): void {
   ui.status.classList.toggle("error", error);
 }
 
+function showProgress(label: string, percentage: number | null = null, detail = ""): void {
+  if (ui.progressLabel.textContent !== label) ui.progressLabel.textContent = label;
+  ui.progressPercent.textContent = percentage === null ? "" : `${percentage}%`;
+  if (percentage === null) ui.progressBar.removeAttribute("value");
+  else ui.progressBar.value = percentage;
+  ui.progressDetail.textContent = detail;
+  ui.progressDetail.hidden = detail === "";
+  ui.progress.hidden = false;
+}
+
+function measuredPercent(processed: number | null, duration: number): number | null {
+  if (
+    processed === null ||
+    !Number.isFinite(processed) ||
+    !Number.isFinite(duration) ||
+    duration <= 0
+  )
+    return null;
+  return Math.min(99, Math.max(0, Math.floor((processed / duration) * 100)));
+}
+
+function progressTime(processed: number | null, duration: number): string {
+  const elapsed = processed === null ? "—" : formatTime(processed, true);
+  return `${elapsed} / ${formatTime(duration, true)}`;
+}
+
+async function invokeWithProgress<Result, Update>(
+  command: string,
+  args: Record<string, unknown>,
+  update: (value: Update) => void,
+): Promise<Result> {
+  const progress = new Channel(update);
+  try {
+    return await invoke<Result>(command, { ...args, progress });
+  } finally {
+    progress.onmessage = () => {};
+  }
+}
+
 function saveError(message = ""): void {
   ui.saveError.textContent = message;
   ui.saveError.hidden = message === "";
@@ -152,11 +208,13 @@ async function run(
   onError = status,
 ): Promise<void> {
   if (busy) return;
+  ui.progress.hidden = true;
   if (message) status(message);
   setBusy(true);
   try {
     await operation();
   } catch (error) {
+    ui.progress.hidden = true;
     onError(String(error), true);
   } finally {
     setBusy(false);
@@ -725,9 +783,22 @@ ui.chooseFolder.addEventListener("click", () => {
 });
 
 ui.scan.addEventListener("click", () => {
-  void run("レンズキャップ区間をスキャンしています…", async () => {
+  void run("", async () => {
     invalidate();
-    const scan = await invoke<Scan>("scan_caps", { ids: order });
+    status();
+    const label = "レンズキャップ区間をスキャン中";
+    showProgress(label);
+    const scan = await invokeWithProgress<Scan, ScanProgress>(
+      "scan_caps",
+      { ids: order },
+      (update) => {
+        showProgress(
+          label,
+          measuredPercent(update.scanned, update.total),
+          `${update.index} / ${update.count} 本目：${update.name}（${progressTime(update.processed, update.duration)}）`,
+        );
+      },
+    );
     let count = 0;
     const errors: string[] = [];
     for (const outcome of scan.clips) {
@@ -745,7 +816,13 @@ ui.scan.addEventListener("click", () => {
     }
     activeRange = -1;
     renderRanges();
-    status([`${count}件のキャップ候補を検出しました。`, ...errors].join("\n"), errors.length > 0);
+    const summary = `${count}件のキャップ候補を検出しました。`;
+    if (errors.length) {
+      ui.progress.hidden = true;
+      status([summary, ...errors].join("\n"), true);
+    } else {
+      showProgress(summary, 100);
+    }
   });
 });
 
@@ -890,7 +967,46 @@ function confirm(
 }
 
 function approveReencode(reencode: Reencode): Promise<boolean> {
-  return confirm("再エンコードの確認", reencode.reason, "承認して書き出す", reencode.changes);
+  return confirmExport("再エンコードの確認待ちです。", () =>
+    confirm("再エンコードの確認", reencode.reason, "承認して書き出す", reencode.changes),
+  );
+}
+
+async function exportVideo(overwrite: boolean, reencode: boolean): Promise<ExportResult> {
+  status();
+  showProgress("書き出しを準備中");
+  return invokeWithProgress<ExportResult, ExportProgress>(
+    "export_video",
+    { overwrite, reencode },
+    (update) => {
+      switch (update.stage) {
+        case "preparing":
+          showProgress("書き出しを準備中");
+          break;
+        case "concat":
+        case "encode":
+          showProgress(
+            update.stage === "concat" ? "動画を連結中" : "エンコード中",
+            measuredPercent(update.processed, update.duration),
+            progressTime(update.processed, update.duration),
+          );
+          break;
+        case "verify":
+          showProgress("出力を検証中");
+          break;
+        case "save":
+          showProgress("出力を保存中");
+      }
+    },
+  );
+}
+
+async function confirmExport(message: string, approve: () => Promise<boolean>): Promise<boolean> {
+  ui.progress.hidden = true;
+  status(message);
+  const approved = await approve();
+  if (!approved) status("書き出しを取り消しました。");
+  return approved;
 }
 
 function formatRecord(record: string): string {
@@ -910,31 +1026,27 @@ ui.saveForm.addEventListener("submit", (event) => {
     async () => {
       if (!applied) return;
       const name = ui.saveName.value;
+      status();
+      showProgress("書き出しを準備中");
       const plan = await invoke<ExportPlan>("prepare_export", { directory: destination, name });
       if (
         plan.overwrite &&
-        !(await confirm("既存の出力を上書きしますか？", plan.path, "上書きする"))
+        !(await confirmExport("上書きの確認待ちです。", () =>
+          confirm("既存の出力を上書きしますか？", plan.path, "上書きする"),
+        ))
       )
         return;
       if (plan.reencode && !(await approveReencode(plan.reencode))) return;
       ui.save.close();
       ui.player.pause();
-      status("MP4を書き出して検証しています…");
       const overwrite = plan.overwrite;
-      let result = await invoke<ExportResult>("export_video", {
-        overwrite,
-        reencode: plan.reencode !== null,
-      });
+      let result = await exportVideo(overwrite, plan.reencode !== null);
       if (result.retry) {
-        if (!(await approveReencode(result.retry))) {
-          status("書き出しを取り消しました。");
-          return;
-        }
-        status("MP4を書き出して検証しています…");
-        result = await invoke<ExportResult>("export_video", { overwrite, reencode: true });
+        if (!(await approveReencode(result.retry))) return;
+        result = await exportVideo(overwrite, true);
       }
       if (result.retry || !result.path) throw new Error("書き出しを完了できませんでした。");
-      status(`書き出しました。${result.path}`);
+      showProgress("書き出しました。", 100, result.path);
       ui.resultPath.textContent = result.path;
       ui.record.textContent = formatRecord(result.record);
       ui.result.showModal();

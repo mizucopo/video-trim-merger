@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ const VIDEO_EXTENSIONS: &[&str] = &[
 ];
 const SAMPLE_RATE: usize = 8;
 const SAMPLE_BYTES: usize = 64 * 36;
+const SCAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
 pub(crate) const STAGING_PREFIX: &str = ".video-trim-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,13 +298,13 @@ pub(crate) fn input_options(command: &mut Command) -> &mut Command {
     ])
 }
 
-fn tool_error(tool: &str, error: &io::Error) -> String {
+pub(crate) fn tool_error(tool: &str, error: &io::Error) -> String {
     format!(
         "{tool} を起動できません。Homebrew で brew install ffmpeg を実行してください。({error})"
     )
 }
 
-fn command_error(tool: &str, output: &[u8]) -> String {
+pub(crate) fn command_error(tool: &str, output: &[u8]) -> String {
     let output = String::from_utf8_lossy(output);
     let details = output.trim().lines().take(8).collect::<Vec<_>>().join("\n");
     if details.is_empty() {
@@ -723,7 +724,10 @@ fn cap_ranges(frames: &[Luma], duration: f64) -> Vec<Span> {
     candidates
 }
 
-pub(crate) fn scan_caps(clip: &Clip) -> Result<Vec<Span>, String> {
+pub(crate) fn scan_caps(
+    clip: &Clip,
+    mut on_progress: impl FnMut(f64),
+) -> Result<Vec<Span>, String> {
     clip.verify()?;
     let mut child = input_options(ffmpeg().args(["-v", "error", "-nostdin", "-xerror"]))
         .arg("-i")
@@ -759,12 +763,24 @@ pub(crate) fn scan_caps(clip: &Clip) -> Result<Vec<Span>, String> {
         stderr.read_to_end(&mut message).map(|_| message)
     });
 
+    let mut last_progress: Option<(Instant, f64)> = None;
+    // FFmpeg puts each normalized sample on a fixed playback timeline starting at zero.
+    let scanned_seconds =
+        |sample_count: usize| (sample_count as f64 / SAMPLE_RATE as f64).min(clip.duration);
     let result = (|| -> io::Result<Vec<Luma>> {
         let mut frames = Vec::new();
         let mut pixels = [0; SAMPLE_BYTES];
         while stdout.read(&mut pixels[..1])? != 0 {
             stdout.read_exact(&mut pixels[1..])?;
             frames.push(Luma::sample(&pixels));
+            let seconds = scanned_seconds(frames.len());
+            let now = Instant::now();
+            if last_progress.is_none_or(|(last, previous)| {
+                seconds > previous && now.duration_since(last) >= SCAN_PROGRESS_INTERVAL
+            }) {
+                on_progress(seconds);
+                last_progress = Some((now, seconds));
+            }
         }
         Ok(frames)
     })();
@@ -784,6 +800,10 @@ pub(crate) fn scan_caps(clip: &Clip) -> Result<Vec<Span>, String> {
         return Err("スキャンに使える映像フレームがありません。".into());
     }
     clip.verify()?;
+    let seconds = scanned_seconds(frames.len());
+    if last_progress.is_none_or(|(_, previous)| seconds > previous) {
+        on_progress(seconds);
+    }
     Ok(cap_ranges(&frames, clip.duration))
 }
 
@@ -941,6 +961,46 @@ mod tests {
         fade.extend([gray(1); 8]);
         fade.extend([gray(23), gray(46), gray(69), gray(92)]);
         assert!(cap_ranges(&fade, 4.0).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn scan_reports_playback_time_for_long_and_short_clips() {
+        let directory = tempfile::tempdir().unwrap();
+        for duration in [600, 5] {
+            let path = directory.path().join(format!("{duration}s.mp4"));
+            run(ffmpeg()
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=white:size=640x360:rate=30:duration={duration}"),
+                    "-vf",
+                    "drawbox=color=black:t=fill:enable='lt(t,2)'",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                ])
+                .arg(&path))
+            .unwrap();
+            let (clip, _) = clip(directory.path(), path, 0).unwrap();
+            let mut progress = Vec::new();
+            let ranges = scan_caps(&clip, |seconds| progress.push(seconds)).unwrap();
+
+            assert_eq!(
+                ranges,
+                [Span {
+                    start: 0.0,
+                    end: 2.0
+                }]
+            );
+            assert_eq!(progress.first(), Some(&(1.0 / SAMPLE_RATE as f64)));
+            assert_eq!(progress.last(), Some(&f64::from(duration)));
+            assert!(progress.windows(2).all(|pair| pair[0] < pair[1]));
+        }
     }
 
     #[test]
