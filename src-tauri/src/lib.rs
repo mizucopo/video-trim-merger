@@ -435,9 +435,13 @@ async fn prepare_export(
             .as_ref()
             .ok_or("入力フォルダを選択してください。")?;
         let plan = Plan::for_export(&source.clips, clips, &source.warnings)?;
-        let root = directory(&source.root)?;
-        let name = suggested_name(&root, plan.date.as_deref())?;
-        let Some(destination) = save_dialog::select_export_path(&window, root, name)? else {
+        let root = directory(&source.root)
+            .map_err(|error| format!("入力フォルダを確認できません。{error}"))?;
+        let name = suggested_name(&root, plan.date.as_deref())
+            .map_err(|error| format!("保存ファイルの初期名を決められません。{error}"))?;
+        let Some(destination) = save_dialog::select_export_path(&window, root, name)
+            .map_err(|error| format!("保存先の選択に失敗しました。{error}"))?
+        else {
             return Ok(None);
         };
         app.state::<Operations>().run(operation_id, |operation| {

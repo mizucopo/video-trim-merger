@@ -213,15 +213,37 @@ describe("saving with exclusion edits", () => {
     expect(invoke.mock.calls.filter(([command]) => command === "prepare_export")).toHaveLength(1);
   });
 
-  it("opens the save dialog and exports the selected clips in order without applying exclusions", async () => {
+  it("saves selected clips in order without scanning or applying exclusions", async () => {
+    expect(find<HTMLButtonElement>("#export").disabled).toBe(false);
+    expect(find("#export-hint").textContent).toBe("選んだ動画はスキャンせずに結合・保存できます。");
     find('#order [data-clip="1"]').dispatchEvent(
       new KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, bubbles: true }),
     );
     click("#export");
 
     await vi.waitFor(() => expect(dialog("result").open).toBe(true));
-    expectPreparation([...untrimmedClips].reverse());
-    expect(invoke).not.toHaveBeenCalledWith("apply_edits", expect.anything());
+    expect(
+      invoke.mock.calls.filter(([command]) => !["open_folder", "preview_path"].includes(command)),
+    ).toEqual([
+      [
+        "prepare_export",
+        {
+          clips: [...untrimmedClips].reverse(),
+          operationId: expect.any(String),
+          progress: expect.anything(),
+        },
+      ],
+      [
+        "export_video",
+        {
+          partial: false,
+          reencode: false,
+          operationId: expect.any(String),
+          progress: expect.anything(),
+        },
+      ],
+    ]);
+    expect(find("#result-path").textContent).toBe(result.path);
     click("#keep-sources");
     await expectKept();
   });
@@ -324,9 +346,29 @@ it("updates the scan button as videos are deselected", () => {
   second.click();
   expect(scan.disabled).toBe(true);
   expect(scan.textContent).toBe("選択した動画から不要な区間を探す");
+  expect(find<HTMLButtonElement>("#export").disabled).toBe(true);
+  expect(find("#export-hint").hidden).toBe(false);
+  expect(find("#export-hint").textContent).toBe("結合する動画にチェックを入れてください。");
 });
 
 describe("save destination", () => {
+  it("shows a save preparation error and allows retrying without a scan", async () => {
+    const reason = "保存先の選択に失敗しました。保存ダイアログを表示できません。";
+    responses.set("prepare_export", () => Promise.reject(reason));
+
+    click("#export");
+
+    await vi.waitFor(() => expect(find("#status").textContent).toBe(reason));
+    expect(find<HTMLButtonElement>("#export").disabled).toBe(false);
+    expect(invoke.mock.calls.map(([command]) => command)).not.toContain("export_video");
+
+    responses.set("prepare_export", () => ({ reencode: null }));
+    click("#export");
+    await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+    click("#keep-sources");
+    await expectKept();
+  });
+
   it("does not export when the native save dialog is cancelled", async () => {
     responses.set("prepare_export", () => null);
 
