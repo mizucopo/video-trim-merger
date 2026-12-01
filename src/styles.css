@@ -301,34 +301,71 @@ video {
 .timeline-body {
   padding: 9px 12px 11px;
 }
-.ruler {
-  padding: 0 2px;
+.timeline-tools {
   display: flex;
-  justify-content: space-between;
-  min-height: 22px;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.timeline-tools label {
+  font-size: 0.83rem;
+}
+.timeline-tools input {
+  width: min(11rem, 40%);
+}
+.timeline-tools button {
+  min-height: 26px;
+  padding: 0.15rem 0.55rem;
+  font-size: 0.83rem;
+}
+.timeline-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+}
+.ruler {
+  position: relative;
+  overflow: hidden;
+  height: 22px;
   color: var(--muted);
   font-size: 0.76rem;
   font-variant-numeric: tabular-nums;
 }
 .ruler span {
-  display: grid;
-  justify-items: center;
-  gap: 3px;
+  position: absolute;
+  inset-block: 0;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+.ruler span[data-start] {
+  transform: none;
+}
+.ruler span[data-end] {
+  transform: translateX(-100%);
 }
 .ruler span::after {
   content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 0;
   height: 4px;
   width: 1px;
   background: #6c7785;
 }
+.ruler span[data-start]::after {
+  left: 0;
+}
+.ruler span[data-end]::after {
+  left: 100%;
+}
 .timeline {
   height: 77px;
   position: relative;
+  overflow: clip;
   background: #151a20;
-  border: 1px solid #414b57;
-  border-radius: 6px;
+  outline: 1px solid #414b57;
+  outline-offset: -1px;
   cursor: crosshair;
-  touch-action: none;
 }
 .frames,
 .ranges {
@@ -336,16 +373,14 @@ video {
   inset: 0;
 }
 .frames {
-  display: flex;
-  border-radius: inherit;
   overflow: hidden;
-  pointer-events: none;
 }
 .frames img {
-  flex: 1 1 0;
-  min-width: 0;
+  position: absolute;
+  height: 100%;
   object-fit: cover;
   background: #171d24;
+  pointer-events: none;
 }
 .ranges {
   pointer-events: none;
@@ -404,27 +439,30 @@ video {
 .exclusion .handle {
   display: none;
   position: absolute;
-  top: 0;
-  bottom: 0;
   width: 8px;
   cursor: ew-resize;
   background: var(--range);
+  touch-action: none;
 }
 .exclusion.selected .handle {
   display: block;
 }
 .handle.start {
   left: -4px;
+  top: 0;
+  bottom: 50%;
 }
 .handle.end {
   right: -4px;
+  top: 50%;
+  bottom: 0;
 }
 .playhead {
   pointer-events: none;
   position: absolute;
   z-index: 3;
   width: 2px;
-  top: -3px;
+  top: 0;
   bottom: 0;
   background: var(--accent);
   transform: translateX(-50%);
@@ -462,8 +500,9 @@ video {
   gap: 3px;
   font-size: 0.83rem;
 }
-.range-controls input {
-  width: 5rem;
+.range-controls input[type="number"] {
+  width: 8rem;
+  font-variant-numeric: tabular-nums;
 }
 .range-controls #range-reason {
   width: 9rem;
@@ -656,8 +695,5 @@ pre {
   }
   .folder-info {
     flex: 1 1 100%;
-  }
-  .ruler span:nth-child(even) {
-    display: none;
   }
 }
