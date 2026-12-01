@@ -48,7 +48,8 @@ export function resizeRange(
 }
 
 export function formatTime(seconds: number, precision = false): string {
-  const centiseconds = Math.floor(Math.max(0, Number.isFinite(seconds) ? seconds : 0) * 100);
+  const scaled = Math.max(0, Number.isFinite(seconds) ? seconds : 0) * 100;
+  const centiseconds = Math.floor(scaled + Number.EPSILON * scaled);
   const hours = Math.floor(centiseconds / 360000);
   const minutes = Math.floor(centiseconds / 6000) % 60;
   const wholeSeconds = Math.floor(centiseconds / 100) % 60;
