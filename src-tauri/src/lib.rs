@@ -61,16 +61,13 @@ impl ExportMethod {
     fn prepare(plan: &Plan) -> Result<Self, String> {
         match render::needs_encoding(plan) {
             None => Ok(Self::Copy),
-            Some(reason) => Self::after_copy(plan, reason, true),
+            Some(reason) => Self::after_copy(plan, reason),
         }
     }
 
-    fn after_copy(plan: &Plan, reason: String, allow_copy: bool) -> Result<Self, String> {
+    fn after_copy(plan: &Plan, reason: String) -> Result<Self, String> {
         match Partial::new(plan, reason.clone()) {
-            Ok(settings) if allow_copy || settings.approval.is_some() => {
-                Ok(Self::Partial(settings))
-            }
-            Ok(_) => Self::full(plan, reason),
+            Ok(settings) => Ok(Self::Partial(settings)),
             Err(error) => Self::full(plan, format!("{reason}\n{error}")),
         }
     }
@@ -446,34 +443,40 @@ async fn export_video(
             .prefix(media::STAGING_PREFIX)
             .tempdir_in(pending.destination.parent())
             .map_err(|error| format!("保存先に一時フォルダを作成できません: {error}"))?;
-        let rendered = match pending.render.render(plan, staging.path(), report) {
-            Ok(rendered) => rendered,
-            Err(reason) => {
-                if matches!(pending.render, ExportMethod::Encode(_)) {
-                    return Err(reason);
-                }
-                report(render::Progress::Preparing);
-                plan.verify()?;
-                pending.destination.check()?;
-                let render = if matches!(pending.render, ExportMethod::Copy) {
-                    ExportMethod::after_copy(
-                        plan,
-                        format!("無劣化コピーを検証できませんでした。{reason}"),
-                        false,
-                    )?
-                } else {
-                    ExportMethod::full(plan, format!("部分処理を検証できませんでした。{reason}"))?
-                };
-                let retry = render
-                    .approval()
-                    .cloned()
-                    .ok_or("変換の確認内容がありません。")?;
+        let mut folder = staging.path().to_owned();
+        let mut method = pending.render;
+        let rendered = loop {
+            let reason = match method.render(plan, &folder, report) {
+                Ok(rendered) => break rendered,
+                Err(reason) => reason,
+            };
+            if matches!(method, ExportMethod::Encode(_)) {
+                return Err(reason);
+            }
+            report(render::Progress::Preparing);
+            plan.verify()?;
+            pending.destination.check()?;
+            method = if matches!(method, ExportMethod::Copy) {
+                ExportMethod::after_copy(
+                    plan,
+                    format!("無劣化コピーを検証できませんでした。{reason}"),
+                )?
+            } else {
+                ExportMethod::full(
+                    plan,
+                    format!("素材ごとの処理を検証できませんでした。{reason}"),
+                )?
+            };
+            if let Some(retry) = method.approval().cloned() {
                 state.pending = Some(Pending {
                     destination: pending.destination,
-                    render,
+                    render: method,
                 });
                 return Ok(ExportResult::Retry { retry });
             }
+            // Remuxing to a common clock is covered by the copy-only request.
+            folder = staging.path().join("normalized-copy");
+            fs::create_dir(&folder).map_err(|error| error.to_string())?;
         };
         plan.verify()?;
         report(render::Progress::Save);

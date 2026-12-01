@@ -121,3 +121,67 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     assert!(peak(2010, 2030) > 1_000);
     assert!(clips.iter().all(|clip| clip.verify().is_ok()));
 }
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264, ALAC and AAC encoders"]
+fn normalizes_incompatible_alac_without_encoding_video() {
+    let input = tempfile::tempdir().unwrap();
+    for (name, rate) in [("first.mp4", 44100), ("second.mp4", 48000)] {
+        media::run(
+            output_command()
+                .unwrap()
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=160x90:r=25:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=f=400:r={rate}:d=1"),
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "alac",
+                    "-f",
+                    "mp4",
+                ])
+                .arg(input.path().join(name)),
+        )
+        .unwrap();
+    }
+    let (clips, warnings) = media::discover(input.path()).unwrap();
+    let requests = serde_json::from_value(serde_json::json!([
+        { "id": clips[0].id, "exclusions": [] },
+        { "id": clips[1].id, "exclusions": [] },
+    ]))
+    .unwrap();
+    let plan = Plan::new(&clips, requests, &warnings).unwrap();
+    let partial = Partial::new(&plan, needs_encoding(&plan).unwrap()).unwrap();
+    assert!(
+        partial
+            .parts
+            .iter()
+            .all(|part| matches!(part.video, Track::Copy(_)))
+    );
+    assert!(
+        partial
+            .parts
+            .iter()
+            .all(|part| matches!(part.audio[0], Track::Encode { .. }))
+    );
+    let stage = tempfile::tempdir().unwrap();
+    let result = partial.render(&plan, stage.path(), |_| {}).unwrap();
+
+    let output = media::probe(&result.path).unwrap();
+    assert_eq!(output.streams[1]["codec_name"], "aac");
+    assert_eq!(output.streams[1]["sample_rate"], "48000");
+    let output = packet_tracks(&result.path, &[Some(0)], true).unwrap();
+    let mut cursor = 0;
+    for (index, clip) in clips.iter().enumerate() {
+        let original = packet_tracks(&clip.path, &[Some(clip.video_index())], true).unwrap();
+        let end = cursor + original[0].len();
+        verify_packets(&original[0], &output[0][cursor..end], index as f64).unwrap();
+        cursor = end;
+    }
+}
