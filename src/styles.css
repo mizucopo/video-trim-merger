@@ -611,26 +611,10 @@ dialog h2 {
 dialog p {
   margin: 8px 0;
 }
-.dialog-field {
-  display: block;
-  margin: 10px 0 5px;
-  color: var(--muted);
-}
-#save-name {
-  width: 100%;
-}
-.dialog-row,
 .dialog-actions {
   display: flex;
   gap: 8px;
   align-items: center;
-}
-.dialog-row output {
-  flex: 1;
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-.dialog-actions {
   justify-content: flex-end;
   flex-wrap: wrap;
   margin-top: 15px;

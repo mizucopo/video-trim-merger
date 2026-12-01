@@ -15,7 +15,7 @@ use media::{Clip, Span};
 use post_export::{SavedExport, TrashResult};
 use render::{Approval, Encode};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, async_runtime::spawn_blocking, ipc::Channel};
+use tauri::{AppHandle, Manager, WebviewWindow, async_runtime::spawn_blocking, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 use tempfile::TempDir;
 
@@ -266,7 +266,6 @@ fn allow_asset(app: &AppHandle, path: &Path) -> Result<PathBuf, String> {
 #[serde(rename_all = "camelCase")]
 struct Applied {
     suggested_name: String,
-    root: PathBuf,
     duration: f64,
 }
 
@@ -283,37 +282,10 @@ async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<Applied, S
         let plan = Plan::new(&source.clips, clips, &source.warnings)?;
         let response = Applied {
             suggested_name: suggested_name(&source.root, plan.date.as_deref())?,
-            root: source.root.clone(),
             duration: plan.duration,
         };
         state.plan = Some(plan);
         Ok(response)
-    })
-    .await
-}
-
-#[tauri::command]
-async fn suggest_name(app: AppHandle, directory: PathBuf) -> Result<String, String> {
-    task(app, move |_, state| {
-        let plan = state.plan.as_ref().ok_or("先に除外を適用してください。")?;
-        suggested_name(&destination::directory(&directory)?, plan.date.as_deref())
-    })
-    .await
-}
-
-#[tauri::command]
-async fn pick_destination(app: AppHandle, directory: PathBuf) -> Result<Option<PathBuf>, String> {
-    task(app, move |app, _| {
-        let mut dialog = app.dialog().file().set_title("保存先フォルダを選択");
-        if let Ok(folder) = destination::directory(&directory) {
-            dialog = dialog.set_directory(folder);
-        }
-        dialog
-            .blocking_pick_folder()
-            .map(|pick| {
-                destination::directory(&pick.into_path().map_err(|error| error.to_string())?)
-            })
-            .transpose()
     })
     .await
 }
@@ -328,10 +300,10 @@ struct Assessment {
 #[tauri::command]
 async fn prepare_export(
     app: AppHandle,
-    directory: PathBuf,
-    name: String,
-) -> Result<Assessment, String> {
-    task(app, move |_, state| {
+    window: WebviewWindow,
+    name: Option<String>,
+) -> Result<Option<Assessment>, String> {
+    task(app, move |app, state| {
         state.pending = None;
         state.saved = None;
         let source = state
@@ -339,8 +311,32 @@ async fn prepare_export(
             .as_ref()
             .ok_or("入力フォルダを選択してください。")?;
         let plan = state.plan.as_ref().ok_or("先に除外を適用してください。")?;
+        let root = directory(&source.root)?;
+        let name = match name {
+            Some(name) => name,
+            None => suggested_name(&root, plan.date.as_deref())?,
+        };
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("名前を付けて保存")
+            .set_directory(root)
+            .set_file_name(name)
+            .add_filter("MP4", &["mp4"])
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|error| error.to_string())?;
+        let (Some(folder), Some(name)) = (
+            path.parent(),
+            path.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return Err("保存先を確認できません。".into());
+        };
         plan.verify()?;
-        let destination = Destination::new(&directory, &name, &source.clips, plan)?;
+        let destination = Destination::new(folder, name, &source.clips, plan)?;
         let encode = render::needs_encoding(plan)
             .map(|reason| Encode::new(plan, reason))
             .transpose()?;
@@ -353,7 +349,7 @@ async fn prepare_export(
             destination,
             encode,
         });
-        Ok(assessment)
+        Ok(Some(assessment))
     })
     .await
 }
@@ -491,8 +487,6 @@ pub fn run() {
             preview_path,
             thumbnail,
             apply_edits,
-            suggest_name,
-            pick_destination,
             prepare_export,
             export_video,
             open_exported_video,

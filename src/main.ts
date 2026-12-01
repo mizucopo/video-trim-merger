@@ -21,7 +21,7 @@ type ScanProgress = {
   scanned: number | null;
   total: number;
 };
-type Applied = { root: string; suggestedName: string; duration: number };
+type Applied = { suggestedName: string; duration: number };
 type Reencode = { reason: string; changes: string[] };
 type ExportPlan = { path: string; overwrite: boolean; reencode: Reencode | null };
 type SavedExport = {
@@ -93,14 +93,6 @@ const ui = {
   progressPercent: element("span", "progress-percent"),
   progressBar: element("progress", "progress-bar"),
   progressDetail: element("p", "progress-detail"),
-  save: element("dialog", "save-dialog"),
-  saveForm: element("form", "save-form"),
-  saveName: element("input", "save-name"),
-  saveDirectory: element("output", "save-directory"),
-  chooseDestination: element("button", "choose-destination"),
-  saveError: element("p", "save-error"),
-  cancelSave: element("button", "cancel-save"),
-  submitSave: element("button", "submit-save"),
   confirm: element("dialog", "confirm-dialog"),
   confirmHeading: element("h2", "confirm-heading"),
   confirmMessage: element("p", "confirm-message"),
@@ -132,8 +124,6 @@ let draggedRange: DraggedRange | null = null;
 let exclusions = new Map<number, Exclusion[]>();
 let applied: Applied | null = null;
 let customName = false;
-let destination = "";
-let saveNameEdited = false;
 let busy = false;
 let folderVersion = 0;
 let previewVersion = 0;
@@ -206,22 +196,13 @@ async function invokeWithProgress<Result, Update>(
   }
 }
 
-function saveError(message = ""): void {
-  ui.saveError.textContent = message;
-  ui.saveError.hidden = message === "";
-}
-
 function setBusy(value: boolean): void {
   busy = value;
   renderButtons();
   if (!busy) void queueThumbnail();
 }
 
-async function run(
-  message: string,
-  operation: () => Promise<void>,
-  onError = status,
-): Promise<void> {
+async function run(message: string, operation: () => Promise<void>): Promise<void> {
   if (busy) return;
   ui.progress.hidden = true;
   if (message) status(message);
@@ -230,7 +211,7 @@ async function run(
     await operation();
   } catch (error) {
     ui.progress.hidden = true;
-    onError(String(error), true);
+    status(String(error), true);
   } finally {
     setBusy(false);
   }
@@ -258,10 +239,6 @@ function renderButtons(): void {
   ui.rangePicker.disabled = busy;
   ui.rangeReason.disabled = busy;
   ui.removeRange.disabled = busy;
-  ui.chooseDestination.disabled = busy;
-  ui.cancelSave.disabled = busy;
-  ui.submitSave.disabled = busy;
-  ui.saveName.disabled = busy;
   for (const checkbox of ui.clips.querySelectorAll("input")) checkbox.disabled = busy;
   if (applied) ui.applyState.textContent = `除外適用済み · ${formatTime(applied.duration, true)}`;
   else ui.applyState.textContent = "除外未適用";
@@ -909,52 +886,6 @@ ui.apply.addEventListener("click", () => {
 ui.outputName.addEventListener("input", () => {
   customName = true;
 });
-ui.export.addEventListener("click", () => {
-  const plan = applied;
-  if (!plan) return;
-  void run("", async () => {
-    destination = plan.root;
-    const initialName = customName
-      ? ui.outputName.value
-      : await invoke<string>("suggest_name", { directory: destination });
-    if (!customName) ui.outputName.value = initialName;
-    ui.saveDirectory.value = destination;
-    ui.saveName.value = initialName;
-    saveNameEdited = customName;
-    saveError();
-    ui.save.showModal();
-  }).then(() => {
-    if (ui.save.open) {
-      ui.saveName.focus();
-      ui.saveName.select();
-    }
-  });
-});
-ui.saveName.addEventListener("input", () => {
-  saveNameEdited = true;
-});
-ui.cancelSave.addEventListener("click", () => ui.save.close());
-ui.save.addEventListener("cancel", (event) => {
-  if (busy) event.preventDefault();
-});
-ui.chooseDestination.addEventListener("click", () => {
-  void run(
-    "",
-    async () => {
-      const next = await invoke<string | null>("pick_destination", { directory: destination });
-      if (!next) return;
-      const name = saveNameEdited
-        ? ui.saveName.value
-        : await invoke<string>("suggest_name", { directory: next });
-      destination = next;
-      ui.saveDirectory.value = next;
-      ui.saveName.value = name;
-      saveError();
-    },
-    saveError,
-  );
-});
-
 function fillList(list: HTMLUListElement, items: string[]): void {
   list.replaceChildren();
   for (const item of items) {
@@ -1154,42 +1085,35 @@ async function showExportResult(result: SavedExport): Promise<void> {
   await invoke("dismiss_export_result");
 }
 
-ui.saveForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  saveError();
-  void run(
-    "",
-    async () => {
-      if (!applied) return;
-      const name = ui.saveName.value;
-      status();
-      showProgress("書き出しを準備中");
-      const plan = await invoke<ExportPlan>("prepare_export", { directory: destination, name });
-      if (
-        plan.overwrite &&
-        !(await confirmExport("上書きの確認待ちです。", () =>
-          confirm("既存の出力を上書きしますか？", plan.path, "上書きする"),
-        ))
-      )
-        return;
-      if (plan.reencode && !(await approveReencode(plan.reencode))) return;
-      ui.save.close();
-      ui.player.pause();
-      const overwrite = plan.overwrite;
-      let result = await exportVideo(overwrite, plan.reencode !== null);
-      if ("retry" in result) {
-        if (!(await approveReencode(result.retry))) return;
-        result = await exportVideo(overwrite, true);
-      }
-      if ("retry" in result) throw new Error("書き出しを完了できませんでした。");
-      showProgress("書き出しました。", 100, result.path);
-      await showExportResult(result);
-    },
-    (error) => {
-      if (ui.save.open) saveError(error);
-      else status(error, true);
-    },
-  );
+ui.export.addEventListener("click", () => {
+  if (!applied) return;
+  void run("保存先を選択してください。", async () => {
+    const plan = await invoke<ExportPlan | null>("prepare_export", {
+      name: customName ? ui.outputName.value : null,
+    });
+    if (!plan) {
+      status("書き出しを取り消しました。");
+      return;
+    }
+    if (
+      plan.overwrite &&
+      !(await confirmExport("上書きの確認待ちです。", () =>
+        confirm("既存の出力を上書きしますか？", plan.path, "上書きする"),
+      ))
+    )
+      return;
+    if (plan.reencode && !(await approveReencode(plan.reencode))) return;
+    ui.player.pause();
+    const overwrite = plan.overwrite;
+    let result = await exportVideo(overwrite, plan.reencode !== null);
+    if ("retry" in result) {
+      if (!(await approveReencode(result.retry))) return;
+      result = await exportVideo(overwrite, true);
+    }
+    if ("retry" in result) throw new Error("書き出しを完了できませんでした。");
+    showProgress("書き出しました。", 100, result.path);
+    await showExportResult(result);
+  });
 });
 
 renderTransport();
