@@ -65,7 +65,7 @@ it("keeps viewing and editing independent on a long clip and previews each adjus
       case "preview_path":
         return "/fixtures/long.mp4";
       case "apply_edits":
-        return { root: "/fixtures", suggestedName: "merged.mp4", duration };
+        return duration;
       default:
         throw new Error(`Unexpected command ${command}`);
     }
@@ -124,6 +124,7 @@ it("keeps viewing and editing independent on a long clip and previews each adjus
   find("#apply-edits").click();
   const exportButton = find<HTMLButtonElement>("#export");
   await vi.waitFor(() => expect(exportButton.disabled).toBe(false));
+  expect(find("#apply-state").textContent).toBe("除外適用済み · 02:00:00.00");
   expect(find("#ruler").textContent).toContain("00:50:00");
 
   setInput("#timeline-zoom", 100, "input");

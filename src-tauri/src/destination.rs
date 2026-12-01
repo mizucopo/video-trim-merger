@@ -195,6 +195,8 @@ mod tests {
             "2026-11-19(2).mp4"
         );
         assert_eq!(suggested_name(dir.path(), None).unwrap(), "merged.mp4");
+        fs::write(dir.path().join("merged.mp4"), b"existing").unwrap();
+        assert_eq!(suggested_name(dir.path(), None).unwrap(), "merged(1).mp4");
     }
 
     #[test]

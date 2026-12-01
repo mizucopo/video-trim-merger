@@ -13,14 +13,6 @@ export type Clip = {
 export type Range = { start: number; end: number };
 export type Exclusion = Range & { kind: "cap" | "manual"; reason?: string };
 
-export function outputName(clips: readonly Clip[]): string {
-  const earliest = clips.reduce<string | null>((first, clip) => {
-    const day = clip.captureDay;
-    return day && (first === null || day < first) ? day : first;
-  }, null);
-  return earliest ? `${earliest}.mp4` : "merged.mp4";
-}
-
 export function moveClip(ids: readonly number[], from: number, to: number): number[] {
   if (!ids.includes(from) || !ids.includes(to) || from === to) return [...ids];
   const next = ids.filter((id) => id !== from);

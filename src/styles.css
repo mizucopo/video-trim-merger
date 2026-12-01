@@ -571,18 +571,8 @@ video {
   border-top: 1px solid var(--edge);
   background: #1c2025;
 }
-.output-name {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
-}
-.output-name input {
-  min-width: 3rem;
-  width: clamp(120px, 30vw, 310px);
-}
 .apply-state {
+  margin-inline-start: auto;
   color: var(--muted);
   background: #30363e;
   border-radius: 5px;
@@ -650,26 +640,10 @@ dialog h2 {
 dialog p {
   margin: 8px 0;
 }
-.dialog-field {
-  display: block;
-  margin: 10px 0 5px;
-  color: var(--muted);
-}
-#save-name {
-  width: 100%;
-}
-.dialog-row,
 .dialog-actions {
   display: flex;
   gap: 8px;
   align-items: center;
-}
-.dialog-row output {
-  flex: 1;
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-.dialog-actions {
   justify-content: flex-end;
   flex-wrap: wrap;
   margin-top: 15px;
@@ -721,8 +695,5 @@ pre {
   }
   .folder-info {
     flex: 1 1 100%;
-  }
-  .output-name {
-    flex-basis: 100%;
   }
 }

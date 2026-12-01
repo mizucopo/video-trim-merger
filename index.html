@@ -163,15 +163,6 @@
       </div>
 
       <footer class="app-footer">
-        <label class="output-name" for="output-name"
-          >出力ファイル名
-          <input
-            id="output-name"
-            type="text"
-            value="merged.mp4"
-            autocomplete="off"
-            spellcheck="false"
-        /></label>
         <span class="apply-state" id="apply-state">除外未適用</span>
         <button id="export" class="primary" type="button" disabled>名前を付けて保存…</button>
         <div id="task-progress" class="task-progress" hidden>
@@ -190,24 +181,6 @@
         <p id="status" class="status" role="status" aria-live="polite" hidden></p>
       </footer>
     </main>
-
-    <dialog id="save-dialog" aria-labelledby="save-heading">
-      <form id="save-form">
-        <h2 id="save-heading">名前を付けて保存</h2>
-        <label class="dialog-field" for="save-name">出力ファイル名</label>
-        <input id="save-name" type="text" required autocomplete="off" spellcheck="false" />
-        <label class="dialog-field" for="save-directory">保存先</label>
-        <div class="dialog-row">
-          <output id="save-directory"></output>
-          <button id="choose-destination" type="button">変更…</button>
-        </div>
-        <p id="save-error" class="error" role="alert" hidden></p>
-        <div class="dialog-actions">
-          <button id="cancel-save" type="button">キャンセル</button>
-          <button id="submit-save" class="primary" type="submit">保存</button>
-        </div>
-      </form>
-    </dialog>
 
     <dialog id="confirm-dialog" aria-labelledby="confirm-heading">
       <form method="dialog">

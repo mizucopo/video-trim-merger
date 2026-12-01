@@ -3,7 +3,6 @@ import {
   addRange,
   formatTime,
   moveClip,
-  outputName,
   resizeRange,
   type Clip,
   type Exclusion,
@@ -21,7 +20,6 @@ type ScanProgress = {
   scanned: number | null;
   total: number;
 };
-type Applied = { root: string; suggestedName: string; duration: number };
 type Reencode = { reason: string; changes: string[] };
 type ExportPlan = { path: string; overwrite: boolean; reencode: Reencode | null };
 type SavedExport = {
@@ -93,7 +91,6 @@ const ui = {
   reorderHint: element("span", "reorder-hint"),
   orderEmpty: element("p", "order-empty"),
   order: element("ol", "order"),
-  outputName: element("input", "output-name"),
   applyState: element("span", "apply-state"),
   export: element("button", "export"),
   status: element("p", "status"),
@@ -102,14 +99,6 @@ const ui = {
   progressPercent: element("span", "progress-percent"),
   progressBar: element("progress", "progress-bar"),
   progressDetail: element("p", "progress-detail"),
-  save: element("dialog", "save-dialog"),
-  saveForm: element("form", "save-form"),
-  saveName: element("input", "save-name"),
-  saveDirectory: element("output", "save-directory"),
-  chooseDestination: element("button", "choose-destination"),
-  saveError: element("p", "save-error"),
-  cancelSave: element("button", "cancel-save"),
-  submitSave: element("button", "submit-save"),
   confirm: element("dialog", "confirm-dialog"),
   confirmHeading: element("h2", "confirm-heading"),
   confirmMessage: element("p", "confirm-message"),
@@ -139,10 +128,7 @@ let activeRange = -1;
 let draggedClip: number | null = null;
 let draggedRange: DraggedRange | null = null;
 let exclusions = new Map<number, Exclusion[]>();
-let applied: Applied | null = null;
-let customName = false;
-let destination = "";
-let saveNameEdited = false;
+let appliedDuration: number | null = null;
 let busy = false;
 let folderVersion = 0;
 let previewVersion = 0;
@@ -216,22 +202,13 @@ async function invokeWithProgress<Result, Update>(
   }
 }
 
-function saveError(message = ""): void {
-  ui.saveError.textContent = message;
-  ui.saveError.hidden = message === "";
-}
-
 function setBusy(value: boolean): void {
   busy = value;
   renderButtons();
   if (!busy) void queueThumbnail();
 }
 
-async function run(
-  message: string,
-  operation: () => Promise<void>,
-  onError = status,
-): Promise<void> {
+async function run(message: string, operation: () => Promise<void>): Promise<void> {
   if (busy) return;
   ui.progress.hidden = true;
   if (message) status(message);
@@ -240,15 +217,14 @@ async function run(
     await operation();
   } catch (error) {
     ui.progress.hidden = true;
-    onError(String(error), true);
+    status(String(error), true);
   } finally {
     setBusy(false);
   }
 }
 
-function invalidate(updateName = false): void {
-  applied = null;
-  if (updateName && !customName) ui.outputName.value = outputName(selectedClips());
+function invalidate(): void {
+  appliedDuration = null;
   renderButtons();
 }
 
@@ -261,8 +237,7 @@ function renderButtons(): void {
     : "選択した動画をスキャン";
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
-  ui.export.disabled = busy || applied === null;
-  ui.outputName.disabled = busy;
+  ui.export.disabled = busy || appliedDuration === null;
   ui.rangeStart.disabled = busy;
   ui.rangeEnd.disabled = busy;
   ui.rangePicker.disabled = busy;
@@ -270,14 +245,11 @@ function renderButtons(): void {
   ui.removeRange.disabled = busy;
   ui.timelineZoom.disabled = busy || !selected || maxTimelineScale() === 1;
   ui.timelineFit.disabled = ui.timelineZoom.disabled || ui.timelineZoom.valueAsNumber === 0;
-  ui.chooseDestination.disabled = busy;
-  ui.cancelSave.disabled = busy;
-  ui.submitSave.disabled = busy;
-  ui.saveName.disabled = busy;
   for (const checkbox of ui.clips.querySelectorAll("input")) checkbox.disabled = busy;
-  if (applied) ui.applyState.textContent = `除外適用済み · ${formatTime(applied.duration, true)}`;
+  if (appliedDuration !== null)
+    ui.applyState.textContent = `除外適用済み · ${formatTime(appliedDuration, true)}`;
   else ui.applyState.textContent = "除外未適用";
-  ui.applyState.classList.toggle("applied", applied !== null);
+  ui.applyState.classList.toggle("applied", appliedDuration !== null);
 }
 
 const thumbnailObserver = new IntersectionObserver((entries) => {
@@ -388,7 +360,7 @@ function renderLibrary(): void {
       order = check.checked ? [...order, clip.id] : order.filter((id) => id !== clip.id);
       if (!manuallyOrdered) order = [...clips.keys()].filter((id) => order.includes(id));
       if (order.length === 0) manuallyOrdered = false;
-      invalidate(true);
+      invalidate();
       renderOrder();
       if (check.checked && (activeId === null || !order.includes(activeId))) {
         selectClip(clip.id);
@@ -881,8 +853,7 @@ ui.chooseFolder.addEventListener("click", () => {
     order = [];
     manuallyOrdered = false;
     exclusions = new Map();
-    customName = false;
-    invalidate(true);
+    invalidate();
     ui.folderInfo.hidden = false;
     ui.folderName.textContent = next.root.split("/").filter(Boolean).at(-1) ?? next.root;
     ui.folderName.title = next.root;
@@ -996,62 +967,11 @@ for (const [input, edge] of [
 ui.apply.addEventListener("click", () => {
   void run("除外区間を確認しています…", async () => {
     invalidate();
-    const next = await invoke<Applied>("apply_edits", {
+    appliedDuration = await invoke<number>("apply_edits", {
       clips: order.map((id) => ({ id, exclusions: rangesFor(id) })),
     });
-    applied = next;
-    if (!customName) ui.outputName.value = next.suggestedName;
     status();
   });
-});
-
-ui.outputName.addEventListener("input", () => {
-  customName = true;
-});
-ui.export.addEventListener("click", () => {
-  const plan = applied;
-  if (!plan) return;
-  void run("", async () => {
-    destination = plan.root;
-    const initialName = customName
-      ? ui.outputName.value
-      : await invoke<string>("suggest_name", { directory: destination });
-    if (!customName) ui.outputName.value = initialName;
-    ui.saveDirectory.value = destination;
-    ui.saveName.value = initialName;
-    saveNameEdited = customName;
-    saveError();
-    ui.save.showModal();
-  }).then(() => {
-    if (ui.save.open) {
-      ui.saveName.focus();
-      ui.saveName.select();
-    }
-  });
-});
-ui.saveName.addEventListener("input", () => {
-  saveNameEdited = true;
-});
-ui.cancelSave.addEventListener("click", () => ui.save.close());
-ui.save.addEventListener("cancel", (event) => {
-  if (busy) event.preventDefault();
-});
-ui.chooseDestination.addEventListener("click", () => {
-  void run(
-    "",
-    async () => {
-      const next = await invoke<string | null>("pick_destination", { directory: destination });
-      if (!next) return;
-      const name = saveNameEdited
-        ? ui.saveName.value
-        : await invoke<string>("suggest_name", { directory: next });
-      destination = next;
-      ui.saveDirectory.value = next;
-      ui.saveName.value = name;
-      saveError();
-    },
-    saveError,
-  );
 });
 
 function fillList(list: HTMLUListElement, items: string[]): void {
@@ -1143,7 +1063,7 @@ function removeMovedClips(ids: number[]): void {
   }
   order = order.filter((id) => !moved.has(id));
   if (!order.length) manuallyOrdered = false;
-  invalidate(true);
+  invalidate();
   renderLibrary();
   renderOrder();
   if (activeId !== null && moved.has(activeId)) {
@@ -1253,42 +1173,33 @@ async function showExportResult(result: SavedExport): Promise<void> {
   await invoke("dismiss_export_result");
 }
 
-ui.saveForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  saveError();
-  void run(
-    "",
-    async () => {
-      if (!applied) return;
-      const name = ui.saveName.value;
-      status();
-      showProgress("書き出しを準備中");
-      const plan = await invoke<ExportPlan>("prepare_export", { directory: destination, name });
-      if (
-        plan.overwrite &&
-        !(await confirmExport("上書きの確認待ちです。", () =>
-          confirm("既存の出力を上書きしますか？", plan.path, "上書きする"),
-        ))
-      )
-        return;
-      if (plan.reencode && !(await approveReencode(plan.reencode))) return;
-      ui.save.close();
-      ui.player.pause();
-      const overwrite = plan.overwrite;
-      let result = await exportVideo(overwrite, plan.reencode !== null);
-      if ("retry" in result) {
-        if (!(await approveReencode(result.retry))) return;
-        result = await exportVideo(overwrite, true);
-      }
-      if ("retry" in result) throw new Error("書き出しを完了できませんでした。");
-      showProgress("書き出しました。", 100, result.path);
-      await showExportResult(result);
-    },
-    (error) => {
-      if (ui.save.open) saveError(error);
-      else status(error, true);
-    },
-  );
+ui.export.addEventListener("click", () => {
+  if (appliedDuration === null) return;
+  void run("保存先を選択してください。", async () => {
+    const plan = await invoke<ExportPlan | null>("prepare_export");
+    if (!plan) {
+      status("書き出しを取り消しました。");
+      return;
+    }
+    if (
+      plan.overwrite &&
+      !(await confirmExport("上書きの確認待ちです。", () =>
+        confirm("既存の出力を上書きしますか？", plan.path, "上書きする"),
+      ))
+    )
+      return;
+    if (plan.reencode && !(await approveReencode(plan.reencode))) return;
+    ui.player.pause();
+    const overwrite = plan.overwrite;
+    let result = await exportVideo(overwrite, plan.reencode !== null);
+    if ("retry" in result) {
+      if (!(await approveReencode(result.retry))) return;
+      result = await exportVideo(overwrite, true);
+    }
+    if ("retry" in result) throw new Error("書き出しを完了できませんでした。");
+    showProgress("書き出しました。", 100, result.path);
+    await showExportResult(result);
+  });
 });
 
 renderTransport();
