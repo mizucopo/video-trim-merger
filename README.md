@@ -2,7 +2,17 @@
 
 選んだ動画の不要区間をカットし、1本に結合する macOS 向けデスクトップ GUI です。
 
-## 起動
+## ダウンロードと起動
+
+Apple Silicon（M シリーズ）の Mac 向けに配布しています。
+
+1. [GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases) の **Assets** から `video-trim-merger-<version>-macos-arm64.zip` をダウンロードします。
+2. 動画の読み込みと書き出しに必要な FFmpeg を Homebrew でインストールします。`brew install ffmpeg` で `ffprobe` と H.264 エンコーダー（`libx264`）も利用できます。
+3. ZIP を展開し、`Video Trim Merger.app` を開きます。
+
+配布版はアドホック署名で、Apple の公証を受けていません。macOS が初回起動を止めた場合は、上記の Releases から取得したことを確認し、システム設定の「プライバシーとセキュリティ」で「このまま開く」を選びます。[Apple の起動手順](https://support.apple.com/ja-jp/102445)
+
+## ソースから起動
 
 Node.js 24、Rust stable、Xcode Command Line Tools、FFmpeg（`ffprobe` と `libx264` を含む）が必要です。
 
