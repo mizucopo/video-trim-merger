@@ -3729,10 +3729,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "video-trim-merger"
 version = "0.7.2"
 dependencies = [
+ "block2",
  "chrono",
  "libc",
  "objc2",
+ "objc2-app-kit",
  "objc2-foundation",
+ "objc2-uniform-type-identifiers",
  "serde",
  "serde_json",
  "tauri",
