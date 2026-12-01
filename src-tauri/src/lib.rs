@@ -1,6 +1,7 @@
 mod destination;
 mod edit;
 mod media;
+mod merge_audio;
 mod post_export;
 mod render;
 
@@ -13,7 +14,7 @@ use destination::{Destination, directory, suggested_name};
 use edit::{ClipEdits, Plan};
 use media::{Clip, Span};
 use post_export::{SavedExport, TrashResult};
-use render::{Approval, Encode};
+use render::{Approval, Encode, Partial};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, WebviewWindow, async_runtime::spawn_blocking, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -47,7 +48,59 @@ impl Source {
 
 struct Pending {
     destination: Destination,
-    encode: Option<Encode>,
+    render: ExportMethod,
+}
+
+enum ExportMethod {
+    Copy,
+    Partial(Partial),
+    Encode(Encode),
+}
+
+impl ExportMethod {
+    fn prepare(plan: &Plan) -> Result<Self, String> {
+        match render::needs_encoding(plan) {
+            None => Ok(Self::Copy),
+            Some(reason) => Self::after_copy(plan, reason, true),
+        }
+    }
+
+    fn after_copy(plan: &Plan, reason: String, allow_copy: bool) -> Result<Self, String> {
+        match Partial::new(plan, reason.clone()) {
+            Ok(settings) if allow_copy || settings.approval.is_some() => {
+                Ok(Self::Partial(settings))
+            }
+            Ok(_) => Self::full(plan, reason),
+            Err(error) => Self::full(plan, format!("{reason}\n{error}")),
+        }
+    }
+
+    fn full(plan: &Plan, reason: String) -> Result<Self, String> {
+        Encode::new(plan, reason.clone())
+            .map(Self::Encode)
+            .map_err(|error| format!("{reason}\n{error}"))
+    }
+
+    fn approval(&self) -> Option<&Approval> {
+        match self {
+            Self::Copy => None,
+            Self::Partial(settings) => settings.approval.as_ref(),
+            Self::Encode(settings) => Some(&settings.approval),
+        }
+    }
+
+    fn render(
+        &self,
+        plan: &Plan,
+        folder: &Path,
+        progress: impl FnMut(render::Progress),
+    ) -> Result<render::Rendered, String> {
+        match self {
+            Self::Copy => render::copy(plan, folder, progress),
+            Self::Partial(settings) => settings.render(plan, folder, progress),
+            Self::Encode(settings) => render::encode(plan, folder, settings, progress),
+        }
+    }
 }
 
 async fn task<T: Send + 'static>(
@@ -329,17 +382,15 @@ async fn prepare_export(
         };
         plan.verify()?;
         let destination = Destination::new(folder, name, &source.clips, plan)?;
-        let encode = render::needs_encoding(plan)
-            .map(|reason| Encode::new(plan, reason))
-            .transpose()?;
+        let render = ExportMethod::prepare(plan)?;
         let assessment = Assessment {
             path: destination.path.clone(),
             overwrite: destination.overwrites(),
-            reencode: encode.as_ref().map(|settings| settings.approval.clone()),
+            reencode: render.approval().cloned(),
         };
         state.pending = Some(Pending {
             destination,
-            encode,
+            render,
         });
         Ok(Some(assessment))
     })
@@ -366,6 +417,7 @@ async fn export_video(
     app: AppHandle,
     overwrite: bool,
     reencode: bool,
+    partial: Option<bool>,
     progress: Channel<render::Progress>,
 ) -> Result<ExportResult, String> {
     task(app, move |_, state| {
@@ -381,7 +433,11 @@ async fn export_video(
         if pending.destination.overwrites() != overwrite {
             return Err("同名ファイルの上書きを確認してください。".into());
         }
-        if pending.encode.is_some() != reencode {
+        if matches!(pending.render, ExportMethod::Encode(_)) != reencode
+            || (matches!(pending.render, ExportMethod::Partial(_))
+                && pending.render.approval().is_some())
+                != partial.unwrap_or_default()
+        {
             return Err("再エンコードの変更内容を確認してください。".into());
         }
         pending.destination.check()?;
@@ -390,27 +446,33 @@ async fn export_video(
             .prefix(media::STAGING_PREFIX)
             .tempdir_in(pending.destination.parent())
             .map_err(|error| format!("保存先に一時フォルダを作成できません: {error}"))?;
-        let rendered = if let Some(settings) = &pending.encode {
-            render::encode(plan, staging.path(), settings, report)?
-        } else {
-            match render::copy(plan, staging.path(), report) {
-                Ok(rendered) => rendered,
-                Err(reason) => {
-                    report(render::Progress::Preparing);
-                    plan.verify()?;
-                    pending.destination.check()?;
-                    let settings = Encode::new(
+        let rendered = match pending.render.render(plan, staging.path(), report) {
+            Ok(rendered) => rendered,
+            Err(reason) => {
+                if matches!(pending.render, ExportMethod::Encode(_)) {
+                    return Err(reason);
+                }
+                report(render::Progress::Preparing);
+                plan.verify()?;
+                pending.destination.check()?;
+                let render = if matches!(pending.render, ExportMethod::Copy) {
+                    ExportMethod::after_copy(
                         plan,
                         format!("無劣化コピーを検証できませんでした。{reason}"),
-                    )
-                    .map_err(|error| format!("{reason} {error}"))?;
-                    let retry = settings.approval.clone();
-                    state.pending = Some(Pending {
-                        destination: pending.destination,
-                        encode: Some(settings),
-                    });
-                    return Ok(ExportResult::Retry { retry });
-                }
+                        false,
+                    )?
+                } else {
+                    ExportMethod::full(plan, format!("部分処理を検証できませんでした。{reason}"))?
+                };
+                let retry = render
+                    .approval()
+                    .cloned()
+                    .ok_or("変換の確認内容がありません。")?;
+                state.pending = Some(Pending {
+                    destination: pending.destination,
+                    render,
+                });
+                return Ok(ExportResult::Retry { retry });
             }
         };
         plan.verify()?;
