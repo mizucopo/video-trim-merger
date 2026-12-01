@@ -1,0 +1,236 @@
+// @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const invoke = vi.hoisted(() => vi.fn<(command: string) => Promise<unknown>>());
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke,
+  convertFileSrc: () => "asset://preview",
+  Channel: class {
+    constructor(public onmessage: (value: unknown) => void) {}
+  },
+}));
+
+const page = readFileSync("index.html", "utf8");
+const root = "/fixtures";
+const result = {
+  path: `${root}/merged.mp4`,
+  record: "{}",
+  sources: ["first.mp4", "subfolder/second.mp4"],
+};
+const retry = { reason: "再エンコードが必要です。", changes: [] };
+const responses = new Map<string, () => unknown>();
+
+function find<T extends HTMLElement>(selector: string): T {
+  const node = document.querySelector<T>(selector);
+  if (!node) throw new Error(`Missing ${selector}`);
+  return node;
+}
+
+function click(selector: string): void {
+  find<HTMLButtonElement>(selector).click();
+}
+
+function dialog(id: string): HTMLDialogElement {
+  return find<HTMLDialogElement>(`#${id}-dialog`);
+}
+
+async function beginSave(): Promise<void> {
+  click("#apply-edits");
+  await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
+  click("#export");
+  await vi.waitFor(() => expect(find<HTMLButtonElement>("#submit-save").disabled).toBe(false));
+  find<HTMLFormElement>("#save-form").requestSubmit();
+}
+
+async function saveSuccessfully(): Promise<void> {
+  await beginSave();
+  await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+}
+
+async function expectKept(): Promise<void> {
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("dismiss_export_result"));
+  expect(dialog("result").open).toBe(false);
+  expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
+}
+
+beforeEach(async () => {
+  vi.resetModules();
+  invoke.mockReset();
+  document.body.innerHTML = new DOMParser().parseFromString(page, "text/html").body.innerHTML;
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    },
+  );
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  for (const modal of document.querySelectorAll("dialog")) {
+    modal.showModal = () => {
+      modal.open = true;
+    };
+    modal.close = (returnValue = "") => {
+      if (!modal.open) return;
+      modal.returnValue = returnValue;
+      modal.open = false;
+      modal.dispatchEvent(new Event("close"));
+    };
+  }
+  const clips = [...result.sources, "unselected.mp4"].map((relativePath, id) => ({
+    id,
+    name: relativePath.split("/").at(-1),
+    relativePath,
+    duration: 2,
+    width: 160,
+    height: 90,
+    captureDay: null,
+    capturedAt: null,
+  }));
+  responses.clear();
+  responses.set("open_folder", () => ({ root, clips, warnings: [] }));
+  responses.set("preview_path", () => `${root}/first.mp4`);
+  responses.set("apply_edits", () => ({ root, suggestedName: "merged.mp4", duration: 4 }));
+  responses.set("suggest_name", () => "merged.mp4");
+  responses.set("prepare_export", () => ({ path: result.path, overwrite: false, reencode: null }));
+  responses.set("export_video", () => result);
+  responses.set("open_exported_video", () => undefined);
+  responses.set("dismiss_export_result", () => undefined);
+  invoke.mockImplementation(async (command) => {
+    const response = responses.get(command);
+    if (!response) throw new Error(`Unexpected command ${command}`);
+    return response();
+  });
+  await import("../src/main");
+  click("#choose-folder");
+  await vi.waitFor(() => expect(find<HTMLButtonElement>("#choose-folder").disabled).toBe(false));
+  for (const checkbox of [...document.querySelectorAll<HTMLInputElement>(".clip-row input")].slice(
+    0,
+    2,
+  )) {
+    checkbox.click();
+  }
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("export cleanup confirmation", () => {
+  it("lists the saved export's original files and defaults to keeping them", async () => {
+    await saveSuccessfully();
+    expect(find("#result-path").textContent).toBe(result.path);
+    expect(find("#result-count").textContent).toContain("2件");
+    expect(
+      [...document.querySelectorAll("#result-files li")].map((row) => row.textContent),
+    ).toEqual(result.sources);
+    expect(document.activeElement).toBe(find("#keep-sources"));
+    click("#keep-sources");
+    await expectKept();
+  });
+
+  it("keeps the files when the dialog is dismissed without choosing an action", async () => {
+    await saveSuccessfully();
+    const accepted = dialog("result").dispatchEvent(new Event("cancel", { cancelable: true }));
+    expect(accepted).toBe(true);
+    dialog("result").close();
+    await expectKept();
+  });
+
+  it.each([true, false])(
+    "leaves the confirmation open after player launch (success: %s)",
+    async (success) => {
+      if (!success) {
+        responses.set("open_exported_video", () => {
+          throw new Error("既定のプレイヤーがありません");
+        });
+      }
+      await saveSuccessfully();
+      click("#open-result");
+      await vi.waitFor(() => expect(find<HTMLButtonElement>("#open-result").disabled).toBe(false));
+      expect(invoke).toHaveBeenCalledWith("open_exported_video");
+      expect(dialog("result").open).toBe(true);
+      expect(find("#result-error").hidden).toBe(success);
+      if (!success)
+        expect(find("#result-error").textContent).toContain("既定のプレイヤーがありません");
+      click("#keep-sources");
+      await expectKept();
+    },
+  );
+
+  it("moves the files only on confirmation and leaves unselected clips in the library", async () => {
+    responses.set("trash_export_sources", () => ({ movedIds: [0, 1], failures: [] }));
+    await saveSuccessfully();
+    expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
+    click("#trash-sources");
+    await vi.waitFor(() => expect(dialog("result").open).toBe(false));
+    expect(invoke.mock.calls.filter(([command]) => command === "trash_export_sources")).toEqual([
+      ["trash_export_sources"],
+    ]);
+    expect(find("#status").textContent).toContain("2件");
+    expect(
+      [...document.querySelectorAll<HTMLButtonElement>(".clip-target")].map((row) => row.title),
+    ).toEqual(["unselected.mp4"]);
+  });
+
+  it("shows the remaining file and reason when only some moves succeed", async () => {
+    responses.set("trash_export_sources", () => ({
+      movedIds: [0],
+      failures: [{ name: "subfolder/second.mp4", reason: "アクセスが拒否されました" }],
+    }));
+    await saveSuccessfully();
+    click("#trash-sources");
+    await vi.waitFor(() => expect(find("#result-trash-report").hidden).toBe(false));
+    expect(dialog("result").open).toBe(true);
+    expect(find("#result-trash-summary").textContent).toContain("1件を移せませんでした");
+    expect(find("#result-trash-failures li").textContent).toBe(
+      "subfolder/second.mp4：アクセスが拒否されました",
+    );
+    expect(
+      [...document.querySelectorAll<HTMLButtonElement>(".clip-target")].map((row) => row.title),
+    ).toEqual(["subfolder/second.mp4", "unselected.mp4"]);
+    expect(find("#trash-sources").hidden).toBe(true);
+    click("#keep-sources");
+    expect(dialog("result").open).toBe(false);
+  });
+
+  it("does not prompt after a scan", async () => {
+    responses.set("scan_caps", () => ({
+      clips: [
+        { id: 0, ranges: [] },
+        { id: 1, ranges: [] },
+      ],
+    }));
+    click("#scan-caps");
+    await vi.waitFor(() => expect(find("#progress-label").textContent).toContain("検出しました"));
+    expect(dialog("result").open).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
+  });
+
+  it("does not prompt after export verification fails", async () => {
+    responses.set("export_video", () => {
+      throw new Error("出力の検証に失敗しました");
+    });
+    await beginSave();
+    await vi.waitFor(() =>
+      expect(find("#status").textContent).toContain("出力の検証に失敗しました"),
+    );
+    expect(dialog("result").open).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
+  });
+
+  it("does not prompt after cancelling the export retry", async () => {
+    responses.set("export_video", () => ({ retry }));
+    await beginSave();
+    await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+    dialog("confirm").close("cancel");
+    await vi.waitFor(() =>
+      expect(find("#status").textContent).toContain("書き出しを取り消しました"),
+    );
+    expect(dialog("result").open).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
+  });
+});

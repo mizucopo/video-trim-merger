@@ -29,17 +29,13 @@ pub(crate) struct Encode {
     audio: bool,
 }
 
-fn active(plan: &Plan) -> impl Iterator<Item = &Edit> {
-    plan.edits.iter().filter(|edit| !edit.kept.is_empty())
-}
-
 fn whole(edit: &Edit, span: Span) -> bool {
     span.start == 0.0 && span.end == edit.clip.duration
 }
 
 pub(crate) fn needs_encoding(plan: &Plan) -> Option<String> {
-    let first = &active(plan).next()?.clip;
-    active(plan).find_map(|edit| {
+    let first = &plan.adopted_edits().next()?.clip;
+    plan.adopted_edits().find_map(|edit| {
         let clip = &edit.clip;
         if !simple_tracks(clip) {
             Some(format!("{} に追加トラックがあります。", clip.name))
@@ -256,7 +252,8 @@ fn color_options(clip: &Clip) -> Result<ColorConversion, String> {
 
 impl Encode {
     pub(crate) fn new(plan: &Plan, reason: String) -> Result<Self, String> {
-        let first = &active(plan)
+        let first = &plan
+            .adopted_edits()
             .next()
             .ok_or("採用する区間がありません。")?
             .clip;
@@ -266,7 +263,7 @@ impl Encode {
             return Err("書き出しの解像度を決められません。".into());
         }
         let (width, height) = (width.next_multiple_of(2), height.next_multiple_of(2));
-        let audio = active(plan).any(|edit| edit.clip.audio().is_some());
+        let audio = plan.adopted_edits().any(|edit| edit.clip.audio().is_some());
         let mut changes = vec![
             format!("映像を H.264 (CRF 18)・{width} × {height}・{}/{} fps・SDR BT.709 8-bit に統一します。再圧縮で細部が変化します。", fps.0, fps.1),
             "元の表示方向と縦横比に合わせて配置し、収まらない部分は黒帯にします。採用区間の長さは出力フレーム単位に丸めます。".to_string(),
@@ -275,7 +272,7 @@ impl Encode {
             changes.push("音声を AAC 48 kHz ステレオに変換します。素材内で音声のない区間には無音を入れ、映像と同じ時間範囲を使います。".into());
         }
         let mut assumptions = Vec::new();
-        for edit in active(plan) {
+        for edit in plan.adopted_edits() {
             let clip = &edit.clip;
             if !clip.protected_features().is_empty() {
                 return Err(format!(
@@ -325,7 +322,7 @@ impl Encode {
         let mut frame = 0_u64;
         let mut entries = Vec::new();
         let fps = f64::from(self.fps.0) / f64::from(self.fps.1);
-        for edit in active(plan) {
+        for edit in plan.adopted_edits() {
             let native = frame_rate(&edit.clip);
             for &range in &edit.kept {
                 requested += range.length();
@@ -388,7 +385,10 @@ pub(crate) fn copy(
     folder: &Path,
     mut progress: impl FnMut(Progress),
 ) -> Result<Rendered, String> {
-    if let Some(edit) = active(plan).find(|edit| edit.clip.probe.has_spatial_boxes) {
+    if let Some(edit) = plan
+        .adopted_edits()
+        .find(|edit| edit.clip.probe.has_spatial_boxes)
+    {
         return Err(format!(
             "{} のコンテナ固有の360度・立体映像情報を検証できません。",
             edit.clip.name
@@ -401,11 +401,12 @@ pub(crate) fn copy(
     let mut all_audio = 0;
     let mut start_offset = 0.0_f64;
     let mut cursor = 0.0;
-    let first = &active(plan)
+    let first = &plan
+        .adopted_edits()
         .next()
         .ok_or("採用する区間がありません。")?
         .clip;
-    for edit in active(plan) {
+    for edit in plan.adopted_edits() {
         let clip = &edit.clip;
         let streams = packets(&clip.path, Some(clip), true)?;
         for &span in &edit.kept {
@@ -495,7 +496,11 @@ pub(crate) fn copy(
     let bindings = folder.join("sources.ffconcat");
     fs::write(&bindings, list).map_err(|error| error.to_string())?;
     let mut command = output_command();
-    let direct = entries.len() == 1 && whole(active(plan).next().unwrap(), entries[0].source_range);
+    let direct = entries.len() == 1
+        && whole(
+            plan.adopted_edits().next().unwrap(),
+            entries[0].source_range,
+        );
     if direct {
         media::input_options(&mut command)
             .arg("-i")
@@ -556,7 +561,9 @@ pub(crate) fn copy(
     ) || first.video()["codec_tag_string"]
         == output.streams[0]["codec_tag_string"];
     if !dolby_tag_verified
-        || active(plan).any(|edit| edit.clip.protected_features() != protected)
+        || plan
+            .adopted_edits()
+            .any(|edit| edit.clip.protected_features() != protected)
         || !equal_stream(first.video(), &output.streams[0], VIDEO_FIELDS)
         || first
             .audio()
@@ -585,7 +592,7 @@ pub(crate) fn encode(
         });
     };
     report(None);
-    for edit in active(plan) {
+    for edit in plan.adopted_edits() {
         for _ in &edit.kept {
             let (entry, frames) = &timeline[index];
             let duration = round_to_samples(entry.output_range.end)
@@ -1102,6 +1109,44 @@ mod tests {
                 .arg(path),
         )
         .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn publication_lists_only_originals_with_adopted_ranges() {
+        use crate::post_export::SavedExport;
+
+        let input = tempfile::tempdir().unwrap();
+        let root = input.path().canonicalize().unwrap();
+        let first = root.join("first.mp4");
+        let subfolder = root.join("subfolder");
+        fs::create_dir(&subfolder).unwrap();
+        let second = subfolder.join("second.mp4");
+        fixture(&first, "", "160x90", "2025-11-19T12:00:00Z");
+        fixture(&second, ",negate", "160x90", "2025-11-20T12:00:00Z");
+        fs::copy(&first, root.join("fully-excluded.mp4")).unwrap();
+        fs::copy(&first, root.join("unselected.mp4")).unwrap();
+        let (clips, warnings) = media::discover(&root).unwrap();
+        let find = |name| clips.iter().find(|clip| clip.name == name).unwrap();
+        let excluded = find("fully-excluded.mp4");
+        let edits = serde_json::from_value(serde_json::json!([
+            { "id": find("second.mp4").id, "exclusions": [] },
+            { "id": excluded.id, "exclusions": [
+                { "start": 0.0, "end": excluded.duration, "kind": "manual" }
+            ] },
+            { "id": find("first.mp4").id, "exclusions": [] },
+        ]))
+        .unwrap();
+        let plan = Plan::new(&clips, edits, &warnings).unwrap();
+        let stage = tempfile::tempdir_in(&root).unwrap();
+        let destination = Destination::new(&root, "saved.mp4", &clips, &plan).unwrap();
+        let rendered = copy(&plan, stage.path(), |_| {}).unwrap();
+        let saved = SavedExport::install(destination, &rendered.path, stage, &plan).unwrap();
+        assert_eq!(saved.source_names(), ["subfolder/second.mp4", "first.mp4"]);
+        assert_eq!(saved.path, root.join("saved.mp4"));
+        let saved_probe = media::probe(&saved.path).unwrap();
+        assert!(crate::destination::edit_record(&saved_probe.format).is_some());
+        assert!(clips.iter().all(|clip| clip.verify().is_ok()));
     }
 
     #[test]

@@ -24,10 +24,15 @@ type ScanProgress = {
 type Applied = { root: string; suggestedName: string; duration: number };
 type Reencode = { reason: string; changes: string[] };
 type ExportPlan = { path: string; overwrite: boolean; reencode: Reencode | null };
-type ExportResult = {
+type SavedExport = {
   path: string;
   record: string;
-  retry?: Reencode | null;
+  sources: string[];
+};
+type ExportResult = SavedExport | { retry: Reencode };
+type TrashResult = {
+  movedIds: number[];
+  failures: { name: string; reason: string }[];
 };
 type ExportProgress =
   | { stage: "preparing" | "verify" | "save" }
@@ -104,6 +109,16 @@ const ui = {
   result: element("dialog", "result-dialog"),
   resultPath: element("p", "result-path"),
   record: element("pre", "record"),
+  resultSources: element("div", "result-sources"),
+  resultCount: element("p", "result-count"),
+  resultFiles: element("ul", "result-files"),
+  resultTrashReport: element("div", "result-trash-report"),
+  resultTrashSummary: element("p", "result-trash-summary"),
+  resultTrashFailures: element("ul", "result-trash-failures"),
+  resultError: element("p", "result-error"),
+  keepSources: element("button", "keep-sources"),
+  openResult: element("button", "open-result"),
+  trashSources: element("button", "trash-sources"),
 };
 
 let folder: Folder | null = null;
@@ -940,6 +955,15 @@ ui.chooseDestination.addEventListener("click", () => {
   );
 });
 
+function fillList(list: HTMLUListElement, items: string[]): void {
+  list.replaceChildren();
+  for (const item of items) {
+    const row = document.createElement("li");
+    row.textContent = item;
+    list.append(row);
+  }
+}
+
 function confirm(
   title: string,
   message: string,
@@ -949,13 +973,7 @@ function confirm(
   ui.confirmHeading.textContent = title;
   ui.confirmMessage.textContent = message;
   ui.confirmAction.textContent = action;
-  ui.confirmChanges.replaceChildren(
-    ...changes.map((change) => {
-      const row = document.createElement("li");
-      row.textContent = change;
-      return row;
-    }),
-  );
+  fillList(ui.confirmChanges, changes);
   ui.confirmChanges.hidden = changes.length === 0;
   ui.confirm.returnValue = "";
   ui.confirm.showModal();
@@ -1018,6 +1036,124 @@ function formatRecord(record: string): string {
   }
 }
 
+function removeMovedClips(ids: number[]): void {
+  const moved = new Set(ids);
+  for (const id of moved) {
+    clips.delete(id);
+    exclusions.delete(id);
+  }
+  order = order.filter((id) => !moved.has(id));
+  if (!order.length) manuallyOrdered = false;
+  invalidate(true);
+  renderLibrary();
+  renderOrder();
+  if (activeId !== null && moved.has(activeId)) {
+    selectClip(order[0] ?? clips.keys().next().value ?? null);
+  }
+}
+
+function resultError(message = ""): void {
+  ui.resultError.textContent = message;
+  ui.resultError.hidden = !message;
+}
+
+async function showExportResult(result: SavedExport): Promise<void> {
+  ui.resultPath.textContent = result.path;
+  ui.record.textContent = formatRecord(result.record);
+  ui.resultCount.textContent = `対象の元動画：${result.sources.length}件`;
+  fillList(ui.resultFiles, result.sources);
+  ui.resultSources.hidden = false;
+  ui.resultTrashReport.hidden = true;
+  ui.keepSources.textContent = "元動画を残す";
+  ui.keepSources.disabled = false;
+  ui.openResult.disabled = false;
+  ui.trashSources.hidden = false;
+  ui.trashSources.disabled = false;
+  resultError();
+
+  const listeners = new AbortController();
+  const options = { signal: listeners.signal };
+  let moving = false;
+  ui.result.addEventListener(
+    "cancel",
+    (event) => {
+      if (moving) event.preventDefault();
+    },
+    options,
+  );
+  ui.keepSources.addEventListener("click", () => ui.result.close(), options);
+  ui.openResult.addEventListener(
+    "click",
+    async () => {
+      ui.openResult.disabled = true;
+      ui.trashSources.disabled = true;
+      resultError();
+      try {
+        await invoke("open_exported_video");
+      } catch (error) {
+        if (!listeners.signal.aborted) {
+          resultError(`動画を確認するためのプレイヤーを開けませんでした。\n${String(error)}`);
+        }
+      } finally {
+        if (!listeners.signal.aborted) {
+          ui.openResult.disabled = false;
+          ui.trashSources.disabled = false;
+        }
+      }
+    },
+    options,
+  );
+  ui.trashSources.addEventListener(
+    "click",
+    async () => {
+      moving = true;
+      ui.keepSources.disabled = true;
+      ui.openResult.disabled = true;
+      ui.trashSources.disabled = true;
+      resultError();
+      try {
+        const { movedIds, failures } = await invoke<TrashResult>("trash_export_sources");
+        const summary = `${movedIds.length}件の元動画をゴミ箱に移しました。`;
+        if (movedIds.length) {
+          removeMovedClips(movedIds);
+          status(summary);
+        }
+        if (!failures.length) {
+          ui.result.close();
+          return;
+        }
+        ui.resultTrashSummary.textContent = `${summary} ${failures.length}件を移せませんでした。`;
+        fillList(
+          ui.resultTrashFailures,
+          failures.map(({ name, reason }) => `${name}：${reason}`),
+        );
+        ui.resultSources.hidden = true;
+        ui.trashSources.hidden = true;
+        ui.resultTrashReport.hidden = false;
+        ui.keepSources.textContent = "閉じる";
+      } catch (error) {
+        resultError(`ゴミ箱に移せませんでした。\n${String(error)}`);
+      } finally {
+        moving = false;
+        ui.keepSources.disabled = false;
+        ui.openResult.disabled = false;
+        ui.trashSources.disabled = false;
+        if (ui.result.open) ui.keepSources.focus();
+      }
+    },
+    options,
+  );
+
+  const closed = new Promise<void>((resolve) => {
+    ui.result.addEventListener("close", () => resolve(), { once: true });
+  });
+  ui.result.showModal();
+  ui.keepSources.focus();
+  await closed;
+  listeners.abort();
+  await invoke("dismiss_export_result");
+}
+
 ui.saveForm.addEventListener("submit", (event) => {
   event.preventDefault();
   saveError();
@@ -1041,15 +1177,13 @@ ui.saveForm.addEventListener("submit", (event) => {
       ui.player.pause();
       const overwrite = plan.overwrite;
       let result = await exportVideo(overwrite, plan.reencode !== null);
-      if (result.retry) {
+      if ("retry" in result) {
         if (!(await approveReencode(result.retry))) return;
         result = await exportVideo(overwrite, true);
       }
-      if (result.retry || !result.path) throw new Error("書き出しを完了できませんでした。");
+      if ("retry" in result) throw new Error("書き出しを完了できませんでした。");
       showProgress("書き出しました。", 100, result.path);
-      ui.resultPath.textContent = result.path;
-      ui.record.textContent = formatRecord(result.record);
-      ui.result.showModal();
+      await showExportResult(result);
     },
     (error) => {
       if (ui.save.open) saveError(error);

@@ -131,6 +131,10 @@ impl Plan {
         })
     }
 
+    pub(crate) fn adopted_edits(&self) -> impl Iterator<Item = &Edit> {
+        self.edits.iter().filter(|edit| !edit.kept.is_empty())
+    }
+
     pub(crate) fn verify(&self) -> Result<(), String> {
         for edit in &self.edits {
             edit.clip.verify()?;

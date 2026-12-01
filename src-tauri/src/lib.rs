@@ -1,6 +1,7 @@
 mod destination;
 mod edit;
 mod media;
+mod post_export;
 mod render;
 
 use std::collections::{HashMap, HashSet};
@@ -11,6 +12,7 @@ use std::sync::Mutex;
 use destination::{Destination, directory, suggested_name};
 use edit::{ClipEdits, Plan};
 use media::{Clip, Span};
+use post_export::{SavedExport, TrashResult};
 use render::{Approval, Encode};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, async_runtime::spawn_blocking, ipc::Channel};
@@ -22,6 +24,7 @@ struct AppState {
     source: Option<Source>,
     plan: Option<Plan>,
     pending: Option<Pending>,
+    saved: Option<SavedExport>,
 }
 
 struct Source {
@@ -149,6 +152,7 @@ async fn scan_caps(
             .collect::<Result<Vec<_>, _>>()?;
         state.plan = None;
         state.pending = None;
+        state.saved = None;
         let count = clips.len();
         let total = clips.iter().map(|clip| clip.duration).sum();
         let mut scanned = 0.0;
@@ -271,6 +275,7 @@ async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<Applied, S
     task(app, move |_, state| {
         state.plan = None;
         state.pending = None;
+        state.saved = None;
         let source = state
             .source
             .as_ref()
@@ -328,6 +333,7 @@ async fn prepare_export(
 ) -> Result<Assessment, String> {
     task(app, move |_, state| {
         state.pending = None;
+        state.saved = None;
         let source = state
             .source
             .as_ref()
@@ -353,12 +359,16 @@ async fn prepare_export(
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportResult {
-    path: PathBuf,
-    record: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retry: Option<Approval>,
+#[serde(untagged)]
+enum ExportResult {
+    Retry {
+        retry: Approval,
+    },
+    Saved {
+        path: PathBuf,
+        record: String,
+        sources: Vec<String>,
+    },
 }
 
 #[tauri::command]
@@ -369,6 +379,7 @@ async fn export_video(
     progress: Channel<render::Progress>,
 ) -> Result<ExportResult, String> {
     task(app, move |_, state| {
+        state.saved = None;
         let report = |update| {
             let _ = progress.send(update);
         };
@@ -408,22 +419,63 @@ async fn export_video(
                         destination: pending.destination,
                         encode: Some(settings),
                     });
-                    return Ok(ExportResult {
-                        path: PathBuf::new(),
-                        record: String::new(),
-                        retry: Some(retry),
-                    });
+                    return Ok(ExportResult::Retry { retry });
                 }
             }
         };
         plan.verify()?;
         report(render::Progress::Save);
-        pending.destination.install(&rendered.path, staging)?;
-        Ok(ExportResult {
-            path: pending.destination.path,
+        let saved = SavedExport::install(pending.destination, &rendered.path, staging, plan)?;
+        let result = ExportResult::Saved {
+            path: saved.path.clone(),
             record: rendered.record,
-            retry: None,
-        })
+            sources: saved.source_names(),
+        };
+        state.saved = Some(saved);
+        Ok(result)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_exported_video(app: AppHandle) -> Result<(), String> {
+    task(app, |_, state| {
+        state
+            .saved
+            .as_ref()
+            .ok_or("保存した動画がありません。")?
+            .open()
+    })
+    .await
+}
+
+#[tauri::command]
+async fn dismiss_export_result(app: AppHandle) -> Result<(), String> {
+    task(app, |_, state| {
+        state.saved = None;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn trash_export_sources(app: AppHandle) -> Result<TrashResult, String> {
+    task(app, |_, state| {
+        let saved = state.saved.as_mut().ok_or("保存した動画がありません。")?;
+        let source = state.source.as_mut().ok_or("入力フォルダがありません。")?;
+        let result = saved.trash_sources();
+        if !result.moved_ids.is_empty() {
+            let moved: HashSet<_> = result.moved_ids.iter().copied().collect();
+            source.clips.retain(|clip| !moved.contains(&clip.id));
+            for clip in &mut source.clips {
+                result.refresh_identity(&clip.path, &mut clip.identity);
+            }
+            source.previews.retain(|id, _| !moved.contains(id));
+            source.thumbnails.retain(|(id, _), _| !moved.contains(id));
+            state.plan = None;
+            state.pending = None;
+        }
+        Ok(result)
     })
     .await
 }
@@ -443,6 +495,9 @@ pub fn run() {
             pick_destination,
             prepare_export,
             export_video,
+            open_exported_video,
+            dismiss_export_result,
+            trash_export_sources,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Tauri application");

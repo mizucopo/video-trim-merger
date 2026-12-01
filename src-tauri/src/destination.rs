@@ -1,12 +1,11 @@
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
 use crate::edit::Plan;
-use crate::media::{self, Clip, FileIdentity};
+use crate::media::{self, Clip, FileIdentity, directory_identity};
 
 pub(crate) fn directory(path: &Path) -> Result<PathBuf, String> {
     let path = path.canonicalize().map_err(|error| error.to_string())?;
@@ -56,7 +55,7 @@ impl Destination {
             return Err("拡張子が .mp4 のファイル名を入力してください。".into());
         }
         let folder = directory(folder)?;
-        let folder_identity = dir_identity(&folder)?;
+        let folder_identity = directory_identity(&folder)?;
         let path = folder.join(filename);
         let existing = identity_at(&path)?;
         if let Some(identity) = &existing {
@@ -100,7 +99,7 @@ impl Destination {
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
-        if dir_identity(self.parent())? != self.folder_identity {
+        if directory_identity(self.parent())? != self.folder_identity {
             return Err("保存先のフォルダが変更されました。".into());
         }
         if identity_at(&self.path)? != self.existing {
@@ -127,7 +126,7 @@ impl Destination {
             if !approved.same_contents(&moved) {
                 return Err("上書き確認後に保存先が変更されました。".into());
             }
-            if dir_identity(self.parent())? != self.folder_identity {
+            if directory_identity(self.parent())? != self.folder_identity {
                 return Err("保存先のフォルダが変更されました。".into());
             }
             move_exclusive(staged, &self.path)
@@ -159,14 +158,6 @@ fn identity_at(path: &Path) -> Result<Option<FileIdentity>, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("保存先を確認できません: {error}")),
     }
-}
-
-fn dir_identity(path: &Path) -> Result<(u64, u64), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_dir() {
-        return Err("保存先フォルダを利用できません。".into());
-    }
-    Ok((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(target_os = "macos")]
@@ -215,7 +206,7 @@ mod tests {
         fs::write(&output, b"staged").unwrap();
         let destination = Destination {
             path: path.clone(),
-            folder_identity: dir_identity(dir.path()).unwrap(),
+            folder_identity: directory_identity(dir.path()).unwrap(),
             existing: None,
         };
         fs::write(&path, b"competitor").unwrap();
@@ -230,7 +221,7 @@ mod tests {
         fs::write(&path, b"approved").unwrap();
         let destination = Destination {
             path: path.clone(),
-            folder_identity: dir_identity(dir.path()).unwrap(),
+            folder_identity: directory_identity(dir.path()).unwrap(),
             existing: Some(FileIdentity::read(&path).unwrap()),
         };
         let staging = tempfile::tempdir_in(dir.path()).unwrap();
@@ -253,7 +244,7 @@ mod tests {
         fs::write(&path, b"approved").unwrap();
         let destination = Destination {
             path: path.clone(),
-            folder_identity: dir_identity(dir.path()).unwrap(),
+            folder_identity: directory_identity(dir.path()).unwrap(),
             existing: Some(FileIdentity::read(&path).unwrap()),
         };
         let staging = tempfile::tempdir_in(dir.path()).unwrap();
