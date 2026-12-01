@@ -9,7 +9,7 @@ import {
   type Range,
 } from "./lib/edits";
 
-type Folder = { root: string; name: string; clips: Clip[]; warnings: string[] };
+type Folder = { root: string; clips: Clip[]; warnings: string[] };
 type Scan = { clips: { id: number; ranges: Range[]; error?: string | null }[] };
 type ScanProgress = {
   index: number;
@@ -54,8 +54,9 @@ function element<K extends keyof HTMLElementTagNameMap>(
 
 const ui = {
   chooseFolder: element("button", "choose-folder"),
+  folderGuide: element("p", "folder-guide"),
   folderInfo: element("div", "folder-info"),
-  folderName: element("strong", "folder-name"),
+  folderPath: element("strong", "folder-path"),
   libraryEmpty: element("p", "library-empty"),
   clips: element("ul", "clips"),
   scan: element("button", "scan-caps"),
@@ -850,9 +851,9 @@ ui.chooseFolder.addEventListener("click", () => {
     manuallyOrdered = false;
     exclusions = new Map();
     invalidate();
+    ui.folderPath.textContent = next.root;
+    ui.folderGuide.hidden = true;
     ui.folderInfo.hidden = false;
-    ui.folderName.textContent = next.name;
-    ui.folderName.title = next.root;
     renderLibrary();
     renderOrder();
     selectClip(next.clips[0]?.id ?? null, true);

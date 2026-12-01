@@ -127,12 +127,18 @@ input[type="range"] {
   border-bottom: 1px solid var(--edge);
   background: #1c1f24;
 }
+#choose-folder {
+  flex-shrink: 0;
+}
 .folder-info {
   display: grid;
   gap: 2px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
-.folder-info strong,
+#folder-path {
+  white-space: pre-wrap;
+}
 #preview-name,
 #editor-note {
   overflow: hidden;
@@ -684,11 +690,5 @@ pre {
     min-height: 72px;
     max-height: 185px;
     flex-basis: auto;
-  }
-  .app-header {
-    flex-wrap: wrap;
-  }
-  .folder-info {
-    flex: 1 1 100%;
   }
 }
