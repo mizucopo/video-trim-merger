@@ -108,9 +108,18 @@ pub(crate) struct FileIdentity {
 impl FileIdentity {
     #[cfg(unix)]
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(&fs::symlink_metadata(path)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn from_file(file: &File) -> io::Result<Self> {
+        Self::from_metadata(&file.metadata()?)
+    }
+
+    #[cfg(unix)]
+    fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = fs::symlink_metadata(path)?;
         if !metadata.is_file() {
             return Err(io::Error::other("通常のファイルを確認できません。"));
         }
@@ -151,6 +160,11 @@ impl FileIdentity {
 
     pub(crate) fn file_key(&self) -> FileKey {
         self.key
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn size(&self) -> u64 {
+        self.size
     }
 
     // A rename can update ctime without changing the inode or the data.
