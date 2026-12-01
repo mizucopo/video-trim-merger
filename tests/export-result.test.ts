@@ -119,6 +119,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("updates the scan button as videos are deselected", () => {
+  const scan = find<HTMLButtonElement>("#scan-caps");
+  const first = find<HTMLInputElement>(".clip-row:first-child input");
+  const second = find<HTMLInputElement>(".clip-row:nth-child(2) input");
+
+  expect(scan.disabled).toBe(false);
+  expect(scan.textContent).toBe("選択した2本から不要な区間を探す");
+  first.click();
+  expect(scan.disabled).toBe(false);
+  expect(scan.textContent).toBe("選択した1本から不要な区間を探す");
+  second.click();
+  expect(scan.disabled).toBe(true);
+  expect(scan.textContent).toBe("選択した動画から不要な区間を探す");
+});
+
 describe("save destination", () => {
   it("does not export when the native save dialog is cancelled", async () => {
     responses.set("prepare_export", () => null);

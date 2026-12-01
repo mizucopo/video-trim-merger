@@ -230,11 +230,10 @@ function invalidate(): void {
 
 function renderButtons(): void {
   const selected = activeId !== null && order.includes(activeId);
+  const scanTarget = order.length === 0 ? "動画" : `${order.length}本`;
   ui.chooseFolder.disabled = busy;
   ui.scan.disabled = busy || order.length === 0;
-  ui.scan.textContent = order.length
-    ? `選択した${order.length}本をスキャン`
-    : "選択した動画をスキャン";
+  ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
   ui.export.disabled = busy || appliedDuration === null;
