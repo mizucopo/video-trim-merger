@@ -8,9 +8,14 @@ project_name: video-trim-merger
 project_version: 0.1.0
 repo_template_policy_ruleset_source: false
 rust_version: stable
+tauri_distribution_licenses: []
+tauri_distribution_smoke: true
 tauri_identifier: dev.mizu.video-trim-merger
 tauri_package_name: video-trim-merger
 tauri_product_name: Video Trim Merger
+tauri_release_commit: main
+tauri_release_targets:
+- aarch64-apple-darwin
 tauri_version: 0.1.0
 use_chrome_extension: false
 use_dependabot_docker_compose: false
@@ -21,7 +26,8 @@ use_gh_actions_cargo_audit: false
 use_gh_actions_codeql: false
 use_gh_actions_native_pr: false
 use_gh_actions_release: false
-use_gh_actions_tauri_build: false
+use_gh_actions_tauri_build: true
+use_gh_actions_tauri_homebrew_notify: false
 use_mit_license: false
 use_python: false
 use_repo_template_policy: true

@@ -1,0 +1,2997 @@
+#!/usr/bin/env python3
+"""Number main once, then build and publish that exact commit in the same run."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+
+# Release commands use argument lists, never a shell.
+import subprocess  # nosec B404
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import zipfile
+from pathlib import Path
+from urllib import error, parse, request
+
+POLICY = ".github/release.json"
+TAURI_NUMBERING_TAG = "Repo Template Tauri Release "
+LEVELS = {"patch", "minor", "major"}
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+# The first nonnumeric prerelease character uniquely splits the identifier.
+SEMVER = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
+)
+
+
+class PreparationError(Exception):
+    """A condition requires attention; never silently relax the contract."""
+
+
+def require(condition, message):
+    if not condition:
+        raise PreparationError(message)
+
+
+def canonical(value):
+    return json.dumps(
+        value, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+    ).encode()
+
+
+def run(*args, data=None, env=None, cwd=None):
+    # Executables and argv come from reviewed release code or its validated policy.
+    result = subprocess.run(  # nosec B603
+        args, input=data, capture_output=True, cwd=cwd, env=env
+    )
+    require(
+        result.returncode == 0,
+        f"{args[0]} failed: {result.stderr.decode(errors='replace')[:1000]}",
+    )
+    return result.stdout
+
+
+def output(name, value):
+    value = str(value)
+    require("\n" not in value and "\r" not in value, f"Invalid output: {name}")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+            stream.write(f"{name}={value}\n")
+
+
+def safe_path(path):
+    require(
+        isinstance(path, str)
+        and path
+        and not path.startswith(("/", "-"))
+        and "\\" not in path
+        and not any(c in path for c in "\r\n\0")
+        and all(part not in {".", "..", ""} for part in path.split("/")),
+        f"Invalid repository path: {path!r}",
+    )
+    return path
+
+
+def version_key(version, scheme):
+    if scheme == "chrome":
+        require(
+            isinstance(version, str)
+            and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,3}", version),
+            f"Invalid Chrome version: {version}",
+        )
+        parts = list(map(int, version.split(".")))
+        require(
+            any(parts) and max(parts) <= 65535,
+            f"Chrome version out of range: {version}",
+        )
+        return tuple(parts + [0] * (4 - len(parts)))
+    match = SEMVER.fullmatch(version) if isinstance(version, str) else None
+    require(match, f"Invalid SemVer: {version}")
+    core = tuple(map(int, match.groups()[:3]))
+    pre = match.group(4)
+    # Numeric identifiers precede nonnumeric identifiers; stable follows prerelease.
+    if pre is None:
+        return core, 1, ()
+    identifiers = tuple(
+        (0, int(item)) if item.isdigit() else (1, item) for item in pre.split(".")
+    )
+    return core, 0, identifiers
+
+
+def bump(version, level, scheme):
+    require(level in LEVELS, f"Unsupported release level: {level}")
+    version_key(version, scheme)
+    if scheme == "chrome":
+        parts = list(map(int, version.split(".")))
+        parts += [0] * max(0, 3 - len(parts))
+        index = {"major": 0, "minor": 1, "patch": len(parts) - 1}[level]
+        parts[index] += 1
+        require(
+            parts[index] <= 65535, f"Chrome {level} component exceeds 65535: {version}"
+        )
+        for i in range(index + 1, len(parts)):
+            parts[i] = 0
+        return ".".join(map(str, parts))
+    match = SEMVER.fullmatch(version)
+    parts = list(map(int, match.groups()[:3]))
+    if match.group(4) and level == "patch":
+        identifiers = match.group(4).split(".")
+        require(
+            identifiers[-1].isdigit(),
+            "Prerelease needs an explicit numeric channel sequence",
+        )
+        identifiers[-1] = str(int(identifiers[-1]) + 1)
+        return ".".join(map(str, parts)) + "-" + ".".join(identifiers)
+    index = {"major": 0, "minor": 1, "patch": 2}[level]
+    parts[index] = 1 if level == "major" and parts[0] == 0 else parts[index] + 1
+    for i in range(index + 1, 3):
+        parts[i] = 0
+    return ".".join(map(str, parts))
+
+
+def revision_number(value):
+    require(
+        isinstance(value, str) and re.fullmatch(r"r(?:0|[1-9][0-9]*)", value),
+        f"Invalid revision: {value!r}; expected rN",
+    )
+    return int(value[1:])
+
+
+def publication(policy, version, revision=None):
+    spec = policy["publication"]
+    source_commit = spec.get("tag_source_commit") is True
+    if revision is not None:
+        if source_commit:
+            require(
+                re.fullmatch(r"r[0-9]+", revision),
+                "Invalid authored image revision",
+            )
+        else:
+            revision_number(revision)
+    context = {
+        "version": version,
+        "revision": revision or "r0",
+        "revision_suffix": (
+            f"-{revision}"
+            if revision is not None and (source_commit or revision != "r0")
+            else ""
+        ),
+    }
+    try:
+        tag = spec["release_tag"].format_map(context)
+        images = [
+            # SemVer cannot contain '_'; preserve metadata without aliasing '-'.
+            {**image, "tag": image["tag"].format_map(context).replace("+", "_")}
+            for image in spec["images"]
+        ]
+    except (KeyError, ValueError) as exc:
+        raise PreparationError(f"Invalid publication tag template: {exc}") from exc
+    run("git", "check-ref-format", f"refs/tags/{tag}")
+    for image in images:
+        require(
+            re.fullmatch(r"[a-z0-9][a-z0-9_-]*", image["name"])
+            and image["name"] != "release_tag",
+            f"Invalid/reserved publication setting name: {image['name']}",
+        )
+        require(
+            re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", image["tag"])
+            and image["tag"] not in image.get("aliases", [])
+            and image["tag"] != "latest",
+            f"Invalid immutable image tag: {image['name']}",
+        )
+        run(
+            "git",
+            "check-ref-format",
+            f"refs/heads/automation/docker-images/{image['tag']}",
+        )
+    require(
+        len({(i["repository"], i["tag"]) for i in images}) == len(images),
+        "Duplicate immutable image tags",
+    )
+    require(
+        len({i["name"] for i in images}) == len(images),
+        "Duplicate publication setting names",
+    )
+    require(
+        spec.get("latest_image") is None
+        or spec["latest_image"] in {i["name"] for i in images},
+        "latest_image does not name a declared image",
+    )
+    return {
+        "release_tag": tag,
+        **({"rust": rust_config(spec["rust"])} if "rust" in spec else {}),
+        "images": images,
+        "release_paths": spec["release_paths"],
+        "latest_image": spec.get("latest_image"),
+        "github_release": spec["github_release"],
+        "is_prerelease": (
+            spec["github_release_prerelease"]
+            if "github_release_prerelease" in spec
+            else policy["version"]["scheme"] != "chrome"
+            and version_key(version, "semver")[1] == 0
+        ),
+    }
+
+
+def choose(
+    policy,
+    base_version,
+    level,
+    explicit_minimum,
+    occupied,
+    base_revision=None,
+    input_version=None,
+    explicit_revision=None,
+    *,
+    initial=False,
+):
+    scheme = policy["version"]["scheme"]
+    if scheme == "upstream-revision":
+        version = input_version or base_version
+        precedence = version_key(version, "semver")
+        base_precedence = version_key(base_version, "semver")
+        require(precedence >= base_precedence, "Upstream version would decrease")
+        floor = (
+            revision_number(base_revision or "r0") + 1
+            if precedence == base_precedence and not initial
+            else 0
+        )
+        if explicit_revision is not None:
+            require(
+                revision_number(explicit_revision) >= floor,
+                "Explicit revision does not meet required increment",
+            )
+            floor = revision_number(explicit_revision)
+        revision = f"r{floor}"
+    else:
+        pre = SEMVER.fullmatch(base_version).group(4) if scheme == "semver" else None
+        if pre and level != "patch":
+            require(
+                explicit_minimum is not None,
+                "Prerelease core/stable transition needs an explicit version minimum",
+            )
+        if (
+            pre
+            and level == "patch"
+            and not pre.split(".")[-1].isdigit()
+            and explicit_minimum is not None
+        ):
+            # No automatic sequence exists; an explicit transition must exceed base.
+            version = base_version
+        else:
+            version = bump(base_version, level, scheme)
+        if explicit_minimum is not None:
+            minimum_key = version_key(explicit_minimum, scheme)
+            required_key = version_key(version, scheme)
+            if scheme == "semver" and required_key[1] == 1:
+                # A core increment may start a prerelease at that same core.
+                # Existing prerelease patch sequences still use full precedence.
+                minimum_key, required_key = minimum_key[0], required_key[0]
+            require(
+                minimum_key >= required_key
+                and version_key(explicit_minimum, scheme)
+                > version_key(base_version, scheme),
+                f"Explicit minimum {explicit_minimum} does not meet {level} "
+                f"increment from {base_version}",
+            )
+            version = explicit_minimum
+        revision = None
+    for _ in range(100):
+        plan = publication(policy, version, revision)
+        require(
+            not plan["release_tag"].startswith("-"),
+            "Release tag must not start with '-'",
+        )
+        collisions = occupied(plan)
+        if not collisions:
+            return version, revision, plan
+        next_version, next_revision = (
+            (version, f"r{revision_number(revision) + 1}")
+            if revision is not None
+            else (bump(version, "patch", scheme), None)
+        )
+        next_plan = publication(policy, next_version, next_revision)
+        objects = {
+            "release_tag": lambda p: p["release_tag"],
+            **{
+                image["name"]: lambda p, name=image["name"]: next(
+                    i["tag"] for i in p["images"] if i["name"] == name
+                )
+                for image in plan["images"]
+            },
+        }
+        for name in collisions:
+            require(name in objects, f"Unknown collision target: {name}")
+            require(
+                objects[name](plan) != objects[name](next_plan),
+                f"Publication setting {name} cannot advance its colliding tag",
+            )
+        version, revision = next_version, next_revision
+    raise PreparationError(
+        "No unused version after 100 candidates; inspect publication settings"
+    )
+
+
+def get_field(data, keys):
+    for key in keys:
+        require(
+            isinstance(data, list) if isinstance(key, int) else isinstance(data, dict),
+            "Version path container does not match its key",
+        )
+        data = data[key]
+    return data
+
+
+def lock_package_index(data, spec):
+    matches = [
+        index
+        for index, package in enumerate(data.get("package", []))
+        if package.get("name") == spec["package"]
+        and (not spec.get("package_manifest") or "source" not in package)
+    ]
+    if not matches and spec.get("optional_package"):
+        return None
+    require(len(matches) == 1, f"Missing or ambiguous root package in {spec['path']}")
+    return matches[0]
+
+
+def read_field(blob, spec):
+    text = blob.decode()
+    if spec["format"] == "text":
+        require(
+            len(text.strip().splitlines()) == 1,
+            f"Expected one version line: {spec['path']}",
+        )
+        return text.strip()
+    data = json.loads(text) if spec["format"] == "json" else tomllib.loads(text)
+    if spec["format"] == "toml-lock":
+        index = lock_package_index(data, spec)
+        return data["package"][index]["version"] if index is not None else None
+    return get_field(data, spec["key"])
+
+
+def json_field_span(text, keys, index=0):
+    """Locate one JSON value without changing whitespace or other fields."""
+    decoder = json.JSONDecoder()
+
+    def space(index):
+        while index < len(text) and text[index].isspace():
+            index += 1
+        return index
+
+    index = space(index)
+    if not keys:
+        _, end = decoder.raw_decode(text, index)
+        return index, end
+    opening = text[index]
+    require(opening in {"{", "["}, "JSON version path is not a container")
+    closing = "}" if opening == "{" else "]"
+    index, ordinal = space(index + 1), 0
+    while text[index] != closing:
+        if opening == "{":
+            key, index = decoder.raw_decode(text, index)
+            index = space(index)
+            require(text[index] == ":", "Invalid JSON property")
+            index = space(index + 1)
+        else:
+            key = ordinal
+        _, end = decoder.raw_decode(text, index)
+        if key == keys[0]:
+            return json_field_span(text, keys[1:], index)
+        index = space(end)
+        if text[index] != ",":
+            break
+        index, ordinal = space(index + 1), ordinal + 1
+    raise PreparationError("JSON version field was not found")
+
+
+def cargo_dependency_ids(packages, name):
+    matches = [package for package in packages if package["name"] == name]
+    versions = [package["version"] for package in matches]
+    if len(matches) == 1:
+        return [name]
+    identifiers = []
+    for package in matches:
+        version = package["version"]
+        identifier = f"{name} {version}"
+        if "source" in package and versions.count(version) > 1:
+            identifier += f" ({package['source']})"
+        identifiers.append(identifier)
+    return identifiers
+
+
+def update_cargo_dependency_ids(text, previous, packages, name):
+    # Cargo qualifies dependency references when crates share a name or version.
+    current = cargo_dependency_ids(packages, name)
+    replacements = {
+        old: new for old, new in zip(previous, current, strict=True) if old != new
+    }
+    if not replacements:
+        return text
+    for package in packages:
+        if "dependencies" in package:
+            package["dependencies"] = [
+                replacements.get(dependency, dependency)
+                for dependency in package["dependencies"]
+            ]
+    return re.sub(
+        r'^([ \t]*)"([^"\n]+)"(?=,[ \t]*$)',
+        lambda match: (
+            match[1] + json.dumps(replacements[match[2]])
+            if match[2] in replacements
+            else match[0]
+        ),
+        text,
+        flags=re.M,
+    )
+
+
+def write_field(blob, spec, value):
+    old = read_field(blob, spec)
+    if old == value or (old is None and spec.get("optional_package")):
+        return blob
+    if spec["format"] == "text":
+        return (value + "\n").encode()
+    if spec["format"] == "json":
+        text = blob.decode()
+        start, end = json_field_span(text, spec["key"])
+        updated = text[:start] + json.dumps(value, ensure_ascii=False) + text[end:]
+        expected = json.loads(text)
+        get_field(expected, spec["key"][:-1])[spec["key"][-1]] = value
+        require(json.loads(updated) == expected, "Unexpected JSON version changes")
+        return updated.encode()
+    text = blob.decode()
+    expected = tomllib.loads(text)
+    if spec["format"] == "toml-lock":
+        chunks = re.split(r"(?=^\[\[package\]\]\s*$)", text, flags=re.M)
+        packages = expected["package"]
+        require(
+            len(chunks) == len(packages) + 1,
+            f"Cannot locate packages in {spec['path']}",
+        )
+        index = lock_package_index(expected, spec)
+        package_block = index + 1
+        chunks[package_block], count = re.subn(
+            r'^version\s*=\s*"[^"\n]*"',
+            f'version = "{value}"',
+            chunks[package_block],
+            count=1,
+            flags=re.M,
+        )
+        text = "".join(chunks)
+        previous_ids = (
+            cargo_dependency_ids(packages, spec["package"])
+            if spec.get("package_manifest")
+            else ()
+        )
+        packages[index]["version"] = value
+        if previous_ids:
+            text = update_cargo_dependency_ids(
+                text, previous_ids, packages, spec["package"]
+            )
+    else:
+        section = ".".join(spec["key"][:-1])
+        pattern = r"(^\[" + re.escape(section) + r"\][^\n]*\n)(.*?)(?=^\[|\Z)"
+        match = re.search(pattern, text, re.M | re.S)
+        require(match, f"Missing version table: {spec['path']}")
+        body, count = re.subn(
+            r"^" + re.escape(spec["key"][-1]) + r'\s*=\s*"[^"\n]*"',
+            f'{spec["key"][-1]} = "{value}"',
+            match.group(2),
+            count=1,
+            flags=re.M,
+        )
+        text = text[: match.start(2)] + body + text[match.end(2) :]
+        get_field(expected, spec["key"][:-1])[spec["key"][-1]] = value
+    require(
+        count == 1 and read_field(text.encode(), spec) == value,
+        f"Cannot safely update {spec['path']}",
+    )
+    require(
+        expected == tomllib.loads(text), f"Unexpected TOML changes in {spec['path']}"
+    )
+    return text.encode()
+
+
+class Git:
+    def __init__(self, root="."):
+        self.root = str(Path(root).resolve())
+
+    def command(self, *args, data=None, env=None):
+        return run(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            self.root,
+            *args,
+            data=data,
+            env=env,
+        )
+
+    def text(self, *args):
+        return self.command(*args).decode().strip()
+
+    def entries(self, tree):
+        result = {}
+        for line in self.command("ls-tree", "-rz", tree).split(b"\0"):
+            if not line:
+                continue
+            header, path = line.split(b"\t", 1)
+            mode, kind, oid = header.decode().split()
+            result[path.decode()] = (mode, kind, oid)
+        return result
+
+    def blob(self, tree, path, optional=False):
+        entry = self.entries(tree).get(safe_path(path))
+        if entry is None and optional:
+            return None
+        require(
+            entry and entry[0] in {"100644", "100755"} and entry[1] == "blob",
+            f"Missing regular data file: {path} at {tree}",
+        )
+        return self.command("cat-file", "blob", entry[2])
+
+    def patch_tree(self, tree, changes, modes=None):
+        entries = self.entries(tree)
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
+            self.command("read-tree", tree, env=env)
+            for path, data in changes.items():
+                safe_path(path)
+                if data is None:
+                    self.command("update-index", "--force-remove", "--", path, env=env)
+                else:
+                    mode = (modes or {}).get(path, entries.get(path, ("100644",))[0])
+                    require(
+                        mode in {"100644", "100755"},
+                        f"Cannot update nonregular file: {path}",
+                    )
+                    oid = (
+                        self.command("hash-object", "-w", "--stdin", data=data)
+                        .decode()
+                        .strip()
+                    )
+                    self.command(
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        f"{mode},{oid},{path}",
+                        env=env,
+                    )
+            return self.command("write-tree", env=env).decode().strip()
+
+    def fetch_main(self):
+        self.command("fetch", "origin", "main", "--tags")
+        return self.text("rev-parse", "FETCH_HEAD")
+
+    def ancestors(self, commit):
+        return self.text("rev-list", "--first-parent", commit).splitlines()
+
+    def commit(self, tree, parent, message):
+        return (
+            self.command("commit-tree", tree, "-p", parent, data=message.encode())
+            .decode()
+            .strip()
+        )
+
+    def tag_object(self, commit, tag, tag_numbering=False, trailers=""):
+        ident = self.text("var", "GIT_COMMITTER_IDENT")
+        subject = f"{TAURI_NUMBERING_TAG}{tag}" if tag_numbering else f"Release {tag}"
+        data = (
+            f"object {commit}\ntype commit\ntag {tag}\ntagger {ident}\n\n"
+            f"{subject}\n{trailers}"
+        )
+        return self.command("mktag", data=data.encode()).decode().strip()
+
+
+def read_version(git, tree, policy, allow_missing=False, allow_legacy_prefix=False):
+    specs = policy["version"]["sources"]
+    require(specs, "No version sources declared")
+    scheme = policy["version"]["scheme"]
+    scheme = "semver" if scheme == "upstream-revision" else scheme
+    values = []
+    for spec in specs:
+        blob = git.blob(tree, spec["path"], allow_missing)
+        if blob is None:
+            continue
+        try:
+            value = read_field(blob, spec)
+        except (
+            KeyError,
+            IndexError,
+        ):
+            if not allow_missing:
+                raise
+            continue
+        if (
+            allow_legacy_prefix
+            and policy["version"]["scheme"] == "semver"
+            and spec["path"] == "version"
+            and spec["format"] == "text"
+        ):
+            # Only the pre-adoption plain source used tag-form versions.
+            value = value.removeprefix("v")
+        if allow_missing:
+            # A new field may be absent; existing fields must still be valid.
+            version_key(value, scheme)
+        values.append(value)
+    require(len(set(values)) <= 1, "Declared version sources disagree")
+    if len(values) != len(specs):
+        return None
+    version_key(values[0], scheme)
+    return values[0]
+
+
+def update_versions(git, tree, policy, version, revision):
+    changes = {}
+    for spec in policy["version"]["sources"] + policy["version"].get("locks", []):
+        path = spec["path"]
+        blob = changes.get(path)
+        if blob is None:
+            blob = git.blob(tree, path, spec.get("optional", False))
+        if blob is None:
+            continue
+        if manifest := spec.get("package_manifest"):
+            manifest_data = tomllib.loads(git.blob(tree, manifest).decode())
+            spec = {**spec, "package": manifest_data["package"]["name"]}
+        changes[path] = write_field(blob, spec, version)
+    if revision is not None:
+        changes[policy["version"]["revision_path"]] = (revision + "\n").encode()
+    return git.patch_tree(tree, changes)
+
+
+class GitHub:
+    def __init__(self, repository=None):
+        self.repository = repository or os.environ["GITHUB_REPOSITORY"]
+        self.root = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+
+    def api(self, path, method="GET", payload=None, missing=False, raw=False):
+        url = (
+            os.environ.get("GITHUB_GRAPHQL_URL", self.root + path)
+            if path == "/graphql"
+            else self.root + path
+        )
+        endpoint = parse.urlsplit(url)
+        require(
+            endpoint.scheme == "https"
+            and bool(endpoint.hostname)
+            and endpoint.username is None
+            and endpoint.password is None,
+            "GitHub API endpoint must be an HTTPS URL without credentials",
+        )
+        headers = {
+            "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2026-03-10",
+            "Content-Type": "application/json",
+        }
+        data = canonical(payload) if payload is not None else None
+        req = request.Request(url, headers=headers, data=data, method=method)
+        try:
+            # The configured GitHub API URL is validated as HTTPS above.
+            with request.urlopen(req, timeout=30) as response:  # nosec B310
+                body = response.read()
+        except error.HTTPError as exc:
+            if missing and exc.code == 404:
+                return None
+            raise PreparationError(
+                f"GitHub API {method} {path}: HTTP {exc.code}; "
+                "check token and permissions"
+            ) from exc
+        except error.URLError as exc:
+            raise PreparationError(f"GitHub API unavailable: {exc.reason}") from exc
+        if raw:
+            return body.decode()
+        if not body:
+            return None
+        return json.loads(body)
+
+    def repo(self, path="", **kwargs):
+        return self.api(f"/repos/{self.repository}{path}", **kwargs)
+
+    def pages(self, path, key=None):
+        result = []
+        for page in range(1, 1001):
+            value = self.repo(
+                f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}"
+            )
+            rows = value[key] if key else value
+            result.extend(rows)
+            if len(rows) < 100:
+                return result
+        raise PreparationError("GitHub pagination exceeded 1000 pages")
+
+    def commit_prs(self, commits):
+        for _, candidates in self.commit_associations(commits):
+            yield from candidates
+
+    def commit_associations(self, commits):
+        owner, name = self.repository.split("/")
+        for start in range(0, len(commits), 50):
+            batch = commits[start : start + 50]
+            associations = {sha: [] for sha in batch}
+            pending = {f"c{index}": (sha, None) for index, sha in enumerate(batch)}
+            for _ in range(1000):
+                declarations = ["$owner:String!", "$name:String!"]
+                variables = {"owner": owner, "name": name}
+                fields = []
+                for alias, (sha, cursor) in pending.items():
+                    declarations.extend(
+                        [f"${alias}:GitObjectID!", f"${alias}After:String"]
+                    )
+                    variables.update({alias: sha, alias + "After": cursor})
+                    fields.append(
+                        f"{alias}:object(oid:${alias}) "
+                        "{ ... on Commit { "
+                        f"associatedPullRequests(first:100,after:${alias}After) "
+                        "{ nodes { number merged baseRefName } "
+                        "pageInfo { hasNextPage endCursor } } } }"
+                    )
+                query = (
+                    f"query({','.join(declarations)}) "
+                    "{ repository(owner:$owner,name:$name) { "
+                    + " ".join(fields)
+                    + " } }"
+                )
+                result = self.api(
+                    "/graphql",
+                    method="POST",
+                    payload={
+                        "query": query,
+                        "variables": variables,
+                    },
+                )
+                require(
+                    isinstance(result, dict) and not result.get("errors"),
+                    "GitHub commit association query failed",
+                )
+                data = result.get("data")
+                repository = data.get("repository") if isinstance(data, dict) else None
+                require(
+                    isinstance(repository, dict) and repository,
+                    "GitHub commit association repository unavailable",
+                )
+                following = {}
+                for alias, (sha, cursor) in pending.items():
+                    commit = repository.get(alias)
+                    connection = (
+                        commit.get("associatedPullRequests")
+                        if isinstance(commit, dict)
+                        else None
+                    )
+                    require(
+                        isinstance(connection, dict),
+                        f"Missing PR association evidence for {sha}",
+                    )
+                    nodes, page = connection.get("nodes"), connection.get("pageInfo")
+                    require(
+                        isinstance(nodes, list)
+                        and all(
+                            isinstance(node, dict)
+                            and type(node.get("number")) is int
+                            and node["number"] > 0
+                            and type(node.get("merged")) is bool
+                            and isinstance(node.get("baseRefName"), str)
+                            for node in nodes
+                        )
+                        and isinstance(page, dict)
+                        and type(page.get("hasNextPage")) is bool
+                        and "endCursor" in page,
+                        f"Incomplete PR association evidence for {sha}",
+                    )
+                    associations[sha].extend(nodes)
+                    if page["hasNextPage"]:
+                        after = page.get("endCursor")
+                        require(
+                            isinstance(after, str) and after and after != cursor,
+                            "Invalid PR association cursor",
+                        )
+                        following[alias] = (sha, after)
+                pending = following
+                if not pending:
+                    break
+            else:
+                raise PreparationError(
+                    "GitHub PR association pagination exceeded 1000 pages"
+                )
+            # Finish every page before selecting a PR. Preserve main ancestry
+            # order even when older commits need additional association pages.
+            for sha in batch:
+                yield sha, associations[sha]
+
+
+def policy_at(git, commit):
+    policy = json.loads(git.blob(commit, POLICY))
+    require(
+        set(policy) == {"version", "publication"},
+        "release.json requires version and publication only",
+    )
+    version = policy["version"]
+    if "revision_policy" in version:
+        require(
+            version["revision_policy"] == "authored"
+            and version["scheme"] == "upstream-revision"
+            and version.get("revision_path"),
+            "Authored revisions require an upstream-revision path",
+        )
+    if "initial_revision_zero" in version:
+        require(
+            type(version["initial_revision_zero"]) is bool
+            and version["scheme"] == "upstream-revision"
+            and version.get("revision_path")
+            and version.get("revision_policy") != "authored",
+            "initial_revision_zero requires a numbered upstream-revision path",
+        )
+    if "github_release_prerelease" in policy["publication"]:
+        require(
+            type(policy["publication"]["github_release_prerelease"]) is bool,
+            "github_release_prerelease must be boolean",
+        )
+    if "tauri_tag_numbering" in policy["publication"]:
+        require(
+            policy["publication"]["tauri_tag_numbering"] is True
+            and version["scheme"] == "semver"
+            and policy["publication"]["github_release"] is True
+            and not policy["publication"]["images"],
+            "Tag-only numbering requires a Tauri SemVer Release",
+        )
+    return policy
+
+
+def classification(pr):
+    labels = [
+        label["name"] for label in pr["labels"] if label["name"].startswith("release:")
+    ]
+    if not labels:
+        return None
+    require(
+        len(labels) == 1 and labels[0][8:] in LEVELS,
+        f"PR #{pr['number']} needs exactly one release:patch/minor/major label",
+    )
+    require(
+        bool(re.sub(r"<!--.*?(?:-->|$)", "", pr.get("body") or "", flags=re.S).strip()),
+        f"PR #{pr['number']} needs a classification reason in its body",
+    )
+    return labels[0][8:]
+
+
+def record_at(git, commit):
+    message = git.text("show", "-s", "--format=%B", commit)
+    lines = message.splitlines()
+    # A marker quoted in ordinary prose is not a record. Once release fields
+    # appear, validate the entire record, including missing or invalid fields.
+    if "Repo-Template-Release: 1" not in lines or not any(
+        line.startswith("Release-") for line in lines
+    ):
+        return None
+    fields = {}
+    for line in lines:
+        if line.startswith("Release-"):
+            key, sep, value = line.partition(":")
+            require(sep and key[8:] not in fields, "Invalid release commit trailers")
+            fields[key[8:]] = value.strip()
+    require(
+        set(fields) == {"Source", "Run", "Tag", "Version", "PRs"},
+        "Invalid release commit record",
+    )
+    require(
+        SHA.fullmatch(fields["Source"]) and fields["Run"].isdigit(),
+        "Invalid release source/run",
+    )
+    require(
+        git.text("rev-list", "--parents", "-n", "1", commit).split()
+        == [commit, fields["Source"]],
+        "Release source must be the sole parent",
+    )
+    policy = policy_at(git, commit)
+    require(
+        read_version(git, commit, policy) == fields["Version"],
+        "Release version differs from its record",
+    )
+    plan = publication_at(git, commit, policy)
+    require(plan["release_tag"] == fields["Tag"], "Release tag differs from its record")
+    allowed = {
+        spec["path"]
+        for spec in policy["version"]["sources"] + policy["version"].get("locks", [])
+    }
+    if policy["version"].get("revision_path"):
+        allowed.add(policy["version"]["revision_path"])
+    changed = set(
+        git.text(
+            "diff-tree", "--no-commit-id", "--name-only", "-r", commit
+        ).splitlines()
+    )
+    require(changed <= allowed, "Release commit changes files outside version metadata")
+    fields["commit"] = commit
+    if policy["publication"].get("tauri_tag_numbering"):
+        fields["tag_numbering"] = True
+    return fields
+
+
+def numbered_tags(git):
+    rows = git.command(
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)"
+        "%00%(contents:subject)",
+        "refs/tags",
+    ).split(b"\n")
+    tags = []
+    marker = TAURI_NUMBERING_TAG.encode()
+    for row in rows:
+        if not row:
+            continue
+        ref, oid, kind, commit, subject = row.split(b"\0", 4)
+        if kind != b"tag" or not subject.startswith(marker):
+            continue
+        tag = ref.removeprefix(b"refs/tags/").decode()
+        commit = commit.decode()
+        require(
+            SHA.fullmatch(commit) and subject == marker + tag.encode(),
+            f"Invalid Tauri numbering tag: {tag}",
+        )
+        tags.append((ref, oid, tag, commit))
+    if not tags:
+        return []
+    remote_rows = git.command("ls-remote", "--refs", "--tags", "origin").split(b"\n")
+    remote = {ref: oid for oid, ref in (row.split(b"\t") for row in remote_rows if row)}
+    result = []
+    for ref, oid, tag, commit in tags:
+        require(remote.get(ref) == oid, f"Tauri numbering tag changed: {tag}")
+        annotation = git.text("cat-file", "tag", oid.decode())
+        headers = annotation.split("\n\n", 1)[0].splitlines()
+        require(
+            headers[:3] == [f"object {commit}", "type commit", f"tag {tag}"],
+            f"Tauri numbering tag does not point directly to its commit: {tag}",
+        )
+        record = record_at(git, commit)
+        require(
+            record and record.get("tag_numbering") and record["Tag"] == tag,
+            f"Tauri tag does not match a numbering record: {tag}",
+        )
+        result.append(record)
+    return result
+
+
+def numbering_source(record):
+    return record["Source"] if record.get("tag_numbering") else record["commit"]
+
+
+def records(git, main):
+    commits = git.text(
+        "log",
+        "--first-parent",
+        "--format=%H",
+        "--grep=^Repo-Template-Release: 1$",
+        main,
+    )
+    history = [
+        record
+        for commit in commits.splitlines()
+        if (record := record_at(git, commit)) is not None
+        and not record.get("tag_numbering")
+    ]
+    tags = numbered_tags(git)
+    if not tags:
+        return history
+    positions = {sha: index for index, sha in enumerate(git.ancestors(main))}
+    history.extend(tags)
+    sources = [numbering_source(record) for record in history]
+    require(
+        set(sources) <= positions.keys() and len(sources) == len(set(sources)),
+        "Tauri numbering tags must identify distinct commits on main",
+    )
+    require(
+        len({record["Run"] for record in history}) == len(history),
+        "Ambiguous numbering records for the same run",
+    )
+    return sorted(history, key=lambda record: positions[numbering_source(record)])
+
+
+def publication_at(git, commit, policy=None):
+    policy = policy or policy_at(git, commit)
+    version = read_version(git, commit, policy)
+    revision_path = policy["version"].get("revision_path")
+    revision = (
+        (git.blob(commit, revision_path, True) or b"r0").decode().strip()
+        if revision_path
+        else None
+    )
+    return publication(policy, version, revision)
+
+
+class NoRegistryRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, _req, _fp, _code, _msg, _headers, _newurl):
+        return None
+
+
+def registry_open(req):
+    # Credentials and scoped tokens must stay on their fixed HTTPS endpoints.
+    return request.build_opener(NoRegistryRedirect()).open(req, timeout=30)
+
+
+def registry_json(url, headers=None, payload=None, missing=False):
+    headers = dict(headers or {})
+    data = canonical(payload) if payload is not None else None
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        with registry_open(
+            request.Request(url, data=data, headers=headers)
+        ) as response:
+            return json.load(response)
+    except error.HTTPError as exc:
+        exc.close()
+        if missing and exc.code == 404:
+            return None
+        raise PreparationError(
+            f"Registry lookup failed: HTTP {exc.code} at {url}"
+        ) from exc
+    except (error.URLError, ValueError, OSError) as exc:
+        raise PreparationError(f"Registry lookup failed at {url}") from exc
+
+
+def registry_head_digest(url, headers):
+    try:
+        with registry_open(
+            request.Request(url, headers=headers, method="HEAD")
+        ) as response:
+            require(
+                response.status == 200,
+                f"Registry lookup failed: HTTP {response.status} at {url}",
+            )
+            # Only HTTP 404 is absent; a missing digest must fail validation.
+            return response.headers.get("Docker-Content-Digest") or ""
+    except error.HTTPError as exc:
+        exc.close()
+        if exc.code == 404:
+            return None
+        raise PreparationError(
+            f"Registry lookup failed: HTTP {exc.code} at {url}"
+        ) from exc
+    except (error.URLError, ValueError, OSError) as exc:
+        raise PreparationError(f"Registry lookup failed at {url}") from exc
+
+
+def image_digest(image):
+    if image.get("registry", "dockerhub") == "ecr":
+        # AWS CLI is runner-installed; argv is explicit and no shell is invoked.
+        result = subprocess.run(  # nosec B603, B607
+            [
+                "aws",
+                "ecr",
+                "describe-images",
+                "--registry-id",
+                image["account"],
+                "--region",
+                image["region"],
+                "--repository-name",
+                image["repository"],
+                "--image-ids",
+                f"imageTag={image['tag']}",
+            ],
+            capture_output=True,
+        )
+        if result.returncode:
+            require(
+                b"ImageNotFoundException" in result.stderr,
+                f"ECR lookup failed for {image['name']}",
+            )
+            return None
+        rows = json.loads(result.stdout)["imageDetails"]
+        require(len(rows) == 1, "ECR returned ambiguous image state")
+        digests = [rows[0].get("imageDigest")]
+    else:
+        headers, credentials = {}, {}
+        if os.environ.get("DOCKERHUB_TOKEN"):
+            require(
+                os.environ.get("DOCKERHUB_USERNAME"), "DOCKERHUB_USERNAME is required"
+            )
+            auth = registry_json(
+                "https://hub.docker.com/v2/auth/token",
+                payload={
+                    "identifier": os.environ["DOCKERHUB_USERNAME"],
+                    "secret": os.environ["DOCKERHUB_TOKEN"],
+                },
+            )
+            token = auth.get("access_token") if isinstance(auth, dict) else None
+            require(
+                isinstance(token, str) and token,
+                "Docker Hub did not return an access token",
+            )
+            headers["Authorization"] = "Bearer " + token
+            basic = (
+                f"{os.environ['DOCKERHUB_USERNAME']}:{os.environ['DOCKERHUB_TOKEN']}"
+            )
+            credentials["Authorization"] = (
+                "Basic " + base64.b64encode(basic.encode()).decode()
+            )
+        root = f"https://hub.docker.com/v2/repositories/{image['repository']}/"
+        require(
+            isinstance(registry_json(root, headers), dict),
+            "Docker Hub returned invalid repository metadata",
+        )  # A private/unknown repository is not an absent tag.
+        # Hub tag metadata may lag behind an image that the registry already serves.
+        auth = registry_json(
+            "https://auth.docker.io/token?"
+            + parse.urlencode(
+                {
+                    "service": "registry.docker.io",
+                    "scope": f"repository:{image['repository']}:pull",
+                }
+            ),
+            credentials,
+        )
+        token = (
+            (auth.get("token") or auth.get("access_token"))
+            if isinstance(auth, dict)
+            else None
+        )
+        require(
+            isinstance(token, str) and token,
+            "Docker registry did not return an access token",
+        )
+        digest = registry_head_digest(
+            "https://registry-1.docker.io/v2/"
+            + parse.quote(image["repository"], safe="/")
+            + "/manifests/"
+            + parse.quote(image["tag"], safe=""),
+            {
+                "Authorization": "Bearer " + token,
+                "Accept": (
+                    "application/vnd.docker.distribution.manifest.v2+json, "
+                    "application/vnd.docker.distribution.manifest.list.v2+json, "
+                    "application/vnd.oci.image.manifest.v1+json, "
+                    "application/vnd.oci.image.index.v1+json"
+                ),
+            },
+        )
+        if digest is None:
+            return None
+        digests = [digest]
+    require(
+        digests
+        and all(
+            isinstance(d, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", d)
+            for d in digests
+        ),
+        f"Registry returned no verifiable digest for {image['name']}",
+    )
+    return "|".join(sorted(set(digests)))
+
+
+def verify_published_image(image):
+    attempts, interval = 6, 5
+    for attempt in range(1, attempts + 1):
+        digest = image_digest(image)
+        if digest is not None:
+            return digest
+        if attempt < attempts:
+            print(
+                f"Published image is not visible ({attempt}/{attempts}); "
+                f"retrying in {interval} seconds",
+                file=sys.stderr,
+            )
+            time.sleep(interval)
+    raise PreparationError(
+        f"Published image is still missing after {attempts} attempts "
+        f"with a {interval}-second retry interval"
+    )
+
+
+def remote_collisions(gh, plan):
+    tag = parse.quote(plan["release_tag"], safe="")
+    # Authenticated listing includes drafts; the tag endpoint alone does not.
+    collisions = (
+        ["release_tag"]
+        if (
+            gh.repo(f"/git/ref/tags/{tag}", missing=True) is not None
+            or any(r["tag_name"] == plan["release_tag"] for r in gh.pages("/releases"))
+        )
+        else []
+    )
+    collisions.extend(
+        image["name"] for image in plan["images"] if image_digest(image) is not None
+    )
+    return collisions
+
+
+def prepared(git, record):
+    require(not record["Tag"].startswith("-"), "Release tag must not start with '-'")
+    require(
+        git.text("rev-parse", "refs/tags/" + record["Tag"] + "^{commit}")
+        == record["commit"],
+        "Reserved release tag does not point to its numbering commit",
+    )
+    if record.get("tag_numbering"):
+        ref = "refs/tags/" + record["Tag"]
+        marker = git.text("for-each-ref", "--format=%(contents:subject)", ref)
+        require(
+            marker == TAURI_NUMBERING_TAG + record["Tag"],
+            "Reserved Tauri release tag is missing its numbering marker",
+        )
+        verify_tag_snapshot(git, record)
+    return {
+        "publish": "true",
+        "release_sha": record["commit"],
+        "release_tag": record["Tag"],
+        "version": record["Version"],
+    }
+
+
+def verify_tag_snapshot(git, record):
+    source = record["Source"]
+    policy = policy_at(git, source)
+    tree = update_versions(git, source, policy, record["Version"], None)
+    require(
+        tree == git.text("rev-parse", record["commit"] + "^{tree}"),
+        "Tauri numbering tag contains changes beyond generated version metadata",
+    )
+
+
+def verify_squash_merge(git, gh, commit, pr):
+    parents = git.text("rev-list", "--parents", "-n", "1", commit).split()
+    require(len(parents) == 2, "Use squash merge only")
+    base = pr.get("base", {}).get("sha")
+    history = git.ancestors(commit)
+    require(
+        isinstance(base, str) and SHA.fullmatch(base) and base in history[1:],
+        f"PR #{pr['number']} needs a verifiable main base SHA",
+    )
+    # The recorded base can predate unrelated main updates. Only commits
+    # introduced by this PR after that base distinguish a multi-commit rebase.
+    # Associations at or before the base are not evidence of this merge.
+    require(
+        not any(
+            candidate["number"] == pr["number"]
+            and candidate["merged"]
+            and candidate["baseRefName"] == "main"
+            for candidate in gh.commit_prs(history[1 : history.index(base)])
+        ),
+        f"Use squash merge only: PR #{pr['number']} introduced multiple main commits",
+    )
+
+
+def filtered_release_paths(policy):
+    # A wake-up on controller edits must not turn implementation changes into
+    # release input. A project can still explicitly declare its own hook.
+    controller_files = {
+        POLICY,
+        ".github/scripts/release.py",
+        ".github/scripts/docker-image-pipeline.py",
+        ".github/scripts/manage-docker-image-owner.sh",
+    }
+    return [
+        safe_path(path)
+        for path in policy["publication"]["release_paths"]
+        if path not in controller_files and not path.startswith(".github/workflows/")
+    ]
+
+
+def release_filter_baseline(git, main):
+    # With no prior release record, enabling the option establishes a baseline
+    # without reserving a historical tag. Continue through later policy edits.
+    baseline = main
+    for commit in git.text(
+        "log", "--first-parent", "--format=%H", main, "--", POLICY
+    ).splitlines():
+        blob = git.blob(commit, POLICY, optional=True)
+        if (
+            not blob
+            or json.loads(blob).get("publication", {}).get("filter_release_push")
+            is not True
+        ):
+            break
+        baseline = commit
+    return baseline
+
+
+def pending_release_input_commits(git, main, last, policy):
+    paths = filtered_release_paths(policy)
+    require(paths, "Filtered release requires at least one release input path")
+    baseline = last["commit"] if last else release_filter_baseline(git, main)
+    before, after = git.entries(baseline), git.entries(main)
+    if all(before.get(path) == after.get(path) for path in paths):
+        return set()
+    return set(
+        git.text(
+            "log",
+            "--first-parent",
+            "--format=%H",
+            f"{baseline}..{main}",
+            "--",
+            *(f":(literal){path}" for path in paths),
+        ).splitlines()
+    )
+
+
+def preparation_input(git, gh, run_id, control_commit=None):
+    require(str(run_id).isdigit(), "GITHUB_RUN_ID is required")
+    require(
+        gh.repo()["default_branch"] == "main", "Release requires default branch main"
+    )
+    main = git.fetch_main()
+    history = records(git, main)
+    prior = next((r for r in history if r["Run"] == str(run_id)), None)
+    if prior:
+        return {"record": prior}
+    if control_commit:
+
+        def controls(commit):
+            return {
+                path: entry
+                for path, entry in git.entries(commit).items()
+                if path == POLICY
+                or path.startswith((".github/scripts/", ".github/workflows/"))
+            }
+
+        if controls(control_commit) != controls(main):
+            # The newer push has its own queued run with the updated workflow.
+            return None
+    last = history[0] if history else None
+    if last and last.get("tag_numbering"):
+        verify_tag_snapshot(git, last)
+    policy = policy_at(git, main)
+    input_commits = None
+    if (
+        os.environ.get("GITHUB_EVENT_NAME") == "push"
+        and policy["publication"].get("filter_release_push") is True
+    ):
+        input_commits = pending_release_input_commits(git, main, last, policy)
+        if not input_commits:
+            return None
+    if policy["version"].get("revision_policy") == "authored":
+        # A fresh manual run can resume the exact current frozen publication.
+        if last and last["commit"] == main:
+            if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+                return {"record": last}
+            return None
+        return {"main": main, "authored": True}
+    introduction = None
+    if last:
+        boundary = numbering_source(last)
+    else:
+        introductions = git.text(
+            "log",
+            "--first-parent",
+            "--diff-filter=A",
+            "--format=%H",
+            main,
+            "--",
+            POLICY,
+        ).splitlines()
+        require(introductions, "Cannot find release configuration introduction")
+        introduction = introductions[-1]
+        parents = git.text("rev-list", "--parents", "-n", "1", introduction).split()
+        boundary = parents[1] if len(parents) == 2 else None
+    commits = git.ancestors(main)
+    pending = commits[: commits.index(boundary)] if boundary else commits
+    if input_commits is not None:
+        pending = [commit for commit in pending if commit in input_commits]
+    if not pending:
+        return None
+    # Stop at the newest merge on main; older PR classifications are irrelevant.
+    pr = None
+    for commit, candidates in gh.commit_associations(pending):
+        # API 2026-03-10 omits merge_commit_sha from PRs. The timeline's
+        # merged event still identifies the final merge commit.
+        matches = []
+        for candidate in candidates:
+            if not candidate["merged"] or candidate["baseRefName"] != "main":
+                continue
+            merges = [
+                event.get("commit_id")
+                for event in gh.pages(f"/issues/{candidate['number']}/timeline")
+                if event.get("event") == "merged"
+            ]
+            require(
+                len(merges) == 1
+                and isinstance(merges[0], str)
+                and SHA.fullmatch(merges[0]),
+                f"PR #{candidate['number']} needs a verifiable merge event",
+            )
+            if merges[0] == commit:
+                matches.append(candidate)
+        require(
+            len(matches) <= 1, f"Commit {commit} needs exactly one squash-merged PR"
+        )
+        if matches:
+            pr = gh.repo(f"/pulls/{matches[0]['number']}")
+            verify_squash_merge(git, gh, commit, pr)
+            break
+    if pr is None:
+        return None
+    # Upstream numbering preserves the project-provided version; a new merged
+    # PR always publishes, including docs-only changes. Labels are irrelevant.
+    if policy["version"]["scheme"] == "upstream-revision":
+        level = None
+    else:
+        level = classification(pr)
+        if level is None:
+            return None
+    return {
+        "main": main,
+        "last": last,
+        "baseline": last["commit"] if last else boundary or commits[-1],
+        "introduction": introduction,
+        "pr": pr,
+        "level": level,
+    }
+
+
+def intent(git, gh, run_id, control_commit=None):
+    candidate = preparation_input(git, gh, run_id, control_commit)
+    if candidate is None:
+        return {"publish": "false"}
+    if "record" in candidate:
+        return prepared(git, candidate["record"])
+    return {"publish": "true"}
+
+
+def uses_tauri_version_sources(policy):
+    version = policy["version"]
+    sources = version["sources"]
+    return (
+        version["scheme"] == "semver"
+        and {"path": "src-tauri/tauri.conf.json", "format": "json", "key": ["version"]}
+        in sources
+        and {
+            "path": "src-tauri/Cargo.toml",
+            "format": "toml",
+            "key": ["package", "version"],
+        }
+        in sources
+    )
+
+
+def chrome_to_semver(version):
+    major, minor, patch, fourth = version_key(version, "chrome")
+    require(
+        fourth == 0,
+        f"Cannot convert Chrome version {version} to SemVer: "
+        "the fourth component must be zero",
+    )
+    return f"{major}.{minor}.{patch}"
+
+
+def numbered_baseline_version(git, last, policy):
+    version = policy["version"]
+    tauri = uses_tauri_version_sources(policy)
+    use_recorded_sources = version.get("use_recorded_version_sources") is True
+    if tauri or use_recorded_sources:
+        recorded_policy = policy_at(git, last["commit"])
+        recorded_scheme = recorded_policy["version"]["scheme"]
+        if tauri and recorded_scheme == "chrome":
+            # records() already checked the numbered snapshot against the trailer.
+            # The Chrome source may predate that increment, but must also agree.
+            source = read_version(git, last["Source"], recorded_policy)
+            numbered = last["Version"]
+            require(
+                version_key(source, "chrome") <= version_key(numbered, "chrome"),
+                f"Chrome numbering record {numbered} precedes "
+                f"its source version {source}",
+            )
+            return chrome_to_semver(numbered)
+        if use_recorded_sources and recorded_scheme == version["scheme"]:
+            policy = recorded_policy
+    return read_version(git, last["commit"], policy)
+
+
+def initial_baseline_version(git, baseline, introduction, policy):
+    introductory_policy = (
+        policy_at(git, introduction) if uses_tauri_version_sources(policy) else None
+    )
+    chrome_to_tauri = (
+        introductory_policy is not None
+        and introductory_policy["version"]["scheme"] == "chrome"
+    )
+    version = read_version(
+        git,
+        baseline,
+        introductory_policy if chrome_to_tauri else policy,
+        allow_missing=True,
+        allow_legacy_prefix=baseline != introduction,
+    )
+    if version is None:
+        # Preserve the adoption value even when unlabeled PRs defer publication.
+        baseline = introduction
+        version = read_version(
+            git, baseline, introductory_policy or policy_at(git, baseline)
+        )
+    if chrome_to_tauri:
+        version = chrome_to_semver(version)
+    return baseline, version
+
+
+def prepare(git, gh, run_id, control_commit=None, *, tag_trailers=None):
+    for _ in range(3):
+        candidate = preparation_input(git, gh, run_id, control_commit)
+        if candidate is None:
+            return {"publish": "false"}
+        if "record" in candidate:
+            return prepared(git, candidate["record"])
+        main = candidate["main"]
+        policy = policy_at(git, main)
+        tag_numbering = policy["publication"].get("tauri_tag_numbering", False)
+        version = read_version(git, main, policy)
+        revision_path = policy["version"].get("revision_path")
+        revision = (
+            (git.blob(main, revision_path, True) or b"r0").decode().strip()
+            if revision_path
+            else None
+        )
+        if candidate.get("authored"):
+            # Adopt the version/revision already committed by the project.
+            # Preserve source bytes and bind the selected tags to the usual
+            # numbering record even when the resulting tree is unchanged.
+            plan = publication(policy, version, revision)
+            require(
+                not remote_collisions(gh, plan),
+                "Authored tag or image already exists; declare an unused revision",
+            )
+            tree = git.text("rev-parse", main + "^{tree}").strip()
+            numbers = []
+        else:
+            numbers = [candidate["pr"]["number"]]
+            level, last = candidate["level"], candidate["last"]
+            baseline = candidate["baseline"]
+            if last:
+                base_version = numbered_baseline_version(git, last, policy)
+            else:
+                baseline, base_version = initial_baseline_version(
+                    git, baseline, candidate["introduction"], policy
+                )
+            base_revision = (
+                (git.blob(baseline, revision_path, True) or b"r0").decode().strip()
+                if baseline and revision_path
+                else revision
+            )
+            last_source_version = base_version
+            if last and last.get("tag_numbering"):
+                source_policy = policy_at(git, last["Source"])
+                last_source_version = read_version(git, last["Source"], source_policy)
+            explicit = (
+                version
+                if not revision_path and version != last_source_version
+                else None
+            )
+            # The seed revision is not a release record. For projects that
+            # formerly reserved the bare tag, probe r0 first on the initial run
+            # while retaining an explicitly seeded rN and any prior history.
+            zero_seed = policy["version"].get("initial_revision_zero", False)
+            initial = last is None and zero_seed
+            version, revision, plan = choose(
+                policy,
+                base_version,
+                level,
+                explicit,
+                lambda p: remote_collisions(gh, p),
+                base_revision=base_revision,
+                input_version=version,
+                explicit_revision=revision
+                if revision_path and (revision != base_revision or initial)
+                else None,
+                initial=initial,
+            )
+            tree = update_versions(git, main, policy, version, revision)
+        message = (
+            f"chore(release): {plan['release_tag']}\n\nRepo-Template-Release: 1\n"
+            f"Release-Source: {main}\nRelease-Run: {run_id}\n"
+            f"Release-Tag: {plan['release_tag']}\n"
+            f"Release-Version: {version}\nRelease-PRs: {','.join(map(str, numbers))}\n"
+        )
+        commit = git.commit(tree, main, message)
+        tag_name = plan["release_tag"]
+        refs = []
+        if tag_numbering:
+            if git.fetch_main() != main:
+                continue
+            history = records(git, main)
+            if next(iter(history), None) != candidate["last"]:
+                continue
+        else:
+            refs.append(f"{commit}:refs/heads/main")
+        tag_options = {"trailers": tag_trailers(plan, version)} if tag_trailers else {}
+        if tag_numbering:
+            tag_options["tag_numbering"] = True
+        tag = git.tag_object(commit, tag_name, **tag_options)
+        refs.append(f"{tag}:refs/tags/{tag_name}")
+        try:
+            git.command("push", "--atomic", "origin", *refs)
+        except PreparationError:
+            # A timeout may have followed a successful push. Verify before retrying.
+            current = git.fetch_main()
+            saved = next(
+                (r for r in records(git, current) if r["Run"] == str(run_id)), None
+            )
+            if saved:
+                return prepared(git, saved)
+            require(
+                current != main or remote_collisions(gh, plan),
+                "Atomic release push rejected; check token permissions, "
+                "branch/tag rules and remote state",
+            )
+            continue
+        git.fetch_main()
+        return prepared(git, record_at(git, commit))
+    raise PreparationError("main changed during all three numbering attempts; rerun")
+
+
+def checkout_numbered(git, commit, run_id):
+    require(SHA.fullmatch(commit), "Prepared release SHA must be a full commit SHA")
+    record = record_at(git, commit)
+    require(record and record["Run"] == run_id, "Expected this run's numbering commit")
+    require(
+        numbering_source(record) in git.ancestors("refs/remotes/origin/main"),
+        "Release numbering must come from the first-parent history of origin/main",
+    )
+    prepared(git, record)
+    git.command("checkout", "--detach", commit)
+
+
+def checkout_plan(git):
+    commit = git.text("rev-parse", "HEAD")
+    require(
+        commit == os.environ.get("RELEASE_SHA"),
+        "Checkout must match the prepared release SHA",
+    )
+    record = record_at(git, commit)
+    require(record, "Checkout is not a numbering commit")
+    prepared(git, record)
+    return {
+        "publication": publication_at(git, commit),
+        "generated_version": record["Version"],
+    }
+
+
+DOWNLOADS_START = "<!-- repo-template:downloads:start -->"
+DOWNLOADS_END = "<!-- repo-template:downloads:end -->"
+
+
+def checked_release_id(release, plan):
+    release_id = release.get("id")
+    require(
+        type(release_id) is int
+        and release_id > 0
+        and release.get("tag_name") == plan["release_tag"]
+        and type(release.get("draft")) is bool,
+        "Invalid GitHub Release identity",
+    )
+    if not release["draft"]:
+        require(
+            type(release.get("prerelease")) is bool
+            and release["prerelease"] == plan["is_prerelease"],
+            "Published GitHub Release classification differs from publication plan",
+        )
+    return release_id
+
+
+def previous_release_tag(git, tag, prerelease, releases):
+    candidates = {
+        row["tag_name"]: row["published_at"]
+        for row in releases
+        if row["tag_name"] != tag
+        and row.get("draft") is False
+        and row.get("prerelease") is prerelease
+        and row.get("published_at")
+    }
+    if not candidates:
+        return None
+    # Tag-numbered Tauri releases are siblings of main, with the source
+    # commit as their parent. All other releases tag the history directly.
+    history = {
+        sha: index for index, sha in enumerate(git.ancestors(f"refs/tags/{tag}"))
+    }
+    matches = []
+    refs = git.text(
+        "for-each-ref",
+        "--format=%(refname:strip=2)%00%(objectname)%00%(*objectname)%00%(contents:subject)",
+        "refs/tags",
+    )
+    for row in refs.split("\n"):
+        if not row:
+            continue
+        name, oid, peeled, subject = row.split("\0", 3)
+        if name not in candidates:
+            continue
+        commit = peeled or oid
+        if commit not in history and subject == TAURI_NUMBERING_TAG + name:
+            commit = git.text("rev-parse", f"refs/tags/{name}^")
+        if (position := history.get(commit)) is not None and position > 0:
+            matches.append((-position, candidates[name], name))
+    return max(matches)[2] if matches else None
+
+
+CHANGELOG = re.compile(r"^\*\*Full Changelog\*\*: (.+)$", re.MULTILINE)
+DRAFT_SUPPLEMENT = "<!-- repo-template:release-supplement -->\n"
+
+
+def generate_notes(gh, tag, **options):
+    return gh.repo(
+        "/releases/generate-notes",
+        method="POST",
+        payload={"tag_name": tag, **options},
+    )["body"]
+
+
+def format_note_sections(sections, path=()):
+    lines = sections[path]
+    if path or lines:
+        yield "\n".join((*path[-1:], *lines))
+    for child in sections:
+        if child and child[:-1] == path:
+            yield from format_note_sections(sections, child)
+
+
+def initial_release_notes(git, gh, tag, notes):
+    # Auto can select a tag outside the series. Recover the earlier history
+    # through the same GitHub generator, including its categories and filters.
+    revision = f"refs/tags/{tag}"
+    seen = {tag}
+    sections = {(): {}}
+    while True:
+        link = CHANGELOG.search(notes)
+        content = notes[: link.start()] if link else notes
+        headings = []
+        path = ()
+        for line in content.splitlines():
+            if match := re.match(r"^(#{1,6}) ", line):
+                depth = len(match[1])
+                while headings and headings[-1][0] >= depth:
+                    headings.pop()
+                headings.append((depth, line))
+                path = tuple(title for _, title in headings)
+                sections.setdefault(path, {})
+            elif line.strip():
+                sections[path][line] = None
+        path = parse.urlsplit(link[1]).path if link else ""
+        compare = path.partition("/compare/")[2]
+        if not compare:
+            break
+        start, separator, _ = compare.partition("...")
+        require(separator and start, "Invalid GitHub changelog comparison")
+        previous = parse.unquote(start).removeprefix("refs/tags/")
+        ref = f"refs/tags/{previous}"
+        base = git.text("merge-base", revision, ref)
+        if base == git.text("rev-parse", ref + "^{commit}"):
+            next_tag = previous
+            options = {}
+        else:
+            next_tag = f"repo-template-notes/{base}"
+            options = {"target_commitish": base}
+        require(next_tag not in seen, "GitHub changelog comparison did not advance")
+        seen.add(next_tag)
+        notes = generate_notes(gh, next_tag, **options)
+        revision = base
+    return "\n\n".join(format_note_sections(sections))
+
+
+def release_notes(git, gh, plan, releases, supplement=""):
+    tag = plan["release_tag"]
+    previous = previous_release_tag(git, tag, plan["is_prerelease"], releases)
+    options = {"previous_tag_name": previous} if previous is not None else {}
+    notes = generate_notes(gh, tag, **options)
+    changelog = CHANGELOG.search(notes)
+    if previous is None and changelog and "/compare/" in changelog[1]:
+        notes = initial_release_notes(git, gh, tag, notes)
+        changelog = None
+    if not changelog:
+        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+        encoded_tag = parse.quote(tag, safe="")
+        if previous is None:
+            path = f"commits/{encoded_tag}"
+        else:
+            encoded_previous = parse.quote(previous, safe="")
+            path = f"compare/{encoded_previous}...{encoded_tag}"
+        url = f"{server}/{gh.repository}/{path}"
+        notes = f"{notes.rstrip()}\n\n**Full Changelog**: {url}"
+    heading = "## What's Changed"
+    if heading not in notes.splitlines():
+        notes = heading + "\n\n" + notes.lstrip()
+    return "\n\n".join(
+        part for part in (notes.strip(), supplement.strip("\r\n")) if part
+    )
+
+
+def draft_release_notes(git, gh, plan, body):
+    if body.startswith(DRAFT_SUPPLEMENT):
+        supplement = body.removeprefix(DRAFT_SUPPLEMENT)
+    else:
+        # Older drafts stored the API-generated text directly. Keep any text
+        # after GitHub's changelog and generate the comparison again.
+        link = CHANGELOG.search(body)
+        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+        release_url = f"{server}/{gh.repository}/"
+        previous_notes = (release_url + "compare/", release_url + "commits/")
+        prefix = body[: link.start()].lstrip() if link else body
+        generated_pr = re.search(
+            r"^\* .+ in " + re.escape(release_url) + r"pull/\d+$",
+            prefix,
+            re.MULTILINE,
+        )
+        if (
+            link
+            and link[1].startswith(previous_notes)
+            and (not prefix or prefix.startswith("## What's Changed") or generated_pr)
+        ):
+            supplement = body[link.end() :]
+        else:
+            supplement = body
+    return release_notes(git, gh, plan, gh.pages("/releases"), supplement)
+
+
+def create_release(gh, plan, *, git=None, target_sha=None):
+    require(
+        target_sha is None or re.fullmatch(r"[0-9a-f]{40}", target_sha),
+        "Invalid GitHub Release target SHA",
+    )
+    tag = plan["release_tag"]
+    releases = gh.pages("/releases")
+    matches = [r for r in releases if r["tag_name"] == tag]
+    require(len(matches) <= 1, "Multiple GitHub Releases match the tag")
+    if matches:
+        require(
+            target_sha is None or matches[0].get("target_commitish") == target_sha,
+            "Existing GitHub Release target differs from the verified commit",
+        )
+        return checked_release_id(matches[0], plan)
+    require(
+        gh.repo(f"/git/ref/tags/{parse.quote(tag, safe='')}", missing=True),
+        "Git tag must exist before creating a GitHub Release",
+    )
+    notes_path = os.environ.get("RELEASE_NOTES_PATH")
+    supplement = Path(notes_path).read_text() if notes_path else ""
+    draft = os.environ.get("RELEASE_DRAFT") == "true"
+    body = (
+        DRAFT_SUPPLEMENT + supplement
+        if draft
+        else release_notes(git or Git(), gh, plan, releases, supplement)
+    )
+    payload = {
+        "tag_name": tag,
+        "name": tag,
+        "body": body,
+        "draft": draft,
+        "prerelease": plan["is_prerelease"],
+        "make_latest": "false",
+    }
+    if target_sha is not None:
+        payload["target_commitish"] = target_sha
+    release = gh.repo("/releases", method="POST", payload=payload)
+    release_id = checked_release_id(release, plan)
+    require(
+        release["draft"] == draft
+        and type(release.get("prerelease")) is bool
+        and release["prerelease"] == plan["is_prerelease"]
+        and (target_sha is None or release.get("target_commitish") == target_sha),
+        "Created GitHub Release metadata differs from publication plan",
+    )
+    return release_id
+
+
+def distribution_body(body, images, *, keep_legacy_downloads=False):
+    lines = []
+    if images:
+        lines = ["## Docker Images", ""]
+        for image in images:
+            repository = image["repository"]
+            if image.get("registry", "dockerhub") == "ecr":
+                repository = (
+                    f"{image['account']}.dkr.ecr.{image['region']}.amazonaws.com/"
+                    + repository
+                )
+            else:
+                lines.append(f"- [Docker Hub](https://hub.docker.com/r/{repository})")
+            lines += ["", "```sh", f"docker pull {repository}:{image['tag']}", "```"]
+    newline = "\r\n" if "\r\n" in body else "\n"
+    block = (
+        DOWNLOADS_START
+        + newline
+        + newline.join(lines).strip()
+        + newline
+        + DOWNLOADS_END
+        if lines
+        else ""
+    )
+    pattern = re.compile(
+        "^"
+        + re.escape(DOWNLOADS_START)
+        + r"\r?$.*?^"
+        + re.escape(DOWNLOADS_END)
+        + r"(?=\r?$)",
+        re.MULTILINE | re.DOTALL,
+    )
+    if DOWNLOADS_START in body or DOWNLOADS_END in body:
+        existing = pattern.search(body)
+        require(
+            body.count(DOWNLOADS_START) == body.count(DOWNLOADS_END) == 1
+            and existing is not None,
+            "Malformed release distribution block",
+        )
+        if keep_legacy_downloads and images:
+            start = DOWNLOADS_START + newline
+            docker_heading = newline + "## Docker Images" + newline
+            legacy, heading, _ = existing[0].partition(docker_heading)
+            if heading and legacy.startswith(start + "## Downloads" + newline):
+                block = legacy + newline + block.removeprefix(start)
+        return body[: existing.start()] + block + body[existing.end() :]
+    return body + (newline * 2 if body and block else "") + block
+
+
+RUST_TARGETS = {
+    "x86_64-unknown-linux-gnu": (
+        "ubuntu-latest",
+        "linux-x86_64",
+        "tar.gz",
+        "Linux",
+        "x86_64",
+    ),
+    "x86_64-pc-windows-msvc": (
+        "windows-latest",
+        "windows-x86_64",
+        "zip",
+        "Windows",
+        "x86_64",
+    ),
+    "aarch64-pc-windows-msvc": (
+        "windows-11-arm",
+        "windows-arm64",
+        "zip",
+        "Windows",
+        "aarch64",
+    ),
+    "aarch64-apple-darwin": (
+        "macos-latest",
+        "macos-arm64",
+        "tar.gz",
+        "Darwin",
+        "aarch64",
+    ),
+}
+
+
+def rust_config(spec):
+    targets = spec.get("targets")
+    require(
+        isinstance(targets, list)
+        and targets
+        and all(isinstance(t, str) and t in RUST_TARGETS for t in targets)
+        and len(set(targets)) == len(targets),
+        "Rust distribution requires distinct supported targets",
+    )
+    for field in ("smoke_args", "stage_command"):
+        value = spec.get(field, ["--help"] if field == "smoke_args" else [])
+        require(
+            isinstance(value, list)
+            and all(isinstance(arg, str) and "\0" not in arg for arg in value),
+            f"Invalid Rust {field}",
+        )
+    return {
+        "targets": targets,
+        "smoke_args": spec.get("smoke_args", ["--help"]),
+        "stage_command": spec.get("stage_command", []),
+    }
+
+
+def rust_name(package, tag, target):
+    _, suffix, extension, _, _ = RUST_TARGETS[target]
+    # Keep SemVer metadata literal while preserving safe custom tag separators.
+    return f"{package}-{parse.quote(tag, safe='+')}-{suffix}.{extension}"
+
+
+def rust_package(git):
+    return tomllib.loads((Path(git.root) / "Cargo.toml").read_text(encoding="utf-8"))[
+        "package"
+    ]["name"]
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def rust_archive(archive, stage):
+    files = sorted(path for path in stage.rglob("*") if path.is_file())
+    require(
+        files and not any(path.is_symlink() for path in stage.rglob("*")),
+        "Rust staging must contain regular files without symlinks",
+    )
+    if archive.name.endswith(".zip"):
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for path in files:
+                bundle.write(path, path.relative_to(stage).as_posix())
+    else:
+        with tarfile.open(archive, "w:gz") as bundle:
+            for path in files:
+                bundle.add(path, arcname=path.relative_to(stage).as_posix())
+
+
+def rust_extract(archive, destination):
+    if archive.name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as bundle:
+            names = bundle.namelist()
+            require(len(set(names)) == len(names), "Duplicate Rust archive members")
+            for name in names:
+                safe_path(name)
+            # ZIP member paths were checked for absolute paths and traversal above.
+            bundle.extractall(destination)  # nosec B202
+    else:
+        with tarfile.open(archive) as bundle:
+            members = bundle.getmembers()
+            require(
+                len({m.name for m in members}) == len(members),
+                "Duplicate Rust archive members",
+            )
+            for member in members:
+                safe_path(member.name)
+                require(member.isfile(), "Rust archive contains a non-regular file")
+            bundle.extractall(destination, filter="data")
+            names = [m.name for m in members]
+    return names
+
+
+def rust_smoke(archive, binaries, args):
+    with tempfile.TemporaryDirectory() as directory:
+        extracted = Path(directory)
+        members = rust_extract(archive, extracted)
+        require(
+            all(name in members for name in binaries),
+            "Rust archive is missing executables",
+        )
+        for name in binaries:
+            try:
+                # Intentionally smoke-test the verified, extracted release binary.
+                result = subprocess.run(  # nosec B603
+                    [str(extracted / name), *args],
+                    cwd=extracted,
+                    capture_output=True,
+                    timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise PreparationError(
+                    f"Rust startup smoke failed: {name}: {exc}"
+                ) from exc
+            require(result.returncode == 0, f"Rust startup smoke failed: {name}")
+
+
+def build_rust_distribution(git, plan, release_sha, target, directory):
+    spec = rust_config(plan["rust"])
+    require(target in spec["targets"], "Rust target is not selected")
+    _, _, _, system, architecture = RUST_TARGETS[target]
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(
+        platform.machine().lower(), platform.machine().lower()
+    )
+    require(
+        platform.system() == system and machine == architecture,
+        "Rust distribution requires a native runner for build and startup smoke",
+    )
+    package = rust_package(git)
+    metadata = json.loads(
+        run("cargo", "metadata", "--no-deps", "--format-version=1", cwd=git.root)
+    )
+    entry = next(p for p in metadata["packages"] if p["name"] == package)
+    targets = [t for t in entry["targets"] if "bin" in t["kind"]]
+    binaries = []
+    if targets:
+        # The old quality gate created an optional lock before the locked build.
+        if not (Path(git.root) / "Cargo.lock").exists():
+            run("cargo", "generate-lockfile", cwd=git.root)
+        build = run(
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--package",
+            package,
+            "--bins",
+            "--target",
+            target,
+            "--message-format=json",
+            cwd=git.root,
+        )
+        artifacts = [json.loads(line) for line in build.decode().splitlines()]
+        binaries = [
+            Path(git.root) / a["executable"]
+            for a in artifacts
+            if a.get("reason") == "compiler-artifact"
+            and a.get("package_id") == entry["id"]
+            and "bin" in a["target"]["kind"]
+            and a.get("executable")
+        ]
+        suffix = ".exe" if system == "Windows" else ""
+        declared = {t["name"] + suffix for t in targets}
+        mandatory = {
+            t["name"] + suffix for t in targets if not t.get("required-features")
+        }
+        produced = {p.name for p in binaries}
+        # Cargo's package build, not workspace-wide metadata, decides optional bins.
+        require(
+            mandatory <= produced <= declared
+            and len(binaries) == len(produced)
+            and all(p.is_file() and p.stat().st_size > 0 for p in binaries),
+            "Cargo did not produce all selected Rust executables",
+        )
+    destination = Path(directory) / target
+    destination.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "release_sha": release_sha,
+        "release_tag": plan["release_tag"],
+        "target": target,
+        "package": package,
+        "binaries": [p.name for p in binaries],
+        "archive": None,
+        "sha256": None,
+        "smoke": "native",
+    }
+    if binaries:
+        archive = destination / rust_name(package, plan["release_tag"], target)
+        with tempfile.TemporaryDirectory() as stage_directory:
+            stage = Path(stage_directory)
+            for binary in binaries:
+                shutil.copy2(binary, stage / binary.name)
+            if spec["stage_command"]:
+                run(
+                    *spec["stage_command"],
+                    cwd=git.root,
+                    env={
+                        **os.environ,
+                        "RUST_RELEASE_STAGE_DIR": str(stage),
+                        "RUST_RELEASE_TARGET": target,
+                        "RUST_RELEASE_TAG": plan["release_tag"],
+                    },
+                )
+            rust_archive(archive, stage)
+        rust_smoke(archive, manifest["binaries"], spec["smoke_args"])
+        digest = file_sha256(archive)
+        (destination / (archive.name + ".sha256")).write_bytes(
+            f"{digest}  {archive.name}\n".encode()
+        )
+        manifest.update(archive=archive.name, sha256=digest)
+    (destination / "manifest.json").write_bytes(canonical(manifest))
+
+
+def rust_deliverables(git, plan, release_sha, directory):
+    package = rust_package(git)
+    deliverables = []
+    binary_names = None
+    for target in rust_config(plan["rust"])["targets"]:
+        root = Path(directory) / ("rust-release-" + target)
+        manifest = json.loads((root / "manifest.json").read_text())
+        require(
+            all(
+                manifest.get(key) == value
+                for key, value in {
+                    "release_sha": release_sha,
+                    "release_tag": plan["release_tag"],
+                    "target": target,
+                    "package": package,
+                    "smoke": "native",
+                }.items()
+            ),
+            "Rust artifact identity or native smoke differs from publication plan",
+        )
+        names = manifest.get("binaries")
+        require(
+            isinstance(names, list)
+            and all(isinstance(n, str) for n in names)
+            and len(set(names)) == len(names),
+            "Invalid Rust executable manifest",
+        )
+        for name in names:
+            safe_path(name)
+            require("/" not in name, "Invalid Rust executable name")
+            if "windows" in target:
+                require(
+                    name.endswith(".exe"), "Windows Rust executable must end in .exe"
+                )
+        normalized = (
+            {n.removesuffix(".exe") for n in names}
+            if "windows" in target
+            else set(names)
+        )
+        if binary_names is None:
+            binary_names = normalized
+        require(
+            normalized == binary_names, "Rust executable sets differ between targets"
+        )
+        if not names:
+            require(
+                manifest.get("archive") is None and manifest.get("sha256") is None,
+                "Library-only Rust artifact must not contain an archive",
+            )
+            continue
+        name = rust_name(package, plan["release_tag"], target)
+        require(
+            manifest.get("archive") == name,
+            "Rust archive name differs from publication plan",
+        )
+        archive = root / name
+        digest = file_sha256(archive)
+        require(
+            manifest.get("sha256") == digest,
+            "Rust archive checksum differs from manifest",
+        )
+        require(
+            (root / (name + ".sha256")).read_text(encoding="utf-8")
+            == f"{digest}  {name}\n",
+            "Rust checksum sidecar differs from archive",
+        )
+        with tempfile.TemporaryDirectory() as extracted_directory:
+            members = rust_extract(archive, Path(extracted_directory))
+            require(
+                all(n in members for n in names), "Rust archive is missing executables"
+            )
+        deliverables.append(archive)
+    return deliverables
+
+
+def completed_rust_asset(assets, name):
+    matches = [a for a in assets if a["name"] == name]
+    complete = [
+        a for a in matches if a.get("state") == "uploaded" and a.get("size", 0) > 0
+    ]
+    require(
+        len(complete) <= 1 and (not complete or len(matches) == 1),
+        f"Ambiguous Rust distribution asset: {name}",
+    )
+    return complete[0] if complete else None
+
+
+def read_rust_asset(git, gh, asset):
+    require(
+        type(asset.get("id")) is int and asset["id"] > 0, "Invalid release asset ID"
+    )
+    return run(
+        "gh",
+        "api",
+        f"/repos/{gh.repository}/releases/assets/{asset['id']}",
+        "-H",
+        "Accept: application/octet-stream",
+        cwd=git.root,
+    )
+
+
+def rust_asset_checksum(git, gh, asset):
+    # A rerun must checksum the retained bytes, not a newly rebuilt archive.
+    digest = asset.get("digest", "")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        digest = "sha256:" + hashlib.sha256(read_rust_asset(git, gh, asset)).hexdigest()
+    return f"{digest.removeprefix('sha256:')}  {asset['name']}\n".encode()
+
+
+def upload_rust_asset(git, gh, release, assets, path):
+    complete = completed_rust_asset(assets, path.name)
+    if complete:
+        return complete
+    require(
+        release["draft"], f"Published Rust distribution asset is missing: {path.name}"
+    )
+    incomplete = [a for a in assets if a["name"] == path.name]
+    require(
+        all(type(a.get("id")) is int and a["id"] > 0 for a in incomplete),
+        "Invalid release asset ID",
+    )
+    upload_url = release.get("upload_url")
+    require(isinstance(upload_url, str) and upload_url, "Invalid release upload URL")
+    for asset in incomplete:
+        gh.repo(f"/releases/assets/{asset['id']}", method="DELETE")
+    content_type = "application/octet-stream"
+    if path.name.endswith(".zip"):
+        content_type = "application/zip"
+    elif path.name.endswith(".tar.gz"):
+        content_type = "application/gzip"
+    run(
+        "gh",
+        "api",
+        "--method",
+        "POST",
+        f"{upload_url.split('{')[0]}?name={parse.quote(path.name, safe='')}",
+        "-H",
+        "Content-Type: " + content_type,
+        "--input",
+        str(path),
+        cwd=git.root,
+    )
+    uploaded = completed_rust_asset(
+        gh.pages(f"/releases/{release['id']}/assets"), path.name
+    )
+    require(uploaded, f"Rust distribution upload is incomplete: {path.name}")
+    return uploaded
+
+
+def rust_asset(git, gh, release, plan, assets):
+    archives = rust_deliverables(
+        git, plan, git.text("rev-parse", "HEAD"), os.environ["RUST_RELEASE_DIR"]
+    )
+    # Check every target before any writes. Completed releases remain immutable.
+    if not release["draft"]:
+        for archive in archives:
+            for name in (archive.name, archive.name + ".sha256"):
+                require(
+                    completed_rust_asset(assets, name),
+                    f"Published Rust distribution asset is missing: {name}",
+                )
+    for archive in archives:
+        uploaded = upload_rust_asset(git, gh, release, assets, archive)
+        expected = rust_asset_checksum(git, gh, uploaded)
+        with tempfile.TemporaryDirectory() as directory:
+            checksum = Path(directory) / (archive.name + ".sha256")
+            checksum.write_bytes(expected)
+            sidecar = upload_rust_asset(git, gh, release, assets, checksum)
+        require(
+            read_rust_asset(git, gh, sidecar) == expected,
+            f"Published Rust checksum differs from archive: {archive.name}",
+        )
+
+
+def distribution(git, gh, plan):
+    tag = plan["release_tag"]
+    matches = [r for r in gh.pages("/releases") if r["tag_name"] == tag]
+    retained_id = os.environ.get("RELEASE_ID")
+    require(len(matches) <= 1, "Multiple GitHub Releases match the tag")
+    if retained_id:
+        require(
+            re.fullmatch(r"[1-9][0-9]*", retained_id),
+            "Invalid retained GitHub Release ID",
+        )
+        release_id = int(retained_id)
+        require(
+            not matches or checked_release_id(matches[0], plan) == release_id,
+            "Listed GitHub Release differs from retained ID",
+        )
+    else:
+        require(len(matches) == 1, "Expected one GitHub Release for distribution")
+        release_id = checked_release_id(matches[0], plan)
+    release = gh.repo(f"/releases/{release_id}")
+    require(
+        checked_release_id(release, plan) == release_id, "GitHub Release ID differs"
+    )
+    if os.environ.get("BUILD_RUST_BINARY") == "true":
+        assets = gh.pages(f"/releases/{release['id']}/assets")
+        rust_asset(git, gh, release, plan, assets)
+    for image in plan["images"]:
+        require(
+            image_digest(image) is not None,
+            f"Published image is missing: {image['name']}",
+        )
+    release = gh.repo(f"/releases/{release['id']}")
+    require(
+        checked_release_id(release, plan) == release_id, "GitHub Release ID differs"
+    )
+    if release["draft"]:
+        body = release.get("body") or ""
+        notes = draft_release_notes(git, gh, plan, body)
+        payload = {
+            "body": distribution_body(notes, plan["images"]),
+            "draft": False,
+            "prerelease": plan["is_prerelease"],
+            "make_latest": "false",
+        }
+        gh.repo(f"/releases/{release['id']}", method="PATCH", payload=payload)
+
+
+IMAGE_OWNER_START = "<!-- repo-template:image-owners:v1\n"
+IMAGE_OWNER_END = "\nrepo-template:image-owners:end -->"
+
+
+def owner_release(gh, plan):
+    matches = [r for r in gh.pages("/releases") if r["tag_name"] == plan["release_tag"]]
+    require(len(matches) == 1, "Expected one completed image release")
+    release = matches[0]
+    checked_release_id(release, plan)
+    require(release["draft"] is False, "Image release is still a draft")
+    return release
+
+
+def image_owner_receipt(plan):
+    images = []
+    for image in plan["images"]:
+        digest = image_digest(image)
+        require(digest is not None, f"Published image is missing: {image['name']}")
+        images.append({**image, "digest": digest})
+    require(images, "Image ownership requires images")
+    return {
+        "schema": 1,
+        "release_sha": os.environ["RELEASE_SHA"],
+        "release_tag": plan["release_tag"],
+        "images": images,
+    }
+
+
+def retained_image_receipt(body):
+    starts, ends = body.count(IMAGE_OWNER_START), body.count(IMAGE_OWNER_END)
+    if not starts and not ends:
+        return None
+    require(starts == ends == 1, "Ambiguous image ownership receipt")
+    start = body.index(IMAGE_OWNER_START) + len(IMAGE_OWNER_START)
+    end = body.index(IMAGE_OWNER_END)
+    require(end > start, "Invalid image ownership receipt")
+    receipt = json.loads(body[start:end])
+    require(
+        isinstance(receipt, dict)
+        and type(receipt.get("schema")) is int
+        and receipt["schema"] == 1,
+        "Unknown image ownership receipt schema",
+    )
+    return receipt
+
+
+def restore_image_owner(git, gh, plan, tag):
+    require(tag in {i["tag"] for i in plan["images"]}, "Unknown image owner tag")
+    release = owner_release(gh, plan)
+    retained = retained_image_receipt(release.get("body") or "")
+    require(retained is not None, "Existing image has no completed ownership receipt")
+    require(retained == image_owner_receipt(plan), "Image ownership receipt differs")
+    run(
+        "bash",
+        str(Path(__file__).with_name("manage-docker-image-owner.sh")),
+        "record",
+        tag,
+        cwd=git.root,
+    )
+
+
+def completed_image_run(git, gh, plan):
+    record = record_at(git, os.environ["RELEASE_SHA"])
+    require(record is not None, "Missing release numbering record")
+    require(
+        os.environ.get("GITHUB_ACTIONS") == "true",
+        "Cleanup requires a serialized Actions job",
+    )
+    historical_run = os.environ.get("IMAGE_OWNER_COMPLETED_RUN_ID")
+    run_id = historical_run or os.environ["GITHUB_RUN_ID"]
+    require(record["Run"] == run_id, "Cleanup requires the original release run")
+    state = gh.repo(f"/actions/runs/{run_id}")
+    if state["status"] != "completed":
+        require(
+            not historical_run
+            and state["status"] == "in_progress"
+            and os.environ.get("GITHUB_JOB") == "cleanup-image-owners"
+            and str(state["run_attempt"]) == os.environ.get("GITHUB_RUN_ATTEMPT"),
+            "Release run is not ready for image cleanup",
+        )
+    else:
+        require(state["conclusion"] == "success", "Release run did not succeed")
+    jobs = gh.pages(
+        f"/actions/runs/{run_id}/attempts/{state['run_attempt']}/jobs", key="jobs"
+    )
+    for name in ("release", "promote-latest"):
+        matches = [j for j in jobs if j["name"] == name]
+        allowed = {"success"}
+        if name == "promote-latest" and (
+            plan["is_prerelease"] or not plan["latest_image"]
+        ):
+            allowed.add("skipped")
+        require(
+            len(matches) == 1 and matches[0]["conclusion"] in allowed,
+            f"Release job is incomplete: {name}",
+        )
+
+
+def complete_image_owners(git, gh, plan):
+    completed_image_run(git, gh, plan)
+    release = owner_release(gh, plan)
+    receipt = image_owner_receipt(plan)
+    assets = gh.pages(f"/releases/{release['id']}/assets")
+    if plan.get("rust"):
+        directory = os.environ.get("RUST_RELEASE_DIR")
+        require(directory, "Verified Rust artifacts are required for image cleanup")
+        for archive in rust_deliverables(
+            git, plan, os.environ["RELEASE_SHA"], directory
+        ):
+            uploaded = completed_rust_asset(assets, archive.name)
+            sidecar = completed_rust_asset(assets, archive.name + ".sha256")
+            require(uploaded and sidecar, f"Missing Rust asset: {archive.name}")
+            expected = rust_asset_checksum(git, gh, uploaded)
+            require(
+                read_rust_asset(git, gh, sidecar) == expected,
+                f"Published Rust checksum differs from archive: {archive.name}",
+            )
+    body = release.get("body") or ""
+    require(
+        distribution_body(body, plan["images"], keep_legacy_downloads=True) == body,
+        "Release distribution is incomplete",
+    )
+    if (
+        not plan["is_prerelease"]
+        and plan["latest_image"]
+        and latest(git, gh, os.environ["RELEASE_SHA"])
+    ):
+        require(
+            gh.repo("/releases/latest")["id"] == release["id"],
+            "GitHub Latest is incomplete",
+        )
+        image = next(i for i in receipt["images"] if i["name"] == plan["latest_image"])
+        require(
+            image_digest({**image, "tag": "latest"}) == image["digest"],
+            "Docker latest differs",
+        )
+    retained = retained_image_receipt(body)
+    require(retained is None or retained == receipt, "Image ownership receipt differs")
+    helper = str(Path(__file__).with_name("manage-docker-image-owner.sh"))
+    # Verify every owner before writing evidence or deleting any marker.
+    for image in plan["images"]:
+        run("bash", helper, "verify", image["tag"], cwd=git.root)
+    if retained is None:
+        body += (
+            "\n"
+            + IMAGE_OWNER_START
+            + canonical(receipt).decode()
+            + IMAGE_OWNER_END
+            + "\n"
+        )
+        gh.repo(f"/releases/{release['id']}", method="PATCH", payload={"body": body})
+    retained = gh.repo(f"/releases/{release['id']}")
+    checked_release_id(retained, plan)
+    require(
+        retained["draft"] is False
+        and retained_image_receipt(retained.get("body") or "") == receipt,
+        "Could not confirm the retained ownership receipt",
+    )
+    for image in plan["images"]:
+        run("bash", helper, "remove", image["tag"], cwd=git.root)
+
+
+def latest(git, gh, commit):
+    if publication_at(git, commit)["is_prerelease"]:
+        return False
+    completed = [
+        r for r in gh.pages("/releases") if not r["draft"] and not r.get("prerelease")
+    ]
+    require(
+        len({r["tag_name"] for r in completed}) == len(completed),
+        "Ambiguous completed releases",
+    )
+    releases = {r["tag_name"]: r for r in completed}
+    for record in records(git, git.fetch_main()):
+        if (
+            record["Tag"] in releases
+            and not publication_at(git, record["commit"])["is_prerelease"]
+        ):
+            prepared(git, record)
+            return record["commit"] == commit
+    raise PreparationError("No completed release exists on main")
+
+
+TAURI_RECEIPT = "Repo-Template-Tauri-Distribution"
+TAURI_WORKFLOW = ".github/workflows/tauri-build.yml"
+TAURI_GRACE_SECONDS = 3600
+TAURI_RETRY_MAX_AGE = 29 * 86400
+HOSTED_RUNNER_UNACQUIRED = (
+    "The job was not acquired by Runner of type hosted even after multiple attempts"
+)
+TAURI_PLATFORMS = ["windows-x64", "windows-arm64", "macos-arm64"]
+TAURI_RELEASE_PLATFORMS = ["macos-arm64"]
+REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+RELEASE_ALERT_BOT = "github-actions[bot]"
+
+
+def tauri_tag_trailers(plan, version, run_id, head, event_path):
+    event = json.loads(event_path.read_text())
+    repository = event["repository"]["full_name"]
+    require(
+        isinstance(repository, str) and REPOSITORY_NAME.fullmatch(repository),
+        "Invalid Tauri event repository",
+    )
+    receipt = {
+        "repository": repository,
+        "head": head,
+        "run": run_id,
+        "platforms": TAURI_RELEASE_PLATFORMS,
+        "version": version,
+        "prerelease": plan["is_prerelease"],
+    }
+    # This annotation is pushed with the tag, even if prepare is cancelled
+    # before it emits outputs. Keep the numbering tag's subject intact.
+    return f"\n{TAURI_RECEIPT}: {canonical(receipt).decode().strip()}\n"
+
+
+def tauri_tag_annotations(git):
+    rows = git.command(
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(taggerdate:unix)%00"
+        f"%(trailers:key={TAURI_RECEIPT},valueonly,unfold)%00",
+        "refs/tags",
+    )
+    return [row for row in rows.split(b"\0\n") if row.rpartition(b"\0")[2].strip()]
+
+
+def tauri_tag_receipt(git, row):
+    ref, oid, commit, created, receipt_json = row.decode().split("\0")
+    tag = ref.removeprefix("refs/tags/")
+    receipt = json.loads(receipt_json)
+    require(
+        SEMVER.fullmatch(tag)
+        and SHA.fullmatch(oid)
+        and SHA.fullmatch(commit)
+        and created.isdecimal()
+        and REPOSITORY_NAME.fullmatch(receipt["repository"])
+        and SHA.fullmatch(receipt["head"])
+        and re.fullmatch(r"[1-9][0-9]*", receipt["run"])
+        and receipt["version"] == tag
+        and type(receipt["prerelease"]) is bool
+        and isinstance(receipt["platforms"], list)
+        and bool(receipt["platforms"])
+        and len(set(receipt["platforms"])) == len(receipt["platforms"])
+        and set(receipt["platforms"]) <= set(TAURI_PLATFORMS),
+        f"Invalid Tauri distribution annotation on {tag!r}",
+    )
+    record = record_at(git, commit)
+    require(
+        record and record["Tag"] == tag and record["Run"] == receipt["run"]
+        and publication_at(git, commit)["is_prerelease"] == receipt["prerelease"],
+        f"Tauri tag {tag} does not match its numbering record",
+    )
+    return {
+        **receipt, "tag": tag, "oid": oid, "commit": commit, "created": int(created),
+    }
+
+
+def tauri_release_state(receipt, releases):
+    tag = receipt["tag"]
+    matches = [release for release in releases if release["tag_name"] == tag]
+    require(len(matches) <= 1, f"Multiple GitHub Releases match Tauri tag {tag}")
+    release = matches[0] if matches else None
+    uploaded = set()
+    if release is not None:
+        require(
+            type(release["draft"]) is bool
+            and type(release["prerelease"]) is bool
+            and isinstance(release["assets"], list),
+            f"Invalid GitHub Release state for {tag}",
+        )
+        uploaded = {
+            asset["name"] for asset in release["assets"]
+            if asset["state"] == "uploaded"
+            and type(asset["size"]) is int and asset["size"] > 0
+        }
+    name = receipt["repository"].split("/")[1]
+    missing = [
+        zip_name for platform in receipt["platforms"]
+        if (zip_name := f"{name}-{receipt['version']}-{platform}.zip") not in uploaded
+    ]
+    if release is None:
+        return "unpublished", missing, False
+    if release["draft"]:
+        return "draft", missing, False
+    if release["prerelease"] != receipt["prerelease"]:
+        return "published with unexpected prerelease setting", missing, True
+    return ("published with missing ZIPs" if missing else "complete"), missing, True
+
+
+def tauri_original_run(gh, receipt):
+    run_id = receipt["run"]
+    run = gh.repo(f"/actions/runs/{run_id}", missing=True)
+    if run and (
+        run["id"] == int(run_id)
+        and run["head_sha"] == receipt["head"]
+        and run["head_branch"] == "main"
+        and run["path"] == TAURI_WORKFLOW
+        and run["event"] in {"push", "workflow_dispatch"}
+    ):
+        return run
+    return None
+
+
+def tauri_confirmed_runner_failure(gh, receipt):
+    allowed = {"preflight", "quality", "publish"}
+    allowed.update(f"Build {platform}" for platform in receipt["platforms"])
+    jobs = gh.pages(f"/actions/runs/{receipt['run']}/attempts/1/jobs", key="jobs")
+    failed = [job for job in jobs if job["conclusion"] not in {"success", "skipped"}]
+    if not failed or any(
+        job["name"] not in allowed
+        or job["status"] != "completed"
+        or job["conclusion"] not in {"failure", "cancelled"}
+        or job["runner_id"] != 0
+        or job["runner_name"] not in {"", None}
+        or job["steps"] != []
+        for job in failed
+    ):
+        return False
+    for job in failed:
+        check = gh.repo(f"/check-runs/{job['id']}")
+        if (
+            check["app"]["slug"] != "github-actions"
+            or check["head_sha"] != receipt["head"]
+            or check["status"] != "completed"
+            or check["conclusion"] != job["conclusion"]
+        ):
+            return False
+        failures = {
+            item["message"] for item in gh.pages(f"/check-runs/{job['id']}/annotations")
+            if item["annotation_level"] == "failure"
+        }
+        if failures != {HOSTED_RUNNER_UNACQUIRED}:
+            return False
+    return True
+
+
+def tauri_retry(gh, receipt):
+    run_id, tag, commit = receipt["run"], receipt["tag"], receipt["commit"]
+    context = f"repo-template/tauri-retry/{run_id}"
+    try:
+        statuses = gh.pages(f"/commits/{commit}/statuses")
+        if any(status["context"] == context for status in statuses):
+            return False
+        if not tauri_confirmed_runner_failure(gh, receipt):
+            return False
+        ref = gh.repo(f"/git/ref/tags/{parse.quote(tag, safe='')}", missing=True)
+        if (
+            not ref
+            or ref["object"]["type"] != "tag"
+            or ref["object"]["sha"] != receipt["oid"]
+        ):
+            return False
+        # Reserve before POST so a lost response cannot cause a second attempt.
+        gh.repo(f"/statuses/{commit}", method="POST", payload={
+            "state": "success",
+            "context": context,
+            "description": "Automatic Tauri release retry reserved",
+        })
+    except (PreparationError, KeyError, ValueError, TypeError):
+        # Missing or ambiguous evidence leaves recovery to the maintainer.
+        return False
+    if tauri_release_state(receipt, gh.pages("/releases"))[2]:
+        return False
+    current = tauri_original_run(gh, receipt)
+    if not current or (
+        current["status"], current["conclusion"], current["run_attempt"]
+    ) != (
+        "completed", "failure", 1,
+    ):
+        return False
+    try:
+        gh.repo(f"/actions/runs/{run_id}/rerun-failed-jobs", method="POST")
+        print(f"Requested failed-job rerun for Tauri tag {tag} (run {run_id})")
+    except PreparationError:
+        print(
+            f"::warning::Could not confirm the retry request for Tauri tag "
+            f"{tag} (run {run_id})"
+        )
+    # Check the resulting attempt in the next independent scan.
+    return True
+
+
+def tauri_alert(gh, receipt, state, missing, run):
+    tag, run_id = receipt["tag"], receipt["run"]
+    fingerprint = hashlib.sha256(canonical([tag, state, sorted(missing)])).hexdigest()
+    marker = f"<!-- repo-template:tauri-release-alert:{fingerprint} -->"
+    creator = parse.quote(RELEASE_ALERT_BOT, safe="")
+    if any(
+        issue.get("user", {}).get("login") == RELEASE_ALERT_BOT
+        and marker in (issue.get("body") or "").splitlines()
+        for issue in gh.pages(f"/issues?state=all&creator={creator}")
+    ):
+        return
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    url = f"{server}/{gh.repository}/actions/runs/{run_id}"
+    missing_list = "\n".join(f"- `{name}`" for name in missing) or "- None"
+    result = run["conclusion"] if run else "unavailable"
+    gh.repo("/issues", method="POST", payload={
+        "title": f"Tauri release {tag} is {state}",
+        "body": (
+            f"Tag `{tag}` is {state}.\n\n"
+            f"Required ZIPs missing or incompletely uploaded\n{missing_list}\n\n"
+            f"Original Actions run ({result})\n{url}\n\n{marker}"
+        ),
+    })
+
+
+def monitor_tauri_releases(git, gh, now):
+    annotations = tauri_tag_annotations(git)
+    if not annotations:
+        return
+    releases = gh.pages("/releases")
+    failed = False
+    for annotation in annotations:
+        try:
+            receipt = tauri_tag_receipt(git, annotation)
+            monitor_tauri_release(gh, receipt, releases, now)
+        except (PreparationError, KeyError, ValueError, TypeError, OSError) as exc:
+            tag = annotation.partition(b"\0")[0].decode(errors="replace")
+            print(
+                f"::error::Could not check Tauri release {tag!r}: {exc}",
+                file=sys.stderr,
+            )
+            failed = True
+    require(not failed, "Some Tauri releases could not be checked")
+
+
+def monitor_tauri_release(gh, receipt, releases, now):
+    state, _, published = tauri_release_state(receipt, releases)
+    if state == "complete":
+        return
+    run = tauri_original_run(gh, receipt)
+    age = now - receipt["created"]
+    if not tauri_release_due(run, age):
+        return
+    if (
+        not published
+        and run and run["conclusion"] == "failure" and run["run_attempt"] == 1
+        and age < TAURI_RETRY_MAX_AGE
+        and tauri_retry(gh, receipt)
+    ):
+        return
+    # Re-read after checking for a retry or a concurrent manual recovery.
+    run = tauri_original_run(gh, receipt)
+    if not tauri_release_due(run, age):
+        return
+    state, missing, _ = tauri_release_state(receipt, gh.pages("/releases"))
+    if state != "complete":
+        tauri_alert(gh, receipt, state, missing, run)
+
+
+def tauri_release_due(run, age):
+    if run and run["status"] != "completed":
+        return False
+    return age >= TAURI_GRACE_SECONDS or bool(run and run["conclusion"] != "success")
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=[
+            "intent",
+            "prepare",
+            "checkout-numbered",
+            "plan",
+            "latest",
+            "image-state",
+            "image-verify",
+            "image-owner-verify",
+            "image-owner-complete",
+            "classification",
+            "distribution",
+            "rust-matrix",
+            "rust-build",
+            "create",
+            "notes",
+            "tauri-monitor",
+        ],
+    )
+    parser.add_argument("--root", default=".")
+    parser.add_argument("--image-tag")
+    parser.add_argument("--verify-target-sha", action="store_true")
+    parser.add_argument("--draft-response", type=Path)
+    args = parser.parse_args()
+    git = Git(args.root)
+    if args.action == "checkout-numbered":
+        require(
+            os.environ.get("GITHUB_REF") == "refs/heads/main", "Release requires main"
+        )
+        checkout_numbered(git, os.environ["RELEASE_SHA"], os.environ["GITHUB_RUN_ID"])
+        return
+    gh = GitHub()
+    if args.action == "classification":
+        if policy_at(git, "HEAD")["version"]["scheme"] == "upstream-revision":
+            return
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        if event["pull_request"]["state"] != "open":
+            return
+        pr = gh.repo(f"/pulls/{event['number']}")
+        # A queued open-PR event can outlive the PR it was meant to validate.
+        if pr["state"] == "open":
+            classification(pr)
+        return
+    require(os.environ.get("GITHUB_REF") == "refs/heads/main", "Release requires main")
+    if args.action == "tauri-monitor":
+        monitor_tauri_releases(git, gh, time.time())
+        return
+    if args.action == "intent":
+        values = intent(git, gh, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
+    elif args.action == "prepare":
+        run_id, control_commit = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"]
+        values = prepare(
+            git, gh, run_id, control_commit,
+            tag_trailers=lambda plan, version: tauri_tag_trailers(
+                plan, version, run_id, control_commit,
+                Path(os.environ["GITHUB_EVENT_PATH"]),
+            ),
+        )
+    else:
+        plan = checkout_plan(git)
+        if args.action == "plan":
+            Path(os.environ["RELEASE_PLAN_OUTPUT"]).write_bytes(canonical(plan))
+            values = {"version": plan["generated_version"]}
+        elif args.action == "create":
+            values = {
+                "release_id": create_release(
+                    gh,
+                    plan["publication"],
+                    git=git,
+                    target_sha=os.environ["RELEASE_SHA"]
+                    if args.verify_target_sha
+                    else None,
+                )
+            }
+        elif args.action == "notes":
+            publication_plan = plan["publication"]
+            if args.draft_response:
+                draft = json.loads(args.draft_response.read_text())
+                checked_release_id(draft, publication_plan)
+                require(draft["draft"], "Expected a GitHub Release draft")
+                body = draft_release_notes(
+                    git, gh, publication_plan, draft.get("body") or ""
+                )
+            else:
+                body = release_notes(git, gh, publication_plan, gh.pages("/releases"))
+            print(body)
+            return
+        elif args.action == "rust-matrix":
+            values = {
+                "rust_matrix": json.dumps(
+                    [
+                        {"target": target, "runner": RUST_TARGETS[target][0]}
+                        for target in rust_config(plan["publication"]["rust"])[
+                            "targets"
+                        ]
+                    ]
+                )
+            }
+        elif args.action == "rust-build":
+            target = os.environ["RUST_RELEASE_TARGET"]
+            run("rustup", "target", "add", target, cwd=git.root)
+            build_rust_distribution(
+                git,
+                plan["publication"],
+                os.environ["RELEASE_SHA"],
+                target,
+                os.environ["RUST_RELEASE_DIR"],
+            )
+            values = {}
+        elif args.action == "image-owner-verify":
+            restore_image_owner(git, gh, plan["publication"], args.image_tag)
+            values = {}
+        elif args.action == "image-owner-complete":
+            complete_image_owners(git, gh, plan["publication"])
+            values = {}
+        elif args.action == "distribution":
+            distribution(git, gh, plan["publication"])
+            values = {}
+        elif args.action in {"image-state", "image-verify"}:
+            require(
+                len(plan["publication"]["images"]) == 1,
+                f"{args.action} requires one image",
+            )
+            image = plan["publication"]["images"][0]
+            digest = (
+                verify_published_image(image)
+                if args.action == "image-verify"
+                else image_digest(image)
+            )
+            values = {
+                "version_exists": str(digest is not None).lower(),
+                "image_tag": image["tag"],
+            }
+        else:
+            values = {
+                "promote_latest": str(
+                    latest(git, gh, os.environ["RELEASE_SHA"])
+                ).lower(),
+                "release_tag": plan["publication"]["release_tag"],
+            }
+            name = plan["publication"]["latest_image"]
+            if name:
+                values["image_tag"] = next(
+                    i["tag"] for i in plan["publication"]["images"] if i["name"] == name
+                )
+    for name, value in values.items():
+        output(name, value)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (PreparationError, KeyError, ValueError, OSError) as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
