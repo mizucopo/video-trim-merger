@@ -1274,7 +1274,9 @@ mod tests {
 
     #[test]
     #[ignore = "requires local FFmpeg and its H.264 encoder"]
-    fn copy_merges_aac_sources_in_requested_order() {
+    fn saves_unscanned_aac_sources_in_requested_order() {
+        use crate::{ExportMethod, destination::Destination, post_export::SavedExport};
+
         let directory = tempfile::tempdir().unwrap();
         let child = directory.path().join("子 フォルダ");
         fs::create_dir(&child).unwrap();
@@ -1290,15 +1292,23 @@ mod tests {
             { "id": clips[0].id, "exclusions": [] },
         ]))
         .unwrap();
-        let plan = Plan::new(&clips, requests, &warnings).unwrap();
+        let plan = Plan::for_export(&clips, requests, &warnings).unwrap();
         assert_eq!(plan.date.as_deref(), Some("2025-11-19"));
-        assert!(needs_encoding(&plan).is_none());
-        let stage = tempfile::tempdir().unwrap();
-        let result = copy(&plan, stage.path(), |_| {}).unwrap();
-        let record: Value = serde_json::from_str(&result.record).unwrap();
+        let method = ExportMethod::prepare(&plan).unwrap();
+        assert!(matches!(method, ExportMethod::Copy));
+        let stage = tempfile::tempdir_in(directory.path()).unwrap();
+        let path = directory.path().canonicalize().unwrap().join("merged.mp4");
+        let destination = Destination::confirmed(&path, None).unwrap();
+        destination.verify_overwrite(&clips, &plan).unwrap();
+        let rendered = method.render(&plan, stage.path(), |_| {}).unwrap();
+        let saved = SavedExport::install(destination, &rendered.path, stage, &plan).unwrap();
+        assert_eq!(saved.path, path);
+        let output = media::probe(&saved.path).unwrap();
+        let record = crate::destination::edit_record(&output.format).unwrap();
         assert_eq!(record["adopted"][0]["source"], "後の動画.mp4");
         assert_eq!(record["adopted"][1]["source"], "子 フォルダ/最初 & #1.mp4");
         assert_eq!(record["adopted"][1]["outputRange"]["end"], 4.0);
+        assert!(clips.iter().all(|clip| clip.verify().is_ok()));
     }
 
     #[test]
