@@ -25,17 +25,11 @@ body {
   margin: 0;
   min-width: 360px;
 }
-h1,
 h2,
 p,
 ul,
 ol {
   margin: 0;
-}
-h1 {
-  font-size: 1.55rem;
-  white-space: nowrap;
-  letter-spacing: -0.035em;
 }
 h2 {
   font-size: 1.16rem;
@@ -277,7 +271,7 @@ video {
 }
 .transport {
   display: grid;
-  grid-template-columns: auto auto minmax(28px, 1fr) auto auto auto auto minmax(30px, 70px);
+  grid-template-columns: auto auto minmax(28px, 1fr) auto auto minmax(30px, 70px);
   align-items: center;
   gap: 7px;
   padding: 9px 10px;
@@ -674,7 +668,7 @@ pre {
 
 @media (max-width: 940px) {
   .transport {
-    grid-template-columns: auto auto minmax(20px, 1fr) auto auto auto auto;
+    grid-template-columns: auto auto minmax(20px, 1fr) auto auto;
   }
   #volume {
     display: none;

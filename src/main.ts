@@ -67,8 +67,6 @@ const ui = {
   seek: element("input", "seek"),
   duration: element("output", "duration"),
   speed: element("select", "speed"),
-  back: element("button", "back"),
-  forward: element("button", "forward"),
   volume: element("input", "volume"),
   editorNote: element("span", "editor-note"),
   timelineZoom: element("input", "timeline-zoom"),
@@ -709,8 +707,7 @@ function renderTransport(): void {
   ui.play.setAttribute("aria-label", ui.play.title);
   ui.seek.max = String(clip?.duration ?? 1);
   ui.duration.value = formatTime(clip?.duration ?? 0, true);
-  for (const input of [ui.play, ui.seek, ui.back, ui.forward, ui.volume])
-    input.disabled = !mediaReady;
+  for (const input of [ui.play, ui.seek, ui.volume]) input.disabled = !mediaReady;
   ui.speed.disabled = !clip;
   renderPosition();
 }
@@ -833,8 +830,6 @@ ui.seek.addEventListener("input", () => seekTo(ui.seek.valueAsNumber));
 ui.speed.addEventListener("change", () => {
   ui.player.playbackRate = Number(ui.speed.value);
 });
-ui.back.addEventListener("click", () => seekTo(currentTime() - 10));
-ui.forward.addEventListener("click", () => seekTo(currentTime() + 10));
 ui.volume.addEventListener("input", () => {
   ui.player.volume = ui.volume.valueAsNumber;
 });
