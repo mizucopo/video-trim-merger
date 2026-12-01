@@ -725,7 +725,4 @@ pre {
   .output-name {
     flex-basis: 100%;
   }
-  .ruler span:nth-child(even) {
-    display: none;
-  }
 }
