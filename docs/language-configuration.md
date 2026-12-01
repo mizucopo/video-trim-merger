@@ -39,6 +39,10 @@ repo-template 側を変更してから、専用ブランチで通常の `copier 
   たとえば `"precheck": "npm run notices:check"` とすれば、`npm run check` の実行時に
   先に NOTICE の検証が走り、共通コマンドをコピーせずに済む。
   npm が用意する各コマンドの pre/post hook も同様に利用できる。
+- ルートの Dependabot は生成済みの共通 dev 依存に対する定期バージョン更新を
+  提案しない。共通ツールは repo-template で更新し、Copier で配布する。
+  製品固有の依存や別の npm ディレクトリは従来どおり。セキュリティ通知を
+  無効にせず、共通ツールの修正が必要なら repo-template へ反映する。
 - 共通 dev 依存を変更する上流更新では、lockfile を機械的に置換しない。
   既存 lockfile と適合しない場合だけ、採用 PR 内で lockfile を意図的に更新する。
   製品向けの追加依存はそのまま保持する。
