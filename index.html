@@ -197,6 +197,21 @@
       </form>
     </dialog>
 
+    <dialog
+      id="cancel-operation-dialog"
+      aria-labelledby="cancel-operation-heading"
+      aria-describedby="cancel-operation-name"
+    >
+      <h2 id="cancel-operation-heading">処理を中止しますか？</h2>
+      <p id="cancel-operation-name"></p>
+      <div class="dialog-actions">
+        <button id="continue-operation" class="primary" type="button" autofocus>
+          処理を続ける
+        </button>
+        <button id="cancel-operation" type="button">処理を中止</button>
+      </div>
+    </dialog>
+
     <dialog id="result-dialog" aria-labelledby="result-heading">
       <h2 id="result-heading">書き出し完了</h2>
       <p id="result-path" class="path"></p>

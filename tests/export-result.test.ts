@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Exclusion } from "../src/lib/edits";
 
 const invoke = vi.hoisted(() =>
   vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -22,8 +23,9 @@ const result = {
   postExportActions: true,
 };
 const retry = { reason: "再エンコードが必要です。", changes: [] };
-const responses = new Map<string, () => unknown>();
-const untrimmedClips = [
+const responses = new Map<string, (args?: Record<string, unknown>) => unknown>();
+type ClipEdits = { id: number; exclusions: Exclusion[] };
+const untrimmedClips: [ClipEdits, ClipEdits] = [
   { id: 0, exclusions: [] },
   { id: 1, exclusions: [] },
 ];
@@ -40,6 +42,14 @@ function click(selector: string): void {
 
 function dialog(id: string): HTMLDialogElement {
   return find<HTMLDialogElement>(`#${id}-dialog`);
+}
+
+function expectPreparation(clips: ClipEdits[] = untrimmedClips): void {
+  expect(invoke).toHaveBeenCalledWith("prepare_export", {
+    clips,
+    operationId: expect.any(String),
+    progress: expect.anything(),
+  });
 }
 
 async function beginSave(): Promise<void> {
@@ -102,10 +112,10 @@ beforeEach(async () => {
   responses.set("export_video", () => result);
   responses.set("open_exported_video", () => undefined);
   responses.set("dismiss_export_result", () => undefined);
-  invoke.mockImplementation(async (command) => {
+  invoke.mockImplementation(async (command, args) => {
     const response = responses.get(command);
     if (!response) throw new Error(`Unexpected command ${command}`);
-    return response();
+    return response(args);
   });
   await import("../src/main");
   click("#choose-folder");
@@ -168,9 +178,7 @@ describe("saving with exclusion edits", () => {
     responses.set("prepare_export", () => null);
     await beginSave();
     await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
-    expect(invoke).toHaveBeenCalledWith("prepare_export", {
-      clips: [{ id: 0, exclusions: [{ start: 0, end: 1, kind: "cap" }] }],
-    });
+    expectPreparation([{ id: 0, exclusions: [{ start: 0, end: 1, kind: "cap" }] }]);
 
     ranges = [];
     await scan();
@@ -197,9 +205,7 @@ describe("saving with exclusion edits", () => {
     responses.set("prepare_export", () => null);
     await beginSave();
     await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
-    expect(invoke).toHaveBeenCalledWith("prepare_export", {
-      clips: [{ id: 0, exclusions: [{ start: 0, end: 1, kind: "manual" }] }],
-    });
+    expectPreparation([{ id: 0, exclusions: [{ start: 0, end: 1, kind: "manual" }] }]);
 
     click("#remove-range");
     expectSingleSaveBlocked();
@@ -214,7 +220,7 @@ describe("saving with exclusion edits", () => {
     click("#export");
 
     await vi.waitFor(() => expect(dialog("result").open).toBe(true));
-    expect(invoke).toHaveBeenCalledWith("prepare_export", { clips: [...untrimmedClips].reverse() });
+    expectPreparation([...untrimmedClips].reverse());
     expect(invoke).not.toHaveBeenCalledWith("apply_edits", expect.anything());
     click("#keep-sources");
     await expectKept();
@@ -232,12 +238,12 @@ describe("saving with exclusion edits", () => {
     expect(end.valueAsNumber).toBe(1);
     await saveSuccessfully();
 
-    const clips = [
+    const clips: ClipEdits[] = [
       { id: 0, exclusions: [{ start: 0, end: 1, kind: "manual" }] },
       untrimmedClips[1],
     ];
     expect(invoke).toHaveBeenCalledWith("apply_edits", { clips });
-    expect(invoke).toHaveBeenCalledWith("prepare_export", { clips });
+    expectPreparation(clips);
     click("#keep-sources");
     await expectKept();
   });
@@ -267,7 +273,7 @@ describe("saving with exclusion edits", () => {
 
     responses.set("apply_edits", () => 4);
     await saveSuccessfully();
-    expect(invoke).toHaveBeenCalledWith("prepare_export", { clips: untrimmedClips });
+    expectPreparation();
     click("#keep-sources");
     await expectKept();
   });
@@ -326,7 +332,7 @@ describe("save destination", () => {
 
     await beginSave();
 
-    expect(invoke).toHaveBeenCalledWith("prepare_export", { clips: untrimmedClips });
+    expectPreparation();
     await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
     expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
     expect(find<HTMLButtonElement>("#export").disabled).toBe(false);
@@ -341,6 +347,7 @@ describe("save destination", () => {
     expect(invoke).toHaveBeenCalledWith("export_video", {
       partial: false,
       reencode: false,
+      operationId: expect.any(String),
       progress: expect.anything(),
     });
   });
@@ -403,6 +410,250 @@ describe("partial conversion approval", () => {
       }
     },
   );
+});
+
+describe("cancelling a running operation", () => {
+  function escape(repeat = false): boolean {
+    return (document.activeElement ?? document).dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, repeat }),
+    );
+  }
+
+  function suspend(command: string): {
+    readonly operationId: unknown;
+    progress: (value: unknown) => void;
+    finish: (value: unknown) => void;
+    fail: (error: string) => void;
+  } {
+    let args: Record<string, unknown> | undefined;
+    let finish!: (value: unknown) => void;
+    let fail!: (error: string) => void;
+    const pending = new Promise<unknown>((resolve, reject) => {
+      finish = resolve;
+      fail = reject;
+    });
+    responses.set(command, (parameters) => {
+      args = parameters;
+      return pending;
+    });
+    return {
+      get operationId() {
+        return args?.operationId;
+      },
+      progress(value) {
+        const channel = args?.progress as { onmessage: (update: unknown) => void } | undefined;
+        if (!channel) throw new Error(`Missing progress channel for ${command}`);
+        channel.onmessage(value);
+      },
+      finish,
+      fail,
+    };
+  }
+
+  const scanProgress = {
+    index: 1,
+    count: 2,
+    name: "first.mp4",
+    processed: 0.5,
+    duration: 2,
+    scanned: 0.5,
+    total: 4,
+  };
+  const emptyScan = { clips: [{ id: 0, ranges: [] }] };
+
+  it("opens a safely focused confirmation and continues scanning on Esc, close, or Continue", async () => {
+    const scan = suspend("scan_caps");
+    const modal = dialog("cancel-operation");
+
+    expect(escape()).toBe(true);
+    click("#scan-caps");
+    expect(escape()).toBe(true);
+    scan.progress(scanProgress);
+    expect(escape()).toBe(false);
+    expect(modal.open).toBe(true);
+    expect(find("#cancel-operation-name").textContent).toBe("レンズキャップ区間のスキャン");
+    expect(document.activeElement).toBe(find("#continue-operation"));
+    expect(escape(true)).toBe(false);
+    expect(modal.open).toBe(true);
+
+    expect(escape()).toBe(false);
+    expect(modal.open).toBe(false);
+    expect(escape(true)).toBe(false);
+    expect(modal.open).toBe(false);
+    escape();
+    modal.close();
+    escape();
+    click("#continue-operation");
+    expect(modal.open).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith("cancel_operation", expect.anything());
+
+    scan.finish(emptyScan);
+    await vi.waitFor(() => expect(find("#progress-label").textContent).toContain("検出しました"));
+    expect(escape()).toBe(true);
+  });
+
+  it("waits for scan cleanup, keeps the applied exclusions, and allows a fresh scan", async () => {
+    responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges: [{ start: 0, end: 1 }] }] }));
+    const scanButton = find<HTMLButtonElement>("#scan-caps");
+    scanButton.click();
+    await vi.waitFor(() => expect(scanButton.disabled).toBe(false));
+    click("#apply-edits");
+    await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
+    const options = find("#range-picker").innerHTML;
+
+    const scan = suspend("scan_caps");
+    responses.set("cancel_operation", () => "cancelling");
+    scanButton.click();
+    scan.progress(scanProgress);
+    escape();
+    click("#cancel-operation");
+    expect(invoke).toHaveBeenCalledWith("cancel_operation", { operationId: scan.operationId });
+    expect(find("#status").textContent).toBe("中止中…");
+    scan.progress({ ...scanProgress, index: 2 });
+    expect(find("#task-progress").hidden).toBe(true);
+    expect(scanButton.disabled).toBe(true);
+
+    scan.fail("operation_cancelled");
+    await vi.waitFor(() => expect(scanButton.disabled).toBe(false));
+    expect(find("#status").textContent).toBe("中止しました。");
+    expect(find("#apply-state").textContent).toContain("除外適用済み");
+    expect(find("#range-picker").innerHTML).toBe(options);
+
+    const restarted = suspend("scan_caps");
+    scanButton.click();
+    expect(restarted.operationId).not.toBe(scan.operationId);
+    expect(invoke).toHaveBeenLastCalledWith(
+      "scan_caps",
+      expect.objectContaining({ ids: [0, 1], operationId: restarted.operationId }),
+    );
+    restarted.finish(emptyScan);
+    await vi.waitFor(() => expect(scanButton.disabled).toBe(false));
+    expect(find("#progress-label").textContent).toBe("0件のキャップ候補を検出しました。");
+  });
+
+  it("leaves the native save dialog alone and allows cancellation during export preparation", async () => {
+    const preparation = suspend("prepare_export");
+    responses.set("cancel_operation", () => "cancelling");
+    click("#export");
+    expect(escape()).toBe(true);
+    expect(dialog("cancel-operation").open).toBe(false);
+
+    preparation.progress({ stage: "preparing" });
+    expect(escape()).toBe(false);
+    expect(find("#cancel-operation-name").textContent).toBe("書き出しの準備");
+    click("#cancel-operation");
+    preparation.fail("operation_cancelled");
+    await vi.waitFor(() => expect(find("#status").textContent).toBe("中止しました。"));
+    expect(invoke).toHaveBeenCalledWith("cancel_operation", {
+      operationId: preparation.operationId,
+    });
+    expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
+  });
+
+  it.each([
+    ["copy", "再エンコードなしの連結"],
+    ["partial", "部分再エンコード"],
+    ["full", "全体の再エンコード"],
+  ])(
+    "continues, cancels, and retries a %s export without discarding selected clips",
+    async (mode, name) => {
+      const exportRun = suspend("export_video");
+      responses.set("cancel_operation", () => "cancelling");
+      responses.set("prepare_export", () => ({
+        reencode: mode === "copy" ? null : { ...retry, kind: mode },
+      }));
+      const startExport = async (): Promise<void> => {
+        click("#export");
+        if (mode !== "copy") {
+          await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+          expect(escape()).toBe(true);
+          expect(dialog("cancel-operation").open).toBe(false);
+          dialog("confirm").close("confirm");
+        }
+      };
+      await startExport();
+      await vi.waitFor(() => expect(exportRun.operationId).toEqual(expect.any(String)));
+      exportRun.progress({
+        stage: mode === "copy" ? "concat" : "encode",
+        processed: 1,
+        duration: 4,
+      });
+      expect(escape()).toBe(false);
+      expect(find("#cancel-operation-name").textContent).toBe(name);
+      click("#continue-operation");
+      expect(dialog("cancel-operation").open).toBe(false);
+      expect(invoke).not.toHaveBeenCalledWith("cancel_operation", expect.anything());
+
+      escape();
+      click("#cancel-operation");
+      expect(invoke).toHaveBeenCalledWith("cancel_operation", {
+        operationId: exportRun.operationId,
+      });
+      exportRun.fail("operation_cancelled");
+      await vi.waitFor(() => expect(find("#status").textContent).toBe("中止しました。"));
+      expect(dialog("result").open).toBe(false);
+      expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
+
+      responses.set("export_video", () => result);
+      await startExport();
+      await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+      const preparations = invoke.mock.calls.filter(([command]) => command === "prepare_export");
+      expect(preparations.map(([, args]) => args?.clips)).toEqual([untrimmedClips, untrimmedClips]);
+      click("#keep-sources");
+      await expectKept();
+    },
+  );
+
+  it.each(["progress", "response"])(
+    "shows finalization when saving wins a cancellation race (%s)",
+    async (notification) => {
+      const exportRun = suspend("export_video");
+      responses.set("cancel_operation", () => "finalizing");
+      click("#export");
+      await vi.waitFor(() => expect(exportRun.operationId).toEqual(expect.any(String)));
+      exportRun.progress({ stage: "verify" });
+      escape();
+      if (notification === "progress") {
+        exportRun.progress({ stage: "save" });
+        click("#cancel-operation");
+        expect(invoke).not.toHaveBeenCalledWith("cancel_operation", expect.anything());
+      } else {
+        click("#cancel-operation");
+        expect(invoke).toHaveBeenCalledWith("cancel_operation", {
+          operationId: exportRun.operationId,
+        });
+      }
+      await vi.waitFor(() => expect(find("#status").textContent).toBe("出力を確定中…"));
+      expect(escape()).toBe(true);
+      expect(dialog("cancel-operation").open).toBe(false);
+
+      exportRun.finish(result);
+      await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+      expect(find("#status").hidden).toBe(true);
+      expect(find("#progress-label").textContent).toBe("書き出しました。");
+      click("#keep-sources");
+      await expectKept();
+    },
+  );
+
+  it("closes the confirmation if the task finishes while it is open", async () => {
+    const scan = suspend("scan_caps");
+    click("#scan-caps");
+    scan.progress(scanProgress);
+    escape();
+    expect(dialog("cancel-operation").open).toBe(true);
+    scan.finish(emptyScan);
+    await vi.waitFor(() => expect(dialog("cancel-operation").open).toBe(false));
+    expect(find("#progress-label").textContent).toBe("0件のキャップ候補を検出しました。");
+
+    const next = suspend("scan_caps");
+    click("#scan-caps");
+    next.progress(scanProgress);
+    click("#cancel-operation");
+    expect(invoke).not.toHaveBeenCalledWith("cancel_operation", expect.anything());
+    next.finish(emptyScan);
+    await vi.waitFor(() => expect(find<HTMLButtonElement>("#scan-caps").disabled).toBe(false));
+  });
 });
 
 describe("export cleanup confirmation", () => {

@@ -37,6 +37,12 @@ type TrashResult = {
 type ExportProgress =
   | { stage: "preparing" | "verify" | "save" }
   | { stage: "concat" | "encode"; processed: number | null; duration: number };
+type Operation = {
+  id: string;
+  name: string;
+  phase: "starting" | "running" | "cancelling" | "finalizing" | "finished";
+};
+type CancelResult = "cancelling" | "finalizing" | "finished";
 type DraggedRange = {
   index: number;
   edge: "start" | "end";
@@ -109,6 +115,10 @@ const ui = {
   confirmMessage: element("p", "confirm-message"),
   confirmChanges: element("ul", "confirm-changes"),
   confirmAction: element("button", "confirm-action"),
+  cancelDialog: element("dialog", "cancel-operation-dialog"),
+  cancelOperationName: element("p", "cancel-operation-name"),
+  continueOperation: element("button", "continue-operation"),
+  cancelOperation: element("button", "cancel-operation"),
   result: element("dialog", "result-dialog"),
   resultPath: element("p", "result-path"),
   record: element("pre", "record"),
@@ -137,6 +147,7 @@ const exclusions = new Map<number, Exclusion[]>();
 const unappliedExclusions = new Set<number>();
 let appliedDuration: number | null = null;
 let busy = false;
+let activeOperation: Operation | null = null;
 let folderVersion = 0;
 let previewVersion = 0;
 let proxy = false;
@@ -209,18 +220,80 @@ function progressTime(processed: number | null, duration: number): string {
   return `${elapsed} / ${formatTime(duration, true)}`;
 }
 
-async function invokeWithProgress<Result, Update>(
+function showFinalizing(operation: Operation): void {
+  operation.phase = "finalizing";
+  ui.cancelDialog.close();
+  ui.progress.hidden = true;
+  status("出力を確定中…");
+}
+
+async function invokeWithProgress<Result, Update extends ScanProgress | ExportProgress>(
   command: string,
+  name: string,
   args: Record<string, unknown>,
   update: (value: Update) => void,
 ): Promise<Result> {
-  const progress = new Channel(update);
+  const operation: Operation = {
+    id: crypto.getRandomValues(new Uint32Array(2)).join("-"),
+    name,
+    phase: "starting",
+  };
+  activeOperation = operation;
+  const progress = new Channel<Update>((value) => {
+    // The first update confirms that the backend has registered this invocation.
+    if (operation.phase === "starting") operation.phase = "running";
+    if ("stage" in value && value.stage === "save") showFinalizing(operation);
+    else if (operation.phase === "running") update(value);
+  });
   try {
-    return await invoke<Result>(command, { ...args, progress });
+    return await invoke<Result>(command, { ...args, operationId: operation.id, progress });
   } finally {
     progress.onmessage = () => {};
+    activeOperation = null;
+    ui.cancelDialog.close();
+    status();
   }
 }
+
+document.addEventListener("keydown", (event) => {
+  const operation = activeOperation;
+  if (event.key !== "Escape" || event.defaultPrevented || operation?.phase !== "running") return;
+  event.preventDefault();
+  if (event.repeat) return;
+  if (ui.cancelDialog.open) {
+    ui.cancelDialog.close();
+  } else {
+    ui.cancelOperationName.textContent = operation.name;
+    ui.cancelDialog.showModal();
+    ui.continueOperation.focus();
+  }
+});
+
+ui.continueOperation.addEventListener("click", () => ui.cancelDialog.close());
+
+ui.cancelOperation.addEventListener("click", async () => {
+  const operation = activeOperation;
+  if (!ui.cancelDialog.open || operation?.phase !== "running") return;
+  operation.phase = "cancelling";
+  ui.cancelDialog.close();
+  ui.progress.hidden = true;
+  status("中止中…");
+  try {
+    const result = await invoke<CancelResult>("cancel_operation", { operationId: operation.id });
+    if (activeOperation !== operation || operation.phase !== "cancelling") return;
+    if (result === "finalizing") showFinalizing(operation);
+    else if (result === "finished") {
+      operation.phase = "finished";
+      ui.progress.hidden = false;
+      status();
+    }
+  } catch (error) {
+    if (activeOperation !== operation || operation.phase !== "cancelling") return;
+    operation.phase = "running";
+    ui.progress.hidden = false;
+    status(`中止を要求できませんでした。\n${String(error)}`, true);
+  }
+});
 
 function setBusy(value: boolean): void {
   busy = value;
@@ -237,7 +310,8 @@ async function run(message: string, operation: () => Promise<void>): Promise<voi
     await operation();
   } catch (error) {
     ui.progress.hidden = true;
-    status(String(error), true);
+    if (error === "operation_cancelled") status("中止しました。");
+    else status(String(error), true);
   } finally {
     setBusy(false);
   }
@@ -902,6 +976,7 @@ ui.scan.addEventListener("click", () => {
     showProgress(label);
     const scan = await invokeWithProgress<Scan, ScanProgress>(
       "scan_caps",
+      "レンズキャップ区間のスキャン",
       { ids: order },
       (update) => {
         showProgress(
@@ -1056,10 +1131,16 @@ function approveReencode(reencode: Reencode, fallback = false): Promise<boolean>
 }
 
 async function exportVideo(mode: ExportMode): Promise<ExportResult> {
+  const name = {
+    copy: "再エンコードなしの連結",
+    partial: "部分再エンコード",
+    full: "全体の再エンコード",
+  }[mode];
   status();
   showProgress("書き出しを準備中");
   return invokeWithProgress<ExportResult, ExportProgress>(
     "export_video",
+    name,
     { partial: mode === "partial", reencode: mode === "full" },
     (update) => {
       switch (update.stage) {
@@ -1077,8 +1158,6 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
         case "verify":
           showProgress("出力を検証中");
           break;
-        case "save":
-          showProgress("出力を保存中");
       }
     },
   );
@@ -1230,7 +1309,15 @@ ui.export.addEventListener("click", () => {
     return;
   }
   void run("保存先を選択してください。", async () => {
-    const plan = await invoke<ExportPlan | null>("prepare_export", { clips: selectedEdits() });
+    const plan = await invokeWithProgress<ExportPlan | null, ExportProgress>(
+      "prepare_export",
+      "書き出しの準備",
+      { clips: selectedEdits() },
+      () => {
+        status();
+        showProgress("書き出しを準備中");
+      },
+    );
     if (!plan) {
       status("書き出しを取り消しました。");
       return;

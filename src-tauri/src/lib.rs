@@ -2,6 +2,7 @@ mod destination;
 mod edit;
 mod media;
 mod merge_audio;
+mod operation;
 mod post_export;
 mod render;
 mod save_dialog;
@@ -14,6 +15,7 @@ use std::sync::Mutex;
 use destination::{Destination, directory, suggested_name};
 use edit::{ClipEdits, Plan};
 use media::{Clip, Span};
+use operation::{CancelStatus, Operation, Operations};
 use post_export::{SavedExport, TrashResult};
 use render::{Approval, Encode, Partial};
 use serde::Serialize;
@@ -59,17 +61,20 @@ enum ExportMethod {
 }
 
 impl ExportMethod {
-    fn prepare(plan: &Plan) -> Result<Self, String> {
+    fn prepare(plan: &Plan, operation: &Operation) -> Result<Self, String> {
         match render::needs_encoding(plan) {
             None => Ok(Self::Copy),
-            Some(reason) => Self::after_copy(plan, reason),
+            Some(reason) => Self::after_copy(plan, reason, operation),
         }
     }
 
-    fn after_copy(plan: &Plan, reason: String) -> Result<Self, String> {
-        match Partial::new(plan, reason.clone()) {
+    fn after_copy(plan: &Plan, reason: String, operation: &Operation) -> Result<Self, String> {
+        match Partial::new(plan, reason.clone(), Some(operation)) {
             Ok(settings) => Ok(Self::Partial(settings)),
-            Err(error) => Self::full(plan, format!("{reason}\n{error}")),
+            Err(error) => {
+                operation.check_cancelled()?;
+                Self::full(plan, format!("{reason}\n{error}"))
+            }
         }
     }
 
@@ -91,12 +96,14 @@ impl ExportMethod {
         &self,
         plan: &Plan,
         folder: &Path,
+        operation: &Operation,
         progress: impl FnMut(render::Progress),
     ) -> Result<render::Rendered, String> {
+        let operation = Some(operation);
         match self {
-            Self::Copy => render::copy(plan, folder, progress),
-            Self::Partial(settings) => settings.render(plan, folder, progress),
-            Self::Encode(settings) => render::encode(plan, folder, settings, progress),
+            Self::Copy => render::copy(plan, folder, operation, progress),
+            Self::Partial(settings) => settings.render(plan, folder, operation, progress),
+            Self::Encode(settings) => render::encode(plan, folder, settings, operation, progress),
         }
     }
 }
@@ -112,6 +119,24 @@ async fn task<T: Send + 'static>(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+async fn operation_task<T: Send + 'static>(
+    app: AppHandle,
+    id: String,
+    run: impl FnOnce(&mut AppState, &Operation) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    task(app, move |app, state| {
+        app.state::<Operations>()
+            .run(id, |operation| run(state, operation))
+    })
+    .await
+}
+
+#[tauri::command]
+fn cancel_operation(app: AppHandle, operation_id: String) -> CancelStatus {
+    // Cancellation must not wait for the task's AppState lock.
+    app.state::<Operations>().cancel(&operation_id)
 }
 
 #[derive(Serialize)]
@@ -193,10 +218,11 @@ struct ScanProgress {
 #[tauri::command]
 async fn scan_caps(
     app: AppHandle,
+    operation_id: String,
     ids: Vec<usize>,
     progress: Channel<ScanProgress>,
 ) -> Result<Scan, String> {
-    task(app, move |_, state| {
+    operation_task(app, operation_id, move |state, operation| {
         let source = state
             .source
             .as_ref()
@@ -207,13 +233,12 @@ async fn scan_caps(
             .filter(|id| seen.insert(*id))
             .map(|id| source.clip(id))
             .collect::<Result<Vec<_>, _>>()?;
-        state.pending = None;
-        state.saved = None;
         let count = clips.len();
         let total = clips.iter().map(|clip| clip.duration).sum();
         let mut scanned = 0.0;
         let mut outcomes = Vec::with_capacity(count);
         for (index, clip) in clips.into_iter().enumerate() {
+            operation.check_cancelled()?;
             let report = |processed: Option<f64>| {
                 let _ = progress.send(ScanProgress {
                     index: index + 1,
@@ -227,10 +252,12 @@ async fn scan_caps(
             };
             report(None);
             let mut processed = 0.0;
-            let outcome = match media::scan_caps(clip, |seconds| {
+            let ranges = media::scan_caps(clip, Some(operation), |seconds| {
                 processed = seconds;
                 report(Some(seconds));
-            }) {
+            });
+            operation.check_cancelled()?;
+            let outcome = match ranges {
                 Ok(ranges) => ScannedClip {
                     id: clip.id,
                     ranges,
@@ -249,6 +276,9 @@ async fn scan_caps(
             };
             outcomes.push(outcome);
         }
+        operation.finish()?;
+        state.pending = None;
+        state.saved = None;
         Ok(Scan { clips: outcomes })
     })
     .await
@@ -341,9 +371,11 @@ struct Assessment {
 async fn prepare_export(
     app: AppHandle,
     window: WebviewWindow,
+    operation_id: String,
     clips: Vec<ClipEdits>,
+    progress: Channel<render::Progress>,
 ) -> Result<Option<Assessment>, String> {
-    task(app, move |_, state| {
+    task(app, move |app, state| {
         state.pending = None;
         state.saved = None;
         let source = state
@@ -356,18 +388,22 @@ async fn prepare_export(
         let Some(destination) = save_dialog::select_export_path(&window, root, name)? else {
             return Ok(None);
         };
-        plan.verify()?;
-        destination.verify_overwrite(&source.clips, &plan)?;
-        let render = ExportMethod::prepare(&plan)?;
-        let assessment = Assessment {
-            reencode: render.approval().cloned(),
-        };
-        state.pending = Some(Pending {
-            plan,
-            destination,
-            render,
-        });
-        Ok(Some(assessment))
+        app.state::<Operations>().run(operation_id, |operation| {
+            let _ = progress.send(render::Progress::Preparing);
+            plan.verify()?;
+            destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
+            let render = ExportMethod::prepare(&plan, operation)?;
+            let assessment = Assessment {
+                reencode: render.approval().cloned(),
+            };
+            operation.finish()?;
+            state.pending = Some(Pending {
+                plan,
+                destination,
+                render,
+            });
+            Ok(Some(assessment))
+        })
     })
     .await
 }
@@ -390,15 +426,17 @@ enum ExportResult {
 #[tauri::command]
 async fn export_video(
     app: AppHandle,
+    operation_id: String,
     reencode: bool,
     partial: Option<bool>,
     progress: Channel<render::Progress>,
 ) -> Result<ExportResult, String> {
-    task(app, move |_, state| {
+    operation_task(app, operation_id, move |state, operation| {
         state.saved = None;
         let report = |update| {
             let _ = progress.send(update);
         };
+        report(render::Progress::Preparing);
         let mut pending = state
             .pending
             .take()
@@ -420,10 +458,12 @@ async fn export_video(
         let mut folder = staging.path().to_owned();
         let mut method = pending.render;
         let rendered = loop {
-            let reason = match method.render(plan, &folder, report) {
+            operation.check_cancelled()?;
+            let reason = match method.render(plan, &folder, operation, report) {
                 Ok(rendered) => break rendered,
                 Err(reason) => reason,
             };
+            operation.check_cancelled()?;
             if matches!(method, ExportMethod::Encode(_)) {
                 return Err(reason);
             }
@@ -434,6 +474,7 @@ async fn export_video(
                 ExportMethod::after_copy(
                     plan,
                     format!("無劣化コピーを検証できませんでした。{reason}"),
+                    operation,
                 )?
             } else {
                 ExportMethod::full(
@@ -442,6 +483,8 @@ async fn export_video(
                 )?
             };
             if let Some(retry) = method.approval().cloned() {
+                drop(staging);
+                operation.finish()?;
                 pending.render = method;
                 state.pending = Some(pending);
                 return Ok(ExportResult::Retry { retry });
@@ -451,8 +494,10 @@ async fn export_video(
             fs::create_dir(&folder).map_err(|error| error.to_string())?;
         };
         plan.verify()?;
-        report(render::Progress::Save);
-        let saved = SavedExport::install(pending.destination, &rendered.path, staging, plan)?;
+        let saved = operation.finalize(|| {
+            report(render::Progress::Save);
+            SavedExport::install(pending.destination, &rendered.path, staging, plan)
+        })?;
         let result = ExportResult::Saved {
             path: saved.path.clone(),
             record: rendered.record,
@@ -512,8 +557,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Mutex::new(AppState::default()))
+        .manage(Operations::default())
         .invoke_handler(tauri::generate_handler![
             open_folder,
+            cancel_operation,
             scan_caps,
             preview_path,
             thumbnail,

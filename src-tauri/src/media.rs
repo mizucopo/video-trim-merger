@@ -2,12 +2,16 @@ use std::cmp::Reverse;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::operation::{Operation, check_cancelled};
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "m4v", "mkv", "webm", "avi", "mpeg", "mpg", "m2ts", "mts", "ts", "3gp", "3g2",
@@ -16,6 +20,7 @@ const VIDEO_EXTENSIONS: &[&str] = &[
 const SAMPLE_RATE: usize = 8;
 const SAMPLE_BYTES: usize = 64 * 36;
 const SCAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
+const PROCESS_CANCEL_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) const STAGING_PREFIX: &str = ".video-trim-";
 
 pub(crate) type FileKey = (u64, u128);
@@ -423,10 +428,7 @@ pub(crate) fn command_error(tool: &str, output: &[u8]) -> String {
 
 pub(crate) fn run(command: &mut Command) -> Result<Vec<u8>, String> {
     let result = command.output();
-    let tool = Path::new(command.get_program())
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or("FFmpeg");
+    let tool = command_name(command);
     let output = result.map_err(|error| tool_error(tool, &error))?;
     if !output.status.success() {
         return Err(command_error(tool, &output.stderr));
@@ -434,18 +436,160 @@ pub(crate) fn run(command: &mut Command) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+fn command_name(command: &Command) -> &str {
+    Path::new(command.get_program())
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("FFmpeg")
+}
+
+pub(crate) fn run_with_operation(
+    command: &mut Command,
+    operation: Option<&Operation>,
+) -> Result<Vec<u8>, String> {
+    if operation.is_none() {
+        return run(command);
+    }
+    run_streaming(command, operation, read_bytes)
+}
+
+fn read_bytes(mut stream: impl Read) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    stream.read_to_end(&mut output)?;
+    Ok(output)
+}
+
+pub(crate) fn run_streaming<T>(
+    command: &mut Command,
+    operation: Option<&Operation>,
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
+) -> Result<T, String> {
+    read_process(command, operation, true, read)
+}
+
+pub(crate) fn run_packet_probe<T>(
+    command: &mut Command,
+    operation: Option<&Operation>,
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
+) -> Result<T, String> {
+    read_process(command, operation, false, read)
+}
+
+fn read_process<T>(
+    command: &mut Command,
+    operation: Option<&Operation>,
+    capture_stderr: bool,
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
+) -> Result<T, String> {
+    check_cancelled(operation)?;
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .spawn();
+    let tool = command_name(command);
+    let mut child = child.map_err(|error| {
+        if capture_stderr {
+            tool_error(tool, &error)
+        } else {
+            error.to_string()
+        }
+    })?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take();
+
+    let result = thread::scope(|scope| {
+        let stderr = stderr.map(|stderr| scope.spawn(|| read_bytes(stderr)));
+        let (read_done, read_status) = mpsc::channel();
+        // Cancellation must reach the child even while the caller is blocked on stdout.
+        let watcher = scope.spawn(move || wait_for_child(child, operation, read_status));
+        let data = read(BufReader::new(stdout));
+        let _ = read_done.send(data.is_err());
+        let status = watcher
+            .join()
+            .map_err(|_| "処理結果を取得できませんでした。")?
+            .map_err(|error| error.to_string())?;
+        let stderr = match stderr {
+            Some(stderr) => stderr
+                .join()
+                .map_err(|_| "処理結果を取得できませんでした。")?
+                .map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
+        if !status.success() {
+            return Err(if capture_stderr {
+                command_error(tool, &stderr)
+            } else {
+                "パケットを確認できません。".into()
+            });
+        }
+        data.map_err(|error| error.to_string())
+    });
+    check_cancelled(operation)?;
+    result
+}
+
+fn wait_for_child(
+    mut child: Child,
+    operation: Option<&Operation>,
+    read_status: Receiver<bool>,
+) -> io::Result<ExitStatus> {
+    let mut reading = true;
+    loop {
+        if operation.is_some_and(Operation::is_cancelled) {
+            break;
+        }
+        if reading {
+            match read_status.recv_timeout(PROCESS_CANCEL_INTERVAL) {
+                Ok(false) => reading = false,
+                Ok(true) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        } else if operation.is_none() {
+            return child.wait();
+        } else {
+            thread::sleep(PROCESS_CANCEL_INTERVAL);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    }
+    let _ = child.kill();
+    child.wait()
+}
+
 pub(crate) fn probe(path: &Path) -> Result<Probe, String> {
-    let output = run(input_options(ffprobe()?.args(["-v", "error"]))
-        .args([
-            "-show_format",
-            "-show_streams",
-            "-show_data_hash",
-            "sha256",
-            "-of",
-            "json",
-            "-i",
-        ])
-        .arg(path))?;
+    probe_with_operation(path, None)
+}
+
+pub(crate) fn probe_with_operation(
+    path: &Path,
+    operation: Option<&Operation>,
+) -> Result<Probe, String> {
+    check_cancelled(operation)?;
+    let output = run_with_operation(
+        input_options(ffprobe()?.args(["-v", "error"]))
+            .args([
+                "-show_format",
+                "-show_streams",
+                "-show_data_hash",
+                "sha256",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(path),
+        operation,
+    )?;
     let mut result: Probe = serde_json::from_slice(&output).map_err(|error| error.to_string())?;
     if result.format["format_name"]
         .as_str()
@@ -456,6 +600,7 @@ pub(crate) fn probe(path: &Path) -> Result<Probe, String> {
         result.has_spatial_boxes = flags.spatial;
         result.has_hdr_boxes = flags.hdr;
     }
+    check_cancelled(operation)?;
     Ok(result)
 }
 
@@ -834,10 +979,13 @@ fn cap_ranges(frames: &[Luma], duration: f64) -> Vec<Span> {
 
 pub(crate) fn scan_caps(
     clip: &Clip,
+    operation: Option<&Operation>,
     mut on_progress: impl FnMut(f64),
 ) -> Result<Vec<Span>, String> {
+    check_cancelled(operation)?;
     clip.verify()?;
-    let mut child = input_options(ffmpeg()?.args(["-v", "error", "-nostdin", "-xerror"]))
+    let mut command = ffmpeg()?;
+    input_options(command.args(["-v", "error", "-nostdin", "-xerror"]))
         .arg("-i")
         .arg(&clip.path)
         .args([
@@ -859,23 +1007,13 @@ pub(crate) fn scan_caps(
             "-threads:v",
             "1",
             "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| tool_error("ffmpeg", &error))?;
-    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stderr = std::thread::spawn(move || {
-        let mut message = Vec::new();
-        stderr.read_to_end(&mut message).map(|_| message)
-    });
+        ]);
 
     let mut last_progress: Option<(Instant, f64)> = None;
     // FFmpeg puts each normalized sample on a fixed playback timeline starting at zero.
     let scanned_seconds =
         |sample_count: usize| (sample_count as f64 / SAMPLE_RATE as f64).min(clip.duration);
-    let result = (|| -> io::Result<Vec<Luma>> {
+    let frames = run_streaming(&mut command, operation, |mut stdout| {
         let mut frames = Vec::new();
         let mut pixels = [0; SAMPLE_BYTES];
         while stdout.read(&mut pixels[..1])? != 0 {
@@ -891,19 +1029,7 @@ pub(crate) fn scan_caps(
             }
         }
         Ok(frames)
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|error| error.to_string())?;
-    let stderr = stderr
-        .join()
-        .map_err(|_| "スキャン結果を取得できませんでした。")?
-        .map_err(|error| error.to_string())?;
-    if !status.success() {
-        return Err(command_error("ffmpeg", &stderr));
-    }
-    let frames = result.map_err(|error| error.to_string())?;
+    })?;
     if frames.is_empty() {
         return Err("スキャンに使える映像フレームがありません。".into());
     }
@@ -912,7 +1038,9 @@ pub(crate) fn scan_caps(
     if last_progress.is_none_or(|(_, previous)| seconds > previous) {
         on_progress(seconds);
     }
-    Ok(cap_ranges(&frames, clip.duration))
+    let ranges = cap_ranges(&frames, clip.duration);
+    check_cancelled(operation)?;
+    Ok(ranges)
 }
 
 pub(crate) fn thumbnail(clip: &Clip, time: f64, destination: &Path) -> Result<(), String> {
@@ -982,7 +1110,42 @@ pub(crate) fn preview(clip: &Clip, destination: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operation::{CANCELLED, CancelStatus};
     use serde_json::json;
+    use std::io::{BufRead, Write};
+
+    #[test]
+    fn cancels_and_reaps_a_child_with_stalled_output() {
+        const FIXTURE: &str = "VIDEO_TRIM_MERGER_STALLED_PROCESS_TEST";
+        if std::env::var_os(FIXTURE).is_some() {
+            println!("{FIXTURE}");
+            io::stdout().flush().unwrap();
+            thread::sleep(Duration::from_secs(10));
+            return;
+        }
+
+        let operation = Operation::default();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "media::tests::cancels_and_reaps_a_child_with_stalled_output",
+                "--nocapture",
+            ])
+            .env(FIXTURE, "1");
+        let mut cancelled_at = None;
+        let result = run_streaming(&mut command, Some(&operation), |stdout| {
+            for line in stdout.lines() {
+                if line?.contains(FIXTURE) {
+                    cancelled_at = Some(Instant::now());
+                    assert_eq!(operation.cancel(), CancelStatus::Cancelling);
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert!(cancelled_at.unwrap().elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn capture_metadata_keeps_the_camera_local_day() {
@@ -1096,8 +1259,17 @@ mod tests {
                 .arg(&path))
             .unwrap();
             let (clip, _) = clip(directory.path(), path, 0).unwrap();
+            let operation = Operation::default();
+            let cancelled = scan_caps(&clip, Some(&operation), |_| {
+                operation.cancel();
+            });
+            assert_eq!(cancelled.unwrap_err(), CANCELLED);
+
             let mut progress = Vec::new();
-            let ranges = scan_caps(&clip, |seconds| progress.push(seconds)).unwrap();
+            let ranges = scan_caps(&clip, Some(&Operation::default()), |seconds| {
+                progress.push(seconds);
+            })
+            .unwrap();
 
             assert_eq!(
                 ranges,

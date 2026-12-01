@@ -1,7 +1,7 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::destination::edit_record;
 use crate::edit::{Edit, Plan, TimelineEntry};
 use crate::media::{self, Clip, Span, number};
+use crate::operation::{Operation, check_cancelled};
 
 mod partial;
 pub(crate) use partial::Partial;
@@ -407,8 +408,10 @@ fn concat_source(path: &Path, _folder: &Path, _index: usize) -> Result<String, S
 pub(crate) fn copy(
     plan: &Plan,
     folder: &Path,
+    operation: Option<&Operation>,
     mut progress: impl FnMut(Progress),
 ) -> Result<Rendered, String> {
+    check_cancelled(operation)?;
     if let Some(edit) = plan
         .adopted_edits()
         .find(|edit| edit.clip.probe.has_spatial_boxes)
@@ -432,8 +435,9 @@ pub(crate) fn copy(
         .clip;
     for edit in plan.adopted_edits() {
         let clip = &edit.clip;
-        let streams = packets(&clip.path, Some(clip), true)?;
+        let streams = packets(&clip.path, Some(clip), true, operation)?;
         for &span in &edit.kept {
+            check_cancelled(operation)?;
             let index = entries.len();
             let source = concat_source(&clip.path, folder, index)?;
             list.push_str(&format!("file {source}\nduration {:.6}\n", span.length()));
@@ -533,10 +537,13 @@ pub(crate) fn copy(
     }
     let path = finish(
         command,
-        folder,
-        usize::from(first.audio().is_some()),
-        &record,
+        Mux {
+            folder,
+            audio_tracks: usize::from(first.audio().is_some()),
+            record: &record,
+        },
         plan.duration,
+        operation,
         &mut progress,
         |command| {
             if !direct && start_offset < 0.0 {
@@ -558,8 +565,9 @@ pub(crate) fn copy(
             }
         },
     )?;
-    let actual = packets(&path, None, true)?;
+    let actual = packets(&path, None, true, operation)?;
     for (expected, actual) in expected.iter().zip(&actual) {
+        check_cancelled(operation)?;
         if expected.len() != actual.len()
             || expected.iter().zip(actual).any(|(left, right)| {
                 !left.hash.starts_with("SHA256:")
@@ -582,6 +590,7 @@ pub(crate) fn copy(
         usize::from(first.audio().is_some()),
         TICK,
         &record,
+        operation,
     )?;
     let protected = output.protected_features(&output.streams[0]);
     let dolby_tag_verified = !matches!(
@@ -609,8 +618,10 @@ pub(crate) fn encode(
     plan: &Plan,
     folder: &Path,
     settings: &Encode,
+    operation: Option<&Operation>,
     mut progress: impl FnMut(Progress),
 ) -> Result<Rendered, String> {
+    check_cancelled(operation)?;
     let timeline = settings.encode_timeline(plan)?;
     let mut list = String::from("ffconcat version 1.0\n");
     let mut index = 0;
@@ -623,17 +634,16 @@ pub(crate) fn encode(
     report(None);
     for edit in plan.adopted_edits() {
         for _ in &edit.kept {
+            check_cancelled(operation)?;
             let (entry, frames) = &timeline[index];
-            let duration = round_to_samples(entry.output_range.end)
-                - round_to_samples(entry.output_range.start);
             let name = format!("part-{index}.mov");
             encode_part(
                 &edit.clip,
-                entry.source_range,
+                entry,
                 *frames,
-                duration,
                 &folder.join(&name),
                 settings,
+                operation,
                 |elapsed| {
                     report(Some(
                         (entry.output_range.start + elapsed).min(entry.output_range.end),
@@ -664,10 +674,13 @@ pub(crate) fn encode(
     concat_input(&mut command, &bindings, true);
     let path = finish(
         command,
-        folder,
-        usize::from(settings.audio),
-        &record,
+        Mux {
+            folder,
+            audio_tracks: usize::from(settings.audio),
+            record: &record,
+        },
         plan.duration,
+        operation,
         &mut progress,
         |command| {
             command.args(["-c:v", "copy"]);
@@ -676,7 +689,14 @@ pub(crate) fn encode(
             }
         },
     )?;
-    let output = verify_output(&path, duration, usize::from(settings.audio), 0.023, &record)?;
+    let output = verify_output(
+        &path,
+        duration,
+        usize::from(settings.audio),
+        0.023,
+        &record,
+        operation,
+    )?;
     let video = &output.streams[0];
     if video["width"] != settings.width
         || video["height"] != settings.height
@@ -692,7 +712,7 @@ pub(crate) fn encode(
         .iter()
         .map(|entry| entry.output_range.end)
         .collect::<Vec<_>>();
-    verify_join_clock(&path, &expected, settings.audio, settings.fps)?;
+    verify_join_clock(&path, &expected, settings.audio, settings.fps, operation)?;
     Ok(Rendered { path, record })
 }
 
@@ -702,13 +722,16 @@ fn round_to_samples(seconds: f64) -> u64 {
 
 fn encode_part(
     clip: &Clip,
-    span: Span,
+    entry: &TimelineEntry<'_>,
     frames: u64,
-    samples: u64,
     path: &Path,
     settings: &Encode,
+    operation: Option<&Operation>,
     progress: impl FnMut(f64),
 ) -> Result<(), String> {
+    let span = entry.source_range;
+    let samples =
+        round_to_samples(entry.output_range.end) - round_to_samples(entry.output_range.start);
     let (w, h) = display_size(clip)?;
     let factor =
         (f64::from(settings.width) / f64::from(w)).min(f64::from(settings.height) / f64::from(h));
@@ -780,8 +803,8 @@ fn encode_part(
             "mov",
         ])
         .arg(path);
-    run_with_progress(&mut command, progress)?;
-    let output = media::probe(path)?;
+    run_with_progress(&mut command, operation, progress)?;
+    let output = media::probe_with_operation(path, operation)?;
     let actual = media::number(&output.streams[0], "nb_frames")
         .ok_or("採用区間の出力フレーム数を確認できません。")?;
     if actual != frames as f64 {
@@ -799,32 +822,16 @@ fn output_command() -> Result<Command, String> {
     Ok(command)
 }
 
-fn run_with_progress(command: &mut Command, progress: impl FnMut(f64)) -> Result<(), String> {
-    let mut child = command
-        .args(["-progress", "pipe:1", "-nostats", "-stats_period", "0.25"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| media::tool_error("ffmpeg", &error))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stderr = std::thread::spawn(move || {
-        let mut message = Vec::new();
-        stderr.read_to_end(&mut message).map(|_| message)
-    });
-    let read = read_progress(BufReader::new(stdout), progress);
-    if read.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|error| error.to_string())?;
-    let stderr = stderr
-        .join()
-        .map_err(|_| "FFmpeg の処理結果を取得できませんでした。")?
-        .map_err(|error| error.to_string())?;
-    if !status.success() {
-        return Err(media::command_error("ffmpeg", &stderr));
-    }
-    read.map_err(|error| error.to_string())
+fn run_with_progress(
+    command: &mut Command,
+    operation: Option<&Operation>,
+    progress: impl FnMut(f64),
+) -> Result<(), String> {
+    media::run_streaming(
+        command.args(["-progress", "pipe:1", "-nostats", "-stats_period", "0.25"]),
+        operation,
+        |stdout| read_progress(stdout, progress),
+    )
 }
 
 fn read_progress(reader: impl BufRead, mut progress: impl FnMut(f64)) -> io::Result<()> {
@@ -862,15 +869,26 @@ fn concat_input(command: &mut Command, list: &Path, safe: bool) {
         .arg(list.file_name().expect("concat list has a filename"));
 }
 
+struct Mux<'a> {
+    folder: &'a Path,
+    audio_tracks: usize,
+    record: &'a str,
+}
+
 fn finish(
     mut command: Command,
-    folder: &Path,
-    audio_tracks: usize,
-    record: &str,
+    mux: Mux<'_>,
     duration: f64,
+    operation: Option<&Operation>,
     progress: &mut impl FnMut(Progress),
     configure: impl FnOnce(&mut Command),
 ) -> Result<PathBuf, String> {
+    check_cancelled(operation)?;
+    let Mux {
+        folder,
+        audio_tracks,
+        record,
+    } = mux;
     let record_path = folder.join("edit.ffmetadata");
     let record = record
         .replace('\\', "\\\\")
@@ -904,7 +922,7 @@ fn finish(
         processed: None,
         duration,
     });
-    run_with_progress(&mut command, |elapsed| {
+    run_with_progress(&mut command, operation, |elapsed| {
         progress(Progress::Concat {
             processed: Some(elapsed.min(duration)),
             duration,
@@ -933,12 +951,17 @@ impl Packet {
     }
 }
 
-fn packets(path: &Path, clip: Option<&Clip>, hash: bool) -> Result<[Vec<Packet>; 2], String> {
+fn packets(
+    path: &Path,
+    clip: Option<&Clip>,
+    hash: bool,
+    operation: Option<&Operation>,
+) -> Result<[Vec<Packet>; 2], String> {
     let indexes = [
         Some(clip.map_or(0, Clip::video_index)),
         clip.map_or(Some(1), Clip::audio_index),
     ];
-    let mut tracks = packet_tracks(path, &indexes, hash)?.into_iter();
+    let mut tracks = packet_tracks(path, &indexes, hash, operation)?.into_iter();
     Ok([tracks.next().unwrap(), tracks.next().unwrap()])
 }
 
@@ -946,7 +969,9 @@ fn packet_tracks(
     path: &Path,
     indexes: &[Option<usize>],
     hash: bool,
+    operation: Option<&Operation>,
 ) -> Result<Vec<Vec<Packet>>, String> {
+    check_cancelled(operation)?;
     let mut command = media::ffprobe()?;
     media::input_options(command.args(["-v", "error"]));
     command.args([
@@ -957,33 +982,26 @@ fn packet_tracks(
     if hash {
         command.args(["-show_data_hash", "sha256"]);
     }
-    let mut child = command
-        .args(["-of", "compact=p=0:nk=0", "-i"])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let streams = parse_packets(
-        BufReader::new(child.stdout.take().ok_or("パケットを読み出せません。")?),
-        indexes,
-    );
-    let status = child.wait().map_err(|error| error.to_string())?;
-    if !status.success() {
-        return Err("パケットを確認できません。".into());
+    let (streams, invalid) = media::run_packet_probe(
+        command.args(["-of", "compact=p=0:nk=0", "-i"]).arg(path),
+        operation,
+        |stdout| parse_packets(stdout, indexes),
+    )?;
+    if invalid {
+        return Err("映像または音声に不連続な時刻のパケットがあります。".into());
     }
-    streams
+    Ok(streams)
 }
 
 fn parse_packets(
     reader: impl BufRead,
     indexes: &[Option<usize>],
-) -> Result<Vec<Vec<Packet>>, String> {
+) -> io::Result<(Vec<Vec<Packet>>, bool)> {
     let mut streams = vec![Vec::new(); indexes.len()];
     let mut last_dts = vec![None; indexes.len()];
     let mut invalid = false;
     for line in reader.lines() {
-        let line = line.map_err(|error| error.to_string())?;
+        let line = line?;
         let mut index = None;
         let (mut pts, mut dts, mut length) = (None, None, None);
         let (mut hash, mut flags, mut skip_samples) = ("", "", 0);
@@ -1030,10 +1048,7 @@ fn parse_packets(
             skip_samples,
         });
     }
-    if invalid {
-        return Err("映像または音声に不連続な時刻のパケットがあります。".into());
-    }
-    Ok(streams)
+    Ok((streams, invalid))
 }
 
 fn verify_output(
@@ -1042,8 +1057,9 @@ fn verify_output(
     audio_tracks: usize,
     tolerance: f64,
     record: &str,
+    operation: Option<&Operation>,
 ) -> Result<media::Probe, String> {
-    let output = media::probe(path)?;
+    let output = media::probe_with_operation(path, operation)?;
     if output.streams.len() != 1 + audio_tracks
         || number(&output.format, "duration")
             .is_none_or(|actual| (actual - duration).abs() > tolerance)
@@ -1062,7 +1078,7 @@ fn verify_output(
         .arg("-i")
         .arg(path)
         .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"]);
-    media::run(&mut decode)?;
+    media::run_with_operation(&mut decode, operation)?;
     Ok(output)
 }
 
@@ -1071,10 +1087,12 @@ fn verify_join_clock(
     ends: &[f64],
     audio: bool,
     fps: (u32, u32),
+    operation: Option<&Operation>,
 ) -> Result<(), String> {
-    let mut streams = packets(path, None, false)?;
+    let mut streams = packets(path, None, false, operation)?;
     let frame_time = f64::from(fps.1) / f64::from(fps.0);
     for (index, track) in streams.iter_mut().enumerate().take(1 + usize::from(audio)) {
+        check_cancelled(operation)?;
         track.retain(|packet| !packet.discard && packet.pts >= -TICK);
         track.sort_by(|left, right| left.pts.total_cmp(&right.pts));
         if track.is_empty()
@@ -1107,6 +1125,7 @@ fn verify_join_clock(
 mod tests {
     use super::*;
     use crate::destination::Destination;
+    use crate::operation::CANCELLED;
 
     #[test]
     fn reads_increasing_elapsed_microseconds_from_ffmpeg() {
@@ -1228,8 +1247,8 @@ mod tests {
         let output_folder = output_folder.canonicalize().unwrap();
         let stage = tempfile::tempdir_in(&output_folder).unwrap();
         let destination = Destination::confirmed(&output_folder.join("saved.mp4"), None).unwrap();
-        destination.verify_overwrite(&clips, &plan).unwrap();
-        let rendered = copy(&plan, stage.path(), |_| {}).unwrap();
+        destination.verify_overwrite(&clips, &plan, None).unwrap();
+        let rendered = copy(&plan, stage.path(), None, |_| {}).unwrap();
         let saved = SavedExport::install(destination, &rendered.path, stage, &plan).unwrap();
         assert_eq!(
             saved.source_names(),
@@ -1258,18 +1277,18 @@ mod tests {
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
         let selected =
             Destination::confirmed(&external, Some(Destination::inspect(&external))).unwrap();
-        assert!(selected.verify_overwrite(&clips, &plan).is_err());
+        assert!(selected.verify_overwrite(&clips, &plan, None).is_err());
 
         let selected =
             Destination::confirmed(&original, Some(Destination::inspect(&original))).unwrap();
-        assert!(selected.verify_overwrite(&clips, &plan).is_err());
+        assert!(selected.verify_overwrite(&clips, &plan, None).is_err());
 
         let stage = tempfile::tempdir().unwrap();
-        let output = copy(&plan, stage.path(), |_| {}).unwrap();
+        let output = copy(&plan, stage.path(), None, |_| {}).unwrap();
         fs::copy(output.path, &external).unwrap();
         let selected =
             Destination::confirmed(&external, Some(Destination::inspect(&external))).unwrap();
-        selected.verify_overwrite(&clips, &plan).unwrap();
+        selected.verify_overwrite(&clips, &plan, None).unwrap();
     }
 
     #[test]
@@ -1294,7 +1313,7 @@ mod tests {
         assert_eq!(plan.date.as_deref(), Some("2025-11-19"));
         assert!(needs_encoding(&plan).is_none());
         let stage = tempfile::tempdir().unwrap();
-        let result = copy(&plan, stage.path(), |_| {}).unwrap();
+        let result = copy(&plan, stage.path(), None, |_| {}).unwrap();
         let record: Value = serde_json::from_str(&result.record).unwrap();
         assert_eq!(record["adopted"][0]["source"], "後の動画.mp4");
         assert_eq!(record["adopted"][1]["source"], "子 フォルダ/最初 & #1.mp4");
@@ -1332,9 +1351,28 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
+        let operation = Operation::default();
+        let cancelled_stage = tempfile::tempdir().unwrap();
+        let cancelled = copy(&plan, cancelled_stage.path(), Some(&operation), |update| {
+            if matches!(
+                update,
+                Progress::Concat {
+                    processed: Some(_),
+                    ..
+                }
+            ) {
+                operation.cancel();
+            }
+        });
+        assert_eq!(cancelled.err().as_deref(), Some(CANCELLED));
+        cancelled_stage.close().unwrap();
+
         let stage = tempfile::tempdir().unwrap();
         let mut updates = Vec::new();
-        let output = copy(&plan, stage.path(), |event| updates.push(event)).unwrap();
+        let output = copy(&plan, stage.path(), Some(&Operation::default()), |event| {
+            updates.push(event);
+        })
+        .unwrap();
         assert_eq!(
             updates.first(),
             Some(&Progress::Concat {
@@ -1409,7 +1447,7 @@ mod tests {
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(Encode::new(&plan, "変換テスト".into()).is_err());
         let stage = tempfile::tempdir().unwrap();
-        let result = copy(&plan, stage.path(), |_| {}).unwrap();
+        let result = copy(&plan, stage.path(), None, |_| {}).unwrap();
         let probe = media::probe(&result.path).unwrap();
         let video = &probe.streams[0];
         assert_eq!(video["color_transfer"], "smpte2084");
@@ -1445,7 +1483,7 @@ mod tests {
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
         let settings = Encode::new(&plan, "変換テスト".into()).unwrap();
         let stage = tempfile::tempdir().unwrap();
-        let output = encode(&plan, stage.path(), &settings, |_| {}).unwrap();
+        let output = encode(&plan, stage.path(), &settings, None, |_| {}).unwrap();
         let pixels = media::run(output_command().unwrap().arg("-i").arg(output.path).args([
             "-frames:v",
             "1",
@@ -1493,9 +1531,40 @@ mod tests {
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(needs_encoding(&plan).is_some());
         let settings = Encode::new(&plan, needs_encoding(&plan).unwrap()).unwrap();
+        let operation = Operation::default();
+        let cancelled_stage = tempfile::tempdir().unwrap();
+        let cancelled = encode(
+            &plan,
+            cancelled_stage.path(),
+            &settings,
+            Some(&operation),
+            |update| {
+                if matches!(
+                    update,
+                    Progress::Encode {
+                        processed: Some(_),
+                        ..
+                    }
+                ) {
+                    operation.cancel();
+                }
+            },
+        );
+        assert_eq!(cancelled.err().as_deref(), Some(CANCELLED));
+        cancelled_stage.close().unwrap();
+
         let stage = tempfile::tempdir().unwrap();
         let mut updates = Vec::new();
-        let result = encode(&plan, stage.path(), &settings, |event| updates.push(event)).unwrap();
+        let result = encode(
+            &plan,
+            stage.path(),
+            &settings,
+            Some(&Operation::default()),
+            |event| {
+                updates.push(event);
+            },
+        )
+        .unwrap();
         assert_eq!(
             updates.first(),
             Some(&Progress::Encode {
