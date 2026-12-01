@@ -4,6 +4,7 @@ mod media;
 mod merge_audio;
 mod post_export;
 mod render;
+mod save_dialog;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -344,7 +345,7 @@ async fn prepare_export(
     window: WebviewWindow,
     clips: Vec<ClipEdits>,
 ) -> Result<Option<Assessment>, String> {
-    task(app, move |app, state| {
+    task(app, move |_, state| {
         state.pending = None;
         state.saved = None;
         let source = state
@@ -354,19 +355,9 @@ async fn prepare_export(
         let plan = Plan::new(&source.clips, clips, &source.warnings)?;
         let root = directory(&source.root)?;
         let name = suggested_name(&root, plan.date.as_deref())?;
-        let Some(picked) = app
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("名前を付けて保存")
-            .set_directory(root)
-            .set_file_name(name)
-            .add_filter("MP4", &["mp4"])
-            .blocking_save_file()
-        else {
+        let Some(path) = save_dialog::select_export_path(&window, root, name)? else {
             return Ok(None);
         };
-        let path = picked.into_path().map_err(|error| error.to_string())?;
         let (Some(folder), Some(name)) = (
             path.parent(),
             path.file_name().and_then(|name| name.to_str()),
