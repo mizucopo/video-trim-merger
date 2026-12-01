@@ -84,11 +84,26 @@
               <span id="editor-note"></span>
             </header>
             <div class="timeline-body">
-              <div id="ruler" class="ruler" aria-hidden="true"></div>
-              <div id="timeline" class="timeline" aria-label="除外区間のタイムライン">
-                <div id="frames" class="frames" aria-hidden="true"></div>
-                <div id="ranges" class="ranges"></div>
-                <div id="playhead" class="playhead" aria-hidden="true" hidden></div>
+              <div class="timeline-tools">
+                <label for="timeline-zoom">ズーム</label>
+                <input id="timeline-zoom" type="range" min="0" max="100" value="0" disabled />
+                <button id="timeline-fit" type="button" disabled>全体表示</button>
+              </div>
+              <div
+                id="timeline-scroll"
+                class="timeline-scroll"
+                tabindex="0"
+                role="region"
+                aria-label="除外区間のタイムライン"
+              >
+                <div id="timeline-track">
+                  <div id="ruler" class="ruler" aria-hidden="true"></div>
+                  <div id="timeline" class="timeline">
+                    <div id="frames" class="frames" aria-hidden="true"></div>
+                    <div id="ranges" class="ranges"></div>
+                    <div id="playhead" class="playhead" aria-hidden="true" hidden></div>
+                  </div>
+                </div>
               </div>
               <div class="editor-actions">
                 <select id="range-picker" aria-label="除外区間を選択" hidden></select>

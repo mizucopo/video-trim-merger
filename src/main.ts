@@ -37,7 +37,12 @@ type TrashResult = {
 type ExportProgress =
   | { stage: "preparing" | "verify" | "save" }
   | { stage: "concat" | "encode"; processed: number | null; duration: number };
-type DraggedRange = { index: number; edge: "start" | "end"; pointerId: number };
+type DraggedRange = {
+  index: number;
+  edge: "start" | "end";
+  pointerId: number;
+  grabOffset: number;
+};
 
 function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -67,6 +72,10 @@ const ui = {
   forward: element("button", "forward"),
   volume: element("input", "volume"),
   editorNote: element("span", "editor-note"),
+  timelineZoom: element("input", "timeline-zoom"),
+  timelineFit: element("button", "timeline-fit"),
+  timelineScroll: element("div", "timeline-scroll"),
+  timelineTrack: element("div", "timeline-track"),
   ruler: element("div", "ruler"),
   timeline: element("div", "timeline"),
   frames: element("div", "frames"),
@@ -141,6 +150,7 @@ let proxy = false;
 let wantedTime = 0;
 let resumePlayer = false;
 let mediaReady = false;
+let frameRefresh: number | undefined;
 let thumbnailLoading = false;
 const thumbnails = new Map<string, string | null>();
 const thumbnailQueue = new Map<string, { id: number; time: number }>();
@@ -258,6 +268,8 @@ function renderButtons(): void {
   ui.rangePicker.disabled = busy;
   ui.rangeReason.disabled = busy;
   ui.removeRange.disabled = busy;
+  ui.timelineZoom.disabled = busy || !selected || maxTimelineScale() === 1;
+  ui.timelineFit.disabled = ui.timelineZoom.disabled || ui.timelineZoom.valueAsNumber === 0;
   ui.chooseDestination.disabled = busy;
   ui.cancelSave.disabled = busy;
   ui.submitSave.disabled = busy;
@@ -382,7 +394,7 @@ function renderLibrary(): void {
         selectClip(clip.id);
       } else if (clip.id === activeId) {
         activeRange = -1;
-        renderRuler(clip);
+        renderTimelineViewport();
         renderRanges();
       }
     });
@@ -483,19 +495,98 @@ function percent(time: number, duration: number): string {
   return `${duration > 0 ? (100 * time) / duration : 0}%`;
 }
 
-function renderRuler(clip: Clip | undefined): void {
+function maxTimelineScale(): number {
+  return Math.max(1, Math.min(4096, (activeClip()?.duration ?? 0) / 3));
+}
+
+function visibleTimeline(duration: number): Range | undefined {
+  const width = ui.timeline.getBoundingClientRect().width;
+  const viewport = ui.timelineScroll.clientWidth;
+  if (width <= 0 || viewport <= 0 || duration <= 0) return undefined;
+  const left = Math.max(0, ui.timelineScroll.scrollLeft);
+  return {
+    start: (left / width) * duration,
+    end: Math.min(duration, ((left + viewport) / width) * duration),
+  };
+}
+
+function renderTimelineRuler(): void {
   ui.ruler.replaceChildren();
-  clearThumbnails(ui.frames);
-  if (!clip) return;
-  const divisions = 8;
-  for (let i = 0; i <= divisions; i++) {
+  const duration = activeClip()?.duration ?? 0;
+  const visible = visibleTimeline(duration);
+  if (!visible) return;
+  const desiredStep = (duration * 90) / ui.timeline.getBoundingClientRect().width;
+  if (desiredStep <= 0) return;
+  const unit = 10 ** Math.floor(Math.log10(desiredStep));
+  const step = Math.max(0.01, ([1, 2, 5].find((size) => size * unit >= desiredStep) ?? 10) * unit);
+  for (let index = Math.ceil(visible.start / step); index <= visible.end / step; index++) {
+    const time = index * step;
     const tick = document.createElement("span");
-    tick.textContent = formatTime((i * clip.duration) / divisions);
+    tick.style.left = percent(time, duration);
+    tick.textContent = formatTime(time, step < 1);
+    if (index === 0) tick.dataset.start = "";
+    if (time === duration) tick.dataset.end = "";
     ui.ruler.append(tick);
-    if (i < divisions && order.includes(clip.id))
-      ui.frames.append(thumbnail(clip, ((i + 0.5) * clip.duration) / divisions));
   }
 }
+
+function renderTimelineFrames(): void {
+  clearThumbnails(ui.frames);
+  const clip = activeClip();
+  if (!clip || !order.includes(clip.id)) return;
+  const visible = visibleTimeline(clip.duration);
+  if (!visible) return;
+  const width = ui.timeline.getBoundingClientRect().width;
+  const interval = (clip.duration * ui.timelineScroll.clientWidth) / width / 8;
+  for (let index = Math.floor(visible.start / interval); index < visible.end / interval; index++) {
+    const start = index * interval;
+    const end = Math.min(start + interval, clip.duration);
+    const image = thumbnail(clip, (start + end) / 2);
+    image.style.left = percent(start, clip.duration);
+    image.style.width = percent(end - start, clip.duration);
+    ui.frames.append(image);
+  }
+}
+
+function scheduleTimelineFrames(): void {
+  window.clearTimeout(frameRefresh);
+  frameRefresh = window.setTimeout(renderTimelineFrames, 150);
+}
+
+function renderTimelineViewport(): void {
+  renderTimelineRuler();
+  scheduleTimelineFrames();
+}
+
+function centerTimeline(time: number, duration: number): void {
+  const width = ui.timeline.getBoundingClientRect().width;
+  ui.timelineScroll.scrollLeft = (time / duration) * width - ui.timelineScroll.clientWidth / 2;
+}
+
+function revealTimelineTime(time: number, duration: number): void {
+  const visible = visibleTimeline(duration);
+  if (visible && (time < visible.start || time > visible.end)) centerTimeline(time, duration);
+}
+
+function setTimelineZoom(value: number): void {
+  const scale = maxTimelineScale() ** (value / 100);
+  ui.timelineZoom.value = String(value);
+  ui.timelineTrack.style.width = `${scale * 100}%`;
+  const duration = activeClip()?.duration ?? 0;
+  ui.timelineZoom.setAttribute(
+    "aria-valuetext",
+    value === 0 ? "全体表示" : `表示範囲 ${formatTime(duration / scale, true)}`,
+  );
+  if (value === 0) ui.timelineScroll.scrollLeft = 0;
+  else centerTimeline(currentTime(), duration);
+  renderTimelineViewport();
+  ui.timelineFit.disabled = ui.timelineZoom.disabled || value === 0;
+}
+
+ui.timelineZoom.addEventListener("input", () => setTimelineZoom(ui.timelineZoom.valueAsNumber));
+ui.timelineFit.addEventListener("click", () => setTimelineZoom(0));
+ui.timelineScroll.addEventListener("scroll", renderTimelineViewport);
+window.addEventListener("resize", renderTimelineViewport);
 
 function kindLabel(kind: Exclusion["kind"]): string {
   return kind === "cap" ? "キャップ候補" : "手動追加";
@@ -552,11 +643,16 @@ function renderRanges(): void {
       handle.className = `handle ${edge}`;
       handle.setAttribute("aria-hidden", "true");
       handle.addEventListener("pointerdown", (event) => {
-        if (busy || event.button !== 0) return;
+        if (busy || draggedRange || event.button !== 0) return;
         event.preventDefault();
-        event.stopPropagation();
         ui.timeline.setPointerCapture(event.pointerId);
-        draggedRange = { index, edge, pointerId: event.pointerId };
+        draggedRange = {
+          index,
+          edge,
+          pointerId: event.pointerId,
+          grabOffset: range[edge] - timelineTime(event.clientX, clip.duration),
+        };
+        editPreview(range[edge]);
       });
       item.append(handle);
     }
@@ -595,42 +691,40 @@ function editRange(index: number, edge: "start" | "end", time: number): Exclusio
 
 function timelineTime(clientX: number, duration: number): number {
   const bounds = ui.timeline.getBoundingClientRect();
-  return Math.max(0, Math.min(1, (clientX - bounds.left) / bounds.width)) * duration;
+  return ((clientX - bounds.left) / bounds.width) * duration;
+}
+
+function editPreview(time: number): void {
+  ui.player.pause();
+  resumePlayer = false;
+  seekTo(time);
 }
 
 ui.timeline.addEventListener("pointermove", (event) => {
   const clip = activeClip();
   if (!draggedRange || draggedRange.pointerId !== event.pointerId || !clip || busy) return;
-  const { index, edge } = draggedRange;
-  const range = editRange(index, edge, timelineTime(event.clientX, clip.duration));
+  const { index, edge, grabOffset } = draggedRange;
+  const time = timelineTime(event.clientX, clip.duration) + grabOffset;
+  const range = editRange(index, edge, Math.round(time * 1000) / 1000);
   const node = ui.ranges.querySelector<HTMLElement>(`[data-range="${index}"]`);
   if (range && node) {
     rangeStyle(node, range, clip.duration);
     renderRangeInputs();
+    seekTo(range[edge]);
   }
 });
 
 function endRangeDrag(event: PointerEvent): void {
   if (draggedRange?.pointerId !== event.pointerId) return;
-  const range = activeExclusions()[draggedRange.index];
-  if (range) seekTo(range[draggedRange.edge]);
   draggedRange = null;
   renderRanges();
 }
 
 ui.timeline.addEventListener("pointerup", endRangeDrag);
 ui.timeline.addEventListener("lostpointercapture", endRangeDrag);
-ui.timeline.addEventListener("pointerdown", (event) => {
+ui.frames.addEventListener("click", (event) => {
   const clip = activeClip();
-  if (
-    !clip ||
-    busy ||
-    event.button !== 0 ||
-    !(event.target instanceof Element) ||
-    event.target.closest(".exclusion")
-  )
-    return;
-  seekTo(timelineTime(event.clientX, clip.duration));
+  if (clip && !busy) seekTo(timelineTime(event.clientX, clip.duration));
 });
 
 function renderTransport(): void {
@@ -658,9 +752,9 @@ function renderPosition(): void {
 
 function currentTime(): number {
   const clip = activeClip();
-  return clip && mediaReady
-    ? Math.max(0, Math.min(clip.duration, ui.player.currentTime - (clip.previewOffset ?? 0)))
-    : wantedTime;
+  if (!clip || !mediaReady) return wantedTime;
+  const time = ui.player.currentTime - (clip.previewOffset ?? 0);
+  return Math.max(0, Math.min(clip.duration, Math.round(time * 1e6) / 1e6));
 }
 
 function seekTo(time: number): void {
@@ -696,6 +790,7 @@ function selectClip(id: number | null, reload = false): void {
   if (id === activeId && !reload) return;
   activeId = id;
   activeRange = -1;
+  draggedRange = null;
   previewVersion++;
   proxy = false;
   wantedTime = 0;
@@ -713,7 +808,8 @@ function selectClip(id: number | null, reload = false): void {
   }
   for (const card of ui.order.querySelectorAll<HTMLElement>("[data-clip]"))
     card.setAttribute("aria-current", String(Number(card.dataset.clip) === id));
-  renderRuler(clip);
+  clearThumbnails(ui.frames);
+  setTimelineZoom(0);
   renderRanges();
   renderTransport();
   renderButtons();
@@ -844,15 +940,11 @@ ui.scan.addEventListener("click", () => {
 ui.addRange.addEventListener("click", () => {
   const clip = activeClip();
   if (!clip || !order.includes(clip.id)) return;
-  const next = [
-    ...activeExclusions(),
-    {
-      ...addRange(currentTime(), clip.duration),
-      kind: "manual",
-    } satisfies Exclusion,
-  ];
+  const range: Exclusion = { ...addRange(currentTime(), clip.duration), kind: "manual" };
+  const next = [...activeExclusions(), range];
   exclusions.set(clip.id, next);
   activeRange = next.length - 1;
+  revealTimelineTime(range.start, clip.duration);
   invalidate();
   renderRanges();
   ui.rangeStart.focus({ preventScroll: true });
@@ -860,9 +952,11 @@ ui.addRange.addEventListener("click", () => {
 ui.rangePicker.addEventListener("change", () => {
   const index = Number(ui.rangePicker.value);
   const range = activeExclusions()[index];
-  if (!range || busy) return;
+  const clip = activeClip();
+  if (!clip || !range || busy) return;
   activeRange = index;
   seekTo(range.start);
+  revealTimelineTime(range.start, clip.duration);
   renderRanges();
 });
 ui.rangeReason.addEventListener("input", () => {
@@ -889,8 +983,13 @@ for (const [input, edge] of [
   [ui.rangeEnd, "end"],
 ] as const) {
   input.addEventListener("change", () => {
+    const clip = activeClip();
+    if (!clip || busy) return;
     const resized = editRange(activeRange, edge, input.valueAsNumber);
-    if (resized) seekTo(resized[edge]);
+    if (resized) {
+      editPreview(resized[edge]);
+      revealTimelineTime(resized[edge], clip.duration);
+    }
     renderRanges();
   });
 }
