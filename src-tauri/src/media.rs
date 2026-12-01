@@ -18,6 +18,16 @@ const SAMPLE_BYTES: usize = 64 * 36;
 const SCAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
 pub(crate) const STAGING_PREFIX: &str = ".video-trim-";
 
+pub(crate) fn directory_identity(path: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_dir() {
+        return Err("フォルダを利用できません。".into());
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileIdentity {
     device: u64,
@@ -63,7 +73,11 @@ impl FileIdentity {
     }
 
     pub(crate) fn same_file(&self, other: &Self) -> bool {
-        (self.device, self.inode) == (other.device, other.inode)
+        self.file_key() == other.file_key()
+    }
+
+    pub(crate) fn file_key(&self) -> (u64, u64) {
+        (self.device, self.inode)
     }
 
     // A rename can update ctime without changing the inode or the data.
@@ -101,6 +115,8 @@ pub(crate) struct Clip {
     pub(crate) captured_at: Option<String>,
     #[serde(skip)]
     pub(crate) identity: FileIdentity,
+    #[serde(skip)]
+    pub(crate) folder_identity: (u64, u64),
     #[serde(skip)]
     pub(crate) probe: Probe,
     #[serde(skip)]
@@ -501,6 +517,7 @@ fn clip(root: &Path, path: PathBuf, id: usize) -> Result<(Clip, Option<NaiveDate
         .ok_or("ファイルの場所を表示できません。")?
         .to_owned();
     let identity = FileIdentity::read(&path).map_err(|error| error.to_string())?;
+    let folder_identity = directory_identity(path.parent().ok_or("フォルダがありません。")?)?;
     let probe = probe(&path)?;
     let video_position =
         best_stream(&probe.streams, "video").ok_or("映像トラックがありません。")?;
@@ -536,6 +553,7 @@ fn clip(root: &Path, path: PathBuf, id: usize) -> Result<(Clip, Option<NaiveDate
         capture_day: capture.as_ref().map(|capture| capture.day.to_string()),
         captured_at: capture.as_ref().map(|capture| capture.text.clone()),
         identity,
+        folder_identity,
         probe,
         video_position,
         audio_position,
