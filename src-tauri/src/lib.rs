@@ -23,7 +23,6 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct AppState {
     source: Option<Source>,
-    plan: Option<Plan>,
     pending: Option<Pending>,
     saved: Option<SavedExport>,
 }
@@ -47,6 +46,7 @@ impl Source {
 }
 
 struct Pending {
+    plan: Plan,
     destination: Destination,
     render: ExportMethod,
 }
@@ -206,7 +206,6 @@ async fn scan_caps(
             .filter(|id| seen.insert(*id))
             .map(|id| source.clip(id))
             .collect::<Result<Vec<_>, _>>()?;
-        state.plan = None;
         state.pending = None;
         state.saved = None;
         let count = clips.len();
@@ -321,17 +320,13 @@ fn allow_asset(app: &AppHandle, path: &Path) -> Result<PathBuf, String> {
 #[tauri::command]
 async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<f64, String> {
     task(app, move |_, state| {
-        state.plan = None;
         state.pending = None;
         state.saved = None;
         let source = state
             .source
             .as_ref()
             .ok_or("入力フォルダを選択してください。")?;
-        let plan = Plan::new(&source.clips, clips, &source.warnings)?;
-        let duration = plan.duration;
-        state.plan = Some(plan);
-        Ok(duration)
+        Ok(Plan::new(&source.clips, clips, &source.warnings)?.duration)
     })
     .await
 }
@@ -347,6 +342,7 @@ struct Assessment {
 async fn prepare_export(
     app: AppHandle,
     window: WebviewWindow,
+    clips: Vec<ClipEdits>,
 ) -> Result<Option<Assessment>, String> {
     task(app, move |app, state| {
         state.pending = None;
@@ -355,7 +351,7 @@ async fn prepare_export(
             .source
             .as_ref()
             .ok_or("入力フォルダを選択してください。")?;
-        let plan = state.plan.as_ref().ok_or("先に除外を適用してください。")?;
+        let plan = Plan::new(&source.clips, clips, &source.warnings)?;
         let root = directory(&source.root)?;
         let name = suggested_name(&root, plan.date.as_deref())?;
         let Some(picked) = app
@@ -378,14 +374,15 @@ async fn prepare_export(
             return Err("保存先を確認できません。".into());
         };
         plan.verify()?;
-        let destination = Destination::new(folder, name, &source.clips, plan)?;
-        let render = ExportMethod::prepare(plan)?;
+        let destination = Destination::new(folder, name, &source.clips, &plan)?;
+        let render = ExportMethod::prepare(&plan)?;
         let assessment = Assessment {
             path: destination.path.clone(),
             overwrite: destination.overwrites(),
             reencode: render.approval().cloned(),
         };
         state.pending = Some(Pending {
+            plan,
             destination,
             render,
         });
@@ -422,11 +419,11 @@ async fn export_video(
         let report = |update| {
             let _ = progress.send(update);
         };
-        let plan = state.plan.as_ref().ok_or("先に除外を適用してください。")?;
-        let pending = state
+        let mut pending = state
             .pending
             .take()
             .ok_or("先に保存先を選択してください。")?;
+        let plan = &pending.plan;
         if pending.destination.overwrites() != overwrite {
             return Err("同名ファイルの上書きを確認してください。".into());
         }
@@ -468,10 +465,8 @@ async fn export_video(
                 )?
             };
             if let Some(retry) = method.approval().cloned() {
-                state.pending = Some(Pending {
-                    destination: pending.destination,
-                    render: method,
-                });
+                pending.render = method;
+                state.pending = Some(pending);
                 return Ok(ExportResult::Retry { retry });
             }
             // Remuxing to a common clock is covered by the copy-only request.
@@ -528,7 +523,6 @@ async fn trash_export_sources(app: AppHandle) -> Result<TrashResult, String> {
             }
             source.previews.retain(|id, _| !moved.contains(id));
             source.thumbnails.retain(|(id, _), _| !moved.contains(id));
-            state.plan = None;
             state.pending = None;
         }
         Ok(result)

@@ -23,6 +23,10 @@ const result = {
 };
 const retry = { reason: "再エンコードが必要です。", changes: [] };
 const responses = new Map<string, () => unknown>();
+const untrimmedClips = [
+  { id: 0, exclusions: [] },
+  { id: 1, exclusions: [] },
+];
 
 function find<T extends HTMLElement>(selector: string): T {
   const node = document.querySelector<T>(selector);
@@ -40,7 +44,7 @@ function dialog(id: string): HTMLDialogElement {
 
 async function beginSave(): Promise<void> {
   click("#apply-edits");
-  await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
+  await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
   click("#export");
 }
 
@@ -119,6 +123,110 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("saving with exclusion edits", () => {
+  function expectApplyGuidance(): void {
+    const save = find<HTMLButtonElement>("#export");
+    expect(save.disabled).toBe(false);
+    save.click();
+    expect(find("#status").textContent).toBe(
+      "除外区間に未適用の変更があります。『除外区間を適用』を押してから保存してください",
+    );
+    const commands = invoke.mock.calls.map(([command]) => command);
+    expect(commands).not.toContain("prepare_export");
+    expect(commands).not.toContain("export_video");
+  }
+
+  it("opens the save dialog and exports the selected clips in order without applying exclusions", async () => {
+    find('#order [data-clip="1"]').dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, bubbles: true }),
+    );
+    click("#export");
+
+    await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+    expect(invoke).toHaveBeenCalledWith("prepare_export", { clips: [...untrimmedClips].reverse() });
+    expect(invoke).not.toHaveBeenCalledWith("apply_edits", expect.anything());
+    click("#keep-sources");
+    await expectKept();
+  });
+
+  it("preserves an added or changed range until it is explicitly applied", async () => {
+    click("#add-range");
+    expectApplyGuidance();
+    expect(invoke).not.toHaveBeenCalledWith("apply_edits", expect.anything());
+
+    const end = find<HTMLInputElement>("#range-end");
+    end.valueAsNumber = 1;
+    end.dispatchEvent(new Event("change"));
+    expectApplyGuidance();
+    expect(end.valueAsNumber).toBe(1);
+    await saveSuccessfully();
+
+    const clips = [
+      { id: 0, exclusions: [{ start: 0, end: 1, kind: "manual" }] },
+      untrimmedClips[1],
+    ];
+    expect(invoke).toHaveBeenCalledWith("apply_edits", { clips });
+    expect(invoke).toHaveBeenCalledWith("prepare_export", { clips });
+    click("#keep-sources");
+    await expectKept();
+  });
+
+  it("requires another successful apply after deleting the last applied range", async () => {
+    click("#add-range");
+    click("#apply-edits");
+    await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
+
+    click("#remove-range");
+    expectApplyGuidance();
+    expect(find("#range-controls").hidden).toBe(true);
+
+    responses.set("apply_edits", () => {
+      throw new Error("動画の確認に失敗しました。");
+    });
+    click("#apply-edits");
+    await vi.waitFor(() => expect(find("#status").textContent).toContain("動画の確認に失敗"));
+    expectApplyGuidance();
+
+    responses.set("apply_edits", () => 4);
+    await saveSuccessfully();
+    expect(invoke).toHaveBeenCalledWith("prepare_export", { clips: untrimmedClips });
+    click("#keep-sources");
+    await expectKept();
+  });
+
+  it("keeps an edit pending after deselecting the clip and applying other selected clips", async () => {
+    const first = '.clip-row input[aria-label="first.mp4 を結合対象にする"]';
+    click("#add-range");
+    click(first);
+    click("#apply-edits");
+    await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
+    click(first);
+
+    expectApplyGuidance();
+  });
+
+  it("requires applying candidates found by a scan or removed by a later scan", async () => {
+    const cap = { start: 0, end: 1 };
+    let ranges = [cap];
+    responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges }] }));
+    const scan = async (): Promise<void> => {
+      click("#scan-caps");
+      await vi.waitFor(() => expect(find<HTMLButtonElement>("#scan-caps").disabled).toBe(false));
+    };
+
+    await scan();
+    expectApplyGuidance();
+    click("#apply-edits");
+    await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
+    await scan();
+    expect(find("#apply-state").textContent).toContain("除外適用済み");
+
+    ranges = [];
+    await scan();
+    expectApplyGuidance();
+  });
+});
+
 it("updates the scan button as videos are deselected", () => {
   const scan = find<HTMLButtonElement>("#scan-caps");
   const first = find<HTMLInputElement>(".clip-row:first-child input");
@@ -140,7 +248,7 @@ describe("save destination", () => {
 
     await beginSave();
 
-    expect(invoke).toHaveBeenCalledWith("prepare_export");
+    expect(invoke).toHaveBeenCalledWith("prepare_export", { clips: untrimmedClips });
     await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
     expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
     expect(find<HTMLButtonElement>("#export").disabled).toBe(false);
