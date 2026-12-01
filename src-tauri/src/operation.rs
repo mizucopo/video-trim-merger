@@ -57,12 +57,8 @@ impl Operation {
         Ok(())
     }
 
-    pub(crate) fn finalize<T>(
-        &self,
-        install: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
-        self.transition(Phase::Finalizing)?;
-        install()
+    pub(crate) fn begin_finalizing(&self) -> Result<(), String> {
+        self.transition(Phase::Finalizing)
     }
 
     pub(crate) fn finish(&self) -> Result<(), String> {
@@ -111,8 +107,9 @@ impl Operations {
             Registration(self)
         };
         let result = run(&operation);
-        operation.finish()?;
-        result
+        let finished = operation.finish();
+        // A cleanup failure can follow an accepted cancellation.
+        result.and_then(|value| finished.map(|()| value))
     }
 
     pub(crate) fn cancel(&self, id: &str) -> CancelStatus {

@@ -363,11 +363,13 @@ mod tests {
             (temp, output)
         };
         let operations = Operations::default();
-        let (staging, output) = stage();
+        let (staging, _) = stage();
         let staging_path = staging.path().to_owned();
         let result = operations.run("cancelled".into(), |operation| {
             assert_eq!(operations.cancel("cancelled"), CancelStatus::Cancelling);
-            operation.finalize(|| destination.install(&output, staging))
+            let finalizing = operation.begin_finalizing();
+            crate::close_staging(staging)?;
+            finalizing
         });
         assert_eq!(result.unwrap_err(), CANCELLED);
         assert!(!staging_path.exists());
@@ -378,16 +380,33 @@ mod tests {
         let staging_path = staging.path().to_owned();
         operations
             .run("retry".into(), |operation| {
-                operation.finalize(|| {
-                    assert_eq!(operations.cancel("retry"), CancelStatus::Finalizing);
-                    assert_eq!(operations.cancel("cancelled"), CancelStatus::Finished);
-                    destination.install(&output, staging)
-                })
+                operation.begin_finalizing()?;
+                assert_eq!(operations.cancel("retry"), CancelStatus::Finalizing);
+                assert_eq!(operations.cancel("cancelled"), CancelStatus::Finished);
+                destination.install(&output, staging)
             })
             .unwrap();
         assert!(!staging_path.exists());
         assert_eq!(fs::read(target).unwrap(), b"staged");
         assert_eq!(fs::read(source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn reports_a_staging_cleanup_error_even_after_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir_in(dir.path()).unwrap();
+        let staging_path = staging.path().to_owned();
+        fs::remove_dir(&staging_path).unwrap();
+        fs::write(&staging_path, b"replacement").unwrap();
+
+        let operations = Operations::default();
+        let result = operations.run("cancelled".into(), |_| {
+            assert_eq!(operations.cancel("cancelled"), CancelStatus::Cancelling);
+            crate::close_staging(staging)
+        });
+        let error = result.unwrap_err();
+        assert!(error.contains("一時フォルダを削除できませんでした"));
+        assert!(error.contains(staging_path.to_str().unwrap()));
     }
 
     #[test]
