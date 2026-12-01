@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#303d73"/>
+      <stop offset="1" stop-color="#181f40"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="96" y="96" width="832" height="832" rx="188" fill="url(#background)"/>
+
+  <g id="trimmed-clips">
+    <path d="M260 260H493L432 408H260A32 32 0 0 1 228 376V292A32 32 0 0 1 260 260Z" fill="#d7e1ff"/>
+    <path d="M567 260H764A32 32 0 0 1 796 292V376A32 32 0 0 1 764 408H506Z" fill="#b2c2ff"/>
+  </g>
+
+  <path id="merge" d="M348 457L512 561L676 457" fill="none" stroke="#a0f0d7" stroke-width="48" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect id="output-clip" x="274" y="544" width="476" height="214" rx="46" fill="#a0f0d7"/>
+  <path id="play" d="M482 591L573 651L482 711Z" fill="#20294f" stroke="#20294f" stroke-width="12" stroke-linejoin="round"/>
+</svg>
