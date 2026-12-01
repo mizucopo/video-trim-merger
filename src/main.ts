@@ -22,7 +22,7 @@ type ScanProgress = {
 };
 type Reencode = { kind?: "partial" | "full"; reason: string; changes: string[] };
 type ExportMode = "copy" | "partial" | "full";
-type ExportPlan = { path: string; overwrite: boolean; reencode: Reencode | null };
+type ExportPlan = { reencode: Reencode | null };
 type SavedExport = {
   path: string;
   record: string;
@@ -1041,12 +1041,12 @@ function approveReencode(reencode: Reencode, fallback = false): Promise<boolean>
   );
 }
 
-async function exportVideo(overwrite: boolean, mode: ExportMode): Promise<ExportResult> {
+async function exportVideo(mode: ExportMode): Promise<ExportResult> {
   status();
   showProgress("書き出しを準備中");
   return invokeWithProgress<ExportResult, ExportProgress>(
     "export_video",
-    { overwrite, partial: mode === "partial", reencode: mode === "full" },
+    { partial: mode === "partial", reencode: mode === "full" },
     (update) => {
       switch (update.stage) {
         case "preparing":
@@ -1224,17 +1224,10 @@ ui.export.addEventListener("click", () => {
       status("書き出しを取り消しました。");
       return;
     }
-    if (
-      plan.overwrite &&
-      !(await confirmExport("上書きの確認待ちです。", () =>
-        confirm("既存の出力を上書きしますか？", plan.path, "上書きする"),
-      ))
-    )
-      return;
     if (plan.reencode && !(await approveReencode(plan.reencode))) return;
     ui.player.pause();
     let mode: ExportMode = plan.reencode ? (plan.reencode.kind ?? "full") : "copy";
-    let result = await exportVideo(plan.overwrite, mode);
+    let result = await exportVideo(mode);
     while ("retry" in result) {
       const nextMode = result.retry.kind ?? "full";
       if (mode === "full" || nextMode === mode) {
@@ -1242,7 +1235,7 @@ ui.export.addEventListener("click", () => {
       }
       if (!(await approveReencode(result.retry, mode === "partial"))) return;
       mode = nextMode;
-      result = await exportVideo(plan.overwrite, mode);
+      result = await exportVideo(mode);
     }
     showProgress("書き出しました。", 100, result.path);
     await showExportResult(result);

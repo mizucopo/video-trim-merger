@@ -1186,7 +1186,8 @@ mod tests {
         fs::create_dir(&output_folder).unwrap();
         let output_folder = output_folder.canonicalize().unwrap();
         let stage = tempfile::tempdir_in(&output_folder).unwrap();
-        let destination = Destination::new(&output_folder, "saved.mp4", &clips, &plan).unwrap();
+        let destination = Destination::confirmed(&output_folder.join("saved.mp4"), None).unwrap();
+        destination.verify_overwrite(&clips, &plan).unwrap();
         let rendered = copy(&plan, stage.path(), |_| {}).unwrap();
         let saved = SavedExport::install(destination, &rendered.path, stage, &plan).unwrap();
         assert_eq!(
@@ -1214,16 +1215,20 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
-        assert!(Destination::new(destination.path(), "external.mp4", &clips, &plan).is_err());
+        let selected =
+            Destination::confirmed(&external, Some(Destination::inspect(&external))).unwrap();
+        assert!(selected.verify_overwrite(&clips, &plan).is_err());
+
+        let selected =
+            Destination::confirmed(&original, Some(Destination::inspect(&original))).unwrap();
+        assert!(selected.verify_overwrite(&clips, &plan).is_err());
 
         let stage = tempfile::tempdir().unwrap();
         let output = copy(&plan, stage.path(), |_| {}).unwrap();
         fs::copy(output.path, &external).unwrap();
-        assert!(
-            Destination::new(destination.path(), "external.mp4", &clips, &plan)
-                .unwrap()
-                .overwrites()
-        );
+        let selected =
+            Destination::confirmed(&external, Some(Destination::inspect(&external))).unwrap();
+        selected.verify_overwrite(&clips, &plan).unwrap();
     }
 
     #[test]

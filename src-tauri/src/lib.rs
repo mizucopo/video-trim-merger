@@ -334,8 +334,6 @@ async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<f64, Strin
 
 #[derive(Serialize)]
 struct Assessment {
-    path: PathBuf,
-    overwrite: bool,
     reencode: Option<Approval>,
 }
 
@@ -355,21 +353,13 @@ async fn prepare_export(
         let plan = Plan::new(&source.clips, clips, &source.warnings)?;
         let root = directory(&source.root)?;
         let name = suggested_name(&root, plan.date.as_deref())?;
-        let Some(path) = save_dialog::select_export_path(&window, root, name)? else {
+        let Some(destination) = save_dialog::select_export_path(&window, root, name)? else {
             return Ok(None);
         };
-        let (Some(folder), Some(name)) = (
-            path.parent(),
-            path.file_name().and_then(|name| name.to_str()),
-        ) else {
-            return Err("保存先を確認できません。".into());
-        };
         plan.verify()?;
-        let destination = Destination::new(folder, name, &source.clips, &plan)?;
+        destination.verify_overwrite(&source.clips, &plan)?;
         let render = ExportMethod::prepare(&plan)?;
         let assessment = Assessment {
-            path: destination.path.clone(),
-            overwrite: destination.overwrites(),
             reencode: render.approval().cloned(),
         };
         state.pending = Some(Pending {
@@ -400,7 +390,6 @@ enum ExportResult {
 #[tauri::command]
 async fn export_video(
     app: AppHandle,
-    overwrite: bool,
     reencode: bool,
     partial: Option<bool>,
     progress: Channel<render::Progress>,
@@ -415,9 +404,6 @@ async fn export_video(
             .take()
             .ok_or("先に保存先を選択してください。")?;
         let plan = &pending.plan;
-        if pending.destination.overwrites() != overwrite {
-            return Err("同名ファイルの上書きを確認してください。".into());
-        }
         if matches!(pending.render, ExportMethod::Encode(_)) != reencode
             || (matches!(pending.render, ExportMethod::Partial(_))
                 && pending.render.approval().is_some())

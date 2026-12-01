@@ -98,7 +98,7 @@ beforeEach(async () => {
   responses.set("open_folder", () => ({ root, name: "fixtures", clips, warnings: [] }));
   responses.set("preview_path", () => `${root}/first.mp4`);
   responses.set("apply_edits", () => 4);
-  responses.set("prepare_export", () => ({ path: result.path, overwrite: false, reencode: null }));
+  responses.set("prepare_export", () => ({ reencode: null }));
   responses.set("export_video", () => result);
   responses.set("open_exported_video", () => undefined);
   responses.set("dismiss_export_result", () => undefined);
@@ -254,18 +254,17 @@ describe("save destination", () => {
     expect(find<HTMLButtonElement>("#export").disabled).toBe(false);
   });
 
-  it("confirms the overwrite path selected in the native save dialog", async () => {
-    const path = "/selected/other.mp4";
-    responses.set("prepare_export", () => ({ path, overwrite: true, reencode: null }));
+  it("exports the destination accepted by the native dialog without another confirmation", async () => {
+    const confirm = vi.spyOn(dialog("confirm"), "showModal");
 
-    await beginSave();
+    await saveSuccessfully();
 
-    await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
-    expect(find("#confirm-message").textContent).toBe(path);
-    expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
-    dialog("confirm").close("cancel");
-    await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
-    expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
+    expect(confirm).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledWith("export_video", {
+      partial: false,
+      reencode: false,
+      progress: expect.anything(),
+    });
   });
 });
 
@@ -285,8 +284,6 @@ describe("partial conversion approval", () => {
       };
       const exportCalls = () => invoke.mock.calls.filter(([command]) => command === "export_video");
       responses.set("prepare_export", () => ({
-        path: result.path,
-        overwrite: false,
         reencode: partial,
       }));
       responses.set("export_video", () =>
