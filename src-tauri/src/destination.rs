@@ -32,6 +32,10 @@ pub(crate) fn suggested_name(directory: &Path, date: Option<&str>) -> Result<Str
     unreachable!()
 }
 
+pub(crate) const RESELECT_DESTINATION: &str =
+    "保存先のファイルまたは上書き確認の対象を確認できません。保存先を選び直してください。";
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Destination {
     pub(crate) path: PathBuf,
     folder_identity: FileKey,
@@ -39,26 +43,55 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
-    pub(crate) fn new(
-        folder: &Path,
-        name: &str,
-        source: &[Clip],
-        plan: &Plan,
-    ) -> Result<Self, String> {
-        let filename = Path::new(name);
-        if !filename.file_name().is_some_and(|part| part == name)
-            || !filename
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-            || name.chars().any(|char| char.is_control() || char == ':')
+    pub(crate) fn inspect(path: &Path) -> Result<Self, String> {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err("保存先を確認できません。".into());
+        };
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+            || !name
+                .to_str()
+                .is_some_and(|name| !name.chars().any(|char| char.is_control() || char == ':'))
         {
             return Err("拡張子が .mp4 のファイル名を入力してください。".into());
         }
-        let folder = directory(folder)?;
-        let folder_identity = directory_identity(&folder)?;
-        let path = folder.join(filename);
+        let folder = directory(folder).map_err(|_| RESELECT_DESTINATION.to_string())?;
+        let folder_identity = directory_identity(&folder)
+            .map_err(|error| format!("{RESELECT_DESTINATION} ({error})"))?;
+        let path = folder.join(name);
         let existing = identity_at(&path)?;
-        if let Some(identity) = &existing {
+        Ok(Self {
+            path,
+            folder_identity,
+            existing,
+        })
+    }
+
+    pub(crate) fn confirmed(
+        path: &Path,
+        before_prompt: Option<Result<Self, String>>,
+    ) -> Result<Self, String> {
+        let selected = Self::inspect(path)?;
+        match before_prompt.transpose()? {
+            Some(before) if before == selected => Ok(selected),
+            None if selected.existing.is_none() => Ok(selected),
+            _ => Err(RESELECT_DESTINATION.into()),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn inspect_existing(path: &Path) -> Result<Self, String> {
+        let destination = Self::inspect(path)?;
+        if destination.existing.is_none() {
+            return Err(RESELECT_DESTINATION.into());
+        }
+        Ok(destination)
+    }
+
+    pub(crate) fn verify_overwrite(&self, source: &[Clip], plan: &Plan) -> Result<(), String> {
+        self.check()?;
+        if let Some(identity) = &self.existing {
             if plan
                 .edits
                 .iter()
@@ -68,30 +101,22 @@ impl Destination {
             }
             // A hard-linked alias of a source is never an overwrite target.
             if source.iter().any(|clip| clip.identity.same_file(identity))
-                && !source.iter().any(|clip| clip.path == path)
+                && !source.iter().any(|clip| clip.path == self.path)
             {
                 return Err("元動画と同じファイルを指す保存先は選べません。".into());
             }
-            let previous_output = media::probe(&path)
+            let previous_output = media::probe(&self.path)
                 .ok()
                 .and_then(|probe| edit_record(&probe.format))
                 .is_some();
+            self.check()?;
             if !previous_output {
                 return Err(
                     "本アプリの書き出し結果と確認できない既存ファイルは上書きできません。".into(),
                 );
             }
-            identity.verify(&path).map_err(|error| error.to_string())?;
         }
-        Ok(Self {
-            path,
-            folder_identity,
-            existing,
-        })
-    }
-
-    pub(crate) fn overwrites(&self) -> bool {
-        self.existing.is_some()
+        Ok(())
     }
 
     pub(crate) fn parent(&self) -> &Path {
@@ -99,11 +124,11 @@ impl Destination {
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
-        if directory_identity(self.parent())? != self.folder_identity {
-            return Err("保存先のフォルダが変更されました。".into());
+        if directory_identity(self.parent()).ok() != Some(self.folder_identity) {
+            return Err(RESELECT_DESTINATION.into());
         }
         if identity_at(&self.path)? != self.existing {
-            return Err("保存先のファイルが変更されました。保存先を選び直してください。".into());
+            return Err(RESELECT_DESTINATION.into());
         }
         Ok(())
     }
@@ -116,23 +141,23 @@ impl Destination {
             .map_err(|error| format!("書き出しを同期できません: {error}"))?;
         self.check()?;
         let Some(approved) = &self.existing else {
-            return move_exclusive(staged, &self.path)
-                .map_err(|error| format!("書き出しを配置できません: {error}"));
+            return self.publish(staged);
         };
 
         let backup = staging.path().join("previous.mp4");
-        fs::rename(&self.path, &backup)
-            .map_err(|error| format!("確認済み出力を待避できません: {error}"))?;
+        fs::rename(&self.path, &backup).map_err(|error| {
+            format!("{RESELECT_DESTINATION} (確認済み出力を待避できません: {error})")
+        })?;
         let result = (|| {
-            let moved = FileIdentity::read(&backup).map_err(|error| error.to_string())?;
+            let moved = FileIdentity::read(&backup)
+                .map_err(|error| format!("{RESELECT_DESTINATION} ({error})"))?;
             if !approved.same_contents(&moved) {
-                return Err("上書き確認後に保存先が変更されました。".into());
+                return Err(RESELECT_DESTINATION.into());
             }
-            if directory_identity(self.parent())? != self.folder_identity {
-                return Err("保存先のフォルダが変更されました。".into());
+            if directory_identity(self.parent()).ok() != Some(self.folder_identity) {
+                return Err(RESELECT_DESTINATION.into());
             }
-            move_exclusive(staged, &self.path)
-                .map_err(|error| format!("書き出しを配置できません: {error}"))
+            self.publish(staged)
         })();
         if let Err(error) = result {
             if let Err(restore) = move_exclusive(&backup, &self.path) {
@@ -146,6 +171,16 @@ impl Destination {
         }
         Ok(())
     }
+
+    fn publish(&self, staged: &Path) -> Result<(), String> {
+        move_exclusive(staged, &self.path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                RESELECT_DESTINATION.into()
+            } else {
+                format!("書き出しを配置できません: {error}")
+            }
+        })
+    }
 }
 
 pub(crate) fn edit_record(format: &serde_json::Value) -> Option<serde_json::Value> {
@@ -158,7 +193,7 @@ fn identity_at(path: &Path) -> Result<Option<FileIdentity>, String> {
     match FileIdentity::read(path) {
         Ok(identity) => Ok(Some(identity)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("保存先を確認できません: {error}")),
+        Err(error) => Err(format!("{RESELECT_DESTINATION} ({error})")),
     }
 }
 
@@ -230,17 +265,43 @@ mod tests {
     }
 
     #[test]
+    fn requires_a_matching_native_confirmation_for_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.mp4");
+        let absent = Destination::inspect(&path);
+        fs::write(&path, b"previous").unwrap();
+
+        assert!(Destination::confirmed(&path, None).is_err());
+        assert!(Destination::confirmed(&path, Some(absent)).is_err());
+
+        let sibling = dir.path().join("sibling.mp4");
+        fs::hard_link(&path, &sibling).unwrap();
+        assert!(Destination::confirmed(&path, Some(Destination::inspect(&sibling))).is_err());
+        assert!(Destination::confirmed(&path, Some(Destination::inspect(&path))).is_ok());
+    }
+
+    #[test]
+    fn rejects_replacement_or_removal_during_native_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.mp4");
+        fs::write(&path, b"previous").unwrap();
+        let removed = Destination::inspect(&path);
+        let replaced = Destination::inspect(&path);
+        fs::rename(&path, dir.path().join("previous.mp4")).unwrap();
+        assert!(Destination::confirmed(&path, Some(removed)).is_err());
+        fs::write(&path, b"replacement").unwrap();
+        assert!(Destination::confirmed(&path, Some(replaced)).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+    }
+
+    #[test]
     fn a_destination_created_before_publish_is_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("saved.mp4");
         let staging = tempfile::tempdir_in(dir.path()).unwrap();
         let output = staging.path().join("ready.mp4");
         fs::write(&output, b"staged").unwrap();
-        let destination = Destination {
-            path: path.clone(),
-            folder_identity: directory_identity(dir.path()).unwrap(),
-            existing: None,
-        };
+        let destination = Destination::confirmed(&path, None).unwrap();
         fs::write(&path, b"competitor").unwrap();
         assert!(destination.install(&output, staging).is_err());
         assert_eq!(fs::read(path).unwrap(), b"competitor");
@@ -251,11 +312,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("saved.mp4");
         fs::write(&path, b"approved").unwrap();
-        let destination = Destination {
-            path: path.clone(),
-            folder_identity: directory_identity(dir.path()).unwrap(),
-            existing: Some(FileIdentity::read(&path).unwrap()),
-        };
+        let destination = Destination::confirmed(&path, Some(Destination::inspect(&path))).unwrap();
         let staging = tempfile::tempdir_in(dir.path()).unwrap();
         let output = staging.path().join("ready.mp4");
         fs::write(&output, b"staged").unwrap();
@@ -274,11 +331,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("saved.mp4");
         fs::write(&path, b"approved").unwrap();
-        let destination = Destination {
-            path: path.clone(),
-            folder_identity: directory_identity(dir.path()).unwrap(),
-            existing: Some(FileIdentity::read(&path).unwrap()),
-        };
+        let destination = Destination::confirmed(&path, Some(Destination::inspect(&path))).unwrap();
         let staging = tempfile::tempdir_in(dir.path()).unwrap();
         let output = staging.path().join("ready.mp4");
         fs::write(&output, b"staged").unwrap();
