@@ -1,6 +1,6 @@
 {
   "name": "video-trim-merger",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "選んだ動画の不要区間をカットし、1本に結合するデスクトップGUI",
   "private": true,
   "type": "module",
