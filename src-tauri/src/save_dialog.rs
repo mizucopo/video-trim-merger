@@ -132,7 +132,8 @@ mod macos {
     define_class!(
         #[unsafe(super = NSObject)]
         #[thread_kind = MainThreadOnly]
-        #[ivars = RefCell<Option<Result<Destination, String>>>]
+        // Objective-C ivars require pointer alignment. Destination contains a 128-bit file ID.
+        #[ivars = Box<RefCell<Option<Result<Destination, String>>>>]
         pub(super) struct SaveDelegate;
 
         unsafe impl NSObjectProtocol for SaveDelegate {}
@@ -156,7 +157,7 @@ mod macos {
 
     impl SaveDelegate {
         pub(super) fn new(main_thread: MainThreadMarker) -> Retained<Self> {
-            let delegate = Self::alloc(main_thread).set_ivars(RefCell::default());
+            let delegate = Self::alloc(main_thread).set_ivars(Box::default());
             // NSObject has no additional initialization requirements.
             unsafe { msg_send![super(delegate), init] }
         }
@@ -187,5 +188,14 @@ mod macos {
             .and_then(|url| url.to_file_path())
             .ok_or("保存先を確認できません。保存先を選び直してください。")?;
         Destination::inspect(&path)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn registers_the_save_delegate_with_the_objective_c_runtime() {
+        use objc2::ClassType;
+
+        // Registration panics if the delegate's ivars exceed the supported alignment.
+        let _ = SaveDelegate::class();
     }
 }
