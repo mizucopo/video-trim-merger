@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use crate::destination::Destination;
 use crate::edit::Plan;
-use crate::media::{Clip, FileIdentity, directory_identity};
+use crate::media::{Clip, FileIdentity, FileKey, directory_identity};
 
 pub(crate) struct SavedExport {
     pub(crate) path: PathBuf,
@@ -20,7 +20,7 @@ struct Original {
     path: PathBuf,
     name: String,
     identity: FileIdentity,
-    folder_identity: (u64, u64),
+    folder_identity: FileKey,
 }
 
 impl From<&Clip> for Original {
@@ -41,7 +41,7 @@ pub(crate) struct TrashResult {
     pub(crate) moved_ids: Vec<usize>,
     pub(crate) failures: Vec<TrashFailure>,
     #[serde(skip)]
-    moved_files: HashSet<(u64, u64)>,
+    moved_files: HashSet<FileKey>,
 }
 
 #[derive(Serialize)]
@@ -304,11 +304,18 @@ mod tests {
 
     #[test]
     fn does_not_follow_a_replaced_source_folder_to_an_unselected_alias() {
-        check_replaced_folder(true);
-        check_replaced_folder(false);
+        check_replaced_folder(|unselected, selected| fs::rename(unselected, selected).unwrap());
     }
 
-    fn check_replaced_folder(use_symlink: bool) {
+    #[cfg(unix)]
+    #[test]
+    fn does_not_follow_a_replaced_source_folder_through_a_symlink() {
+        check_replaced_folder(|unselected, selected| {
+            std::os::unix::fs::symlink(unselected, selected).unwrap();
+        });
+    }
+
+    fn check_replaced_folder(replace: impl FnOnce(&Path, &Path)) {
         let dir = tempfile::tempdir().unwrap();
         let mut saved = saved_export(dir.path());
         let root = dir.path().canonicalize().unwrap();
@@ -329,16 +336,10 @@ mod tests {
             folder_identity: directory_identity(&selected).unwrap(),
         }];
         fs::rename(&selected, root.join("moved")).unwrap();
-        let retained = if use_symlink {
-            std::os::unix::fs::symlink(&unselected, &selected).unwrap();
-            alias
-        } else {
-            fs::rename(&unselected, &selected).unwrap();
-            selected.join("same.mp4")
-        };
+        replace(&unselected, &selected);
         let result = saved.move_sources(|_| panic!("An unselected path was sent to Trash"));
         assert_eq!(result.failures.len(), 1);
         assert!(result.failures[0].reason.contains("場所が変更"));
-        assert_eq!(fs::read(retained).unwrap(), b"original");
+        assert_eq!(fs::read(selected.join("same.mp4")).unwrap(), b"original");
     }
 }

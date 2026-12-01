@@ -9,7 +9,7 @@ import {
   type Range,
 } from "./lib/edits";
 
-type Folder = { root: string; clips: Clip[]; warnings: string[] };
+type Folder = { root: string; name: string; clips: Clip[]; warnings: string[] };
 type Scan = { clips: { id: number; ranges: Range[]; error?: string | null }[] };
 type ScanProgress = {
   index: number;
@@ -26,6 +26,7 @@ type SavedExport = {
   path: string;
   record: string;
   sources: string[];
+  postExportActions: boolean;
 };
 type ExportResult = SavedExport | { retry: Reencode };
 type TrashResult = {
@@ -108,6 +109,7 @@ const ui = {
   resultPath: element("p", "result-path"),
   record: element("pre", "record"),
   resultSources: element("div", "result-sources"),
+  resultTrashPrompt: element("p", "result-trash-prompt"),
   resultCount: element("p", "result-count"),
   resultFiles: element("ul", "result-files"),
   resultTrashReport: element("div", "result-trash-report"),
@@ -855,7 +857,7 @@ ui.chooseFolder.addEventListener("click", () => {
     exclusions = new Map();
     invalidate();
     ui.folderInfo.hidden = false;
-    ui.folderName.textContent = next.root.split("/").filter(Boolean).at(-1) ?? next.root;
+    ui.folderName.textContent = next.name;
     ui.folderName.title = next.root;
     renderLibrary();
     renderOrder();
@@ -1082,11 +1084,13 @@ async function showExportResult(result: SavedExport): Promise<void> {
   ui.resultCount.textContent = `対象の元動画：${result.sources.length}件`;
   fillList(ui.resultFiles, result.sources);
   ui.resultSources.hidden = false;
+  ui.resultTrashPrompt.hidden = !result.postExportActions;
   ui.resultTrashReport.hidden = true;
-  ui.keepSources.textContent = "元動画を残す";
+  ui.keepSources.textContent = result.postExportActions ? "元動画を残す" : "閉じる";
   ui.keepSources.disabled = false;
+  ui.openResult.hidden = !result.postExportActions;
   ui.openResult.disabled = false;
-  ui.trashSources.hidden = false;
+  ui.trashSources.hidden = !result.postExportActions;
   ui.trashSources.disabled = false;
   resultError();
 

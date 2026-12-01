@@ -19,6 +19,7 @@ const result = {
   path: `${root}/merged.mp4`,
   record: "{}",
   sources: ["first.mp4", "subfolder/second.mp4"],
+  postExportActions: true,
 };
 const retry = { reason: "再エンコードが必要です。", changes: [] };
 const responses = new Map<string, () => unknown>();
@@ -90,7 +91,7 @@ beforeEach(async () => {
     capturedAt: null,
   }));
   responses.clear();
-  responses.set("open_folder", () => ({ root, clips, warnings: [] }));
+  responses.set("open_folder", () => ({ root, name: "fixtures", clips, warnings: [] }));
   responses.set("preview_path", () => `${root}/first.mp4`);
   responses.set("apply_edits", () => 4);
   responses.set("prepare_export", () => ({ path: result.path, overwrite: false, reencode: null }));
@@ -163,6 +164,20 @@ describe("export cleanup confirmation", () => {
     const accepted = dialog("result").dispatchEvent(new Event("cancel", { cancelable: true }));
     expect(accepted).toBe(true);
     dialog("result").close();
+    await expectKept();
+  });
+
+  it("shows the saved path when post-export actions are unavailable", async () => {
+    responses.set("export_video", () => ({ ...result, postExportActions: false }));
+
+    await saveSuccessfully();
+
+    expect(find("#result-path").textContent).toBe(result.path);
+    expect(find("#open-result").hidden).toBe(true);
+    expect(find("#trash-sources").hidden).toBe(true);
+    expect(find("#result-trash-prompt").hidden).toBe(true);
+    expect(find("#keep-sources").textContent).toBe("閉じる");
+    click("#keep-sources");
     await expectKept();
   });
 

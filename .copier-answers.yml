@@ -1,4 +1,4 @@
-_commit: 0209753
+_commit: cd8fa09
 _src_path: https://github.com/mizucopo/repo-template.git
 author_email: mizu.copo@gmail.com
 author_name: みず
@@ -11,10 +11,15 @@ rust_version: stable
 tauri_distribution_licenses: []
 tauri_distribution_smoke: true
 tauri_identifier: dev.mizu.video-trim-merger
+tauri_native_pr_targets:
+- x86_64-pc-windows-msvc
+- aarch64-pc-windows-msvc
 tauri_package_name: video-trim-merger
 tauri_product_name: Video Trim Merger
 tauri_release_commit: main
 tauri_release_targets:
+- x86_64-pc-windows-msvc
+- aarch64-pc-windows-msvc
 - aarch64-apple-darwin
 tauri_version: 0.1.0
 use_chrome_extension: false
@@ -24,11 +29,12 @@ use_docker: false
 use_gh_actions_bandit: false
 use_gh_actions_cargo_audit: false
 use_gh_actions_codeql: false
-use_gh_actions_native_pr: false
+use_gh_actions_native_pr: true
 use_gh_actions_release: false
 use_gh_actions_tauri_build: true
 use_gh_actions_tauri_homebrew_notify: false
 use_mit_license: false
+use_native_pr_hook: true
 use_python: false
 use_repo_template_policy: true
 use_rust: false
