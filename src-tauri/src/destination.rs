@@ -6,6 +6,7 @@ use tempfile::TempDir;
 
 use crate::edit::Plan;
 use crate::media::{self, Clip, FileIdentity, FileKey, directory_identity};
+use crate::operation::{Operation, check_cancelled};
 
 pub(crate) fn directory(path: &Path) -> Result<PathBuf, String> {
     let path = path.canonicalize().map_err(|error| error.to_string())?;
@@ -89,7 +90,12 @@ impl Destination {
         Ok(destination)
     }
 
-    pub(crate) fn verify_overwrite(&self, source: &[Clip], plan: &Plan) -> Result<(), String> {
+    pub(crate) fn verify_overwrite(
+        &self,
+        source: &[Clip],
+        plan: &Plan,
+        operation: Option<&Operation>,
+    ) -> Result<(), String> {
         self.check()?;
         if let Some(identity) = &self.existing {
             if plan
@@ -105,10 +111,11 @@ impl Destination {
             {
                 return Err("元動画と同じファイルを指す保存先は選べません。".into());
             }
-            let previous_output = media::probe(&self.path)
+            let previous_output = media::probe_with_operation(&self.path, operation)
                 .ok()
                 .and_then(|probe| edit_record(&probe.format))
                 .is_some();
+            check_cancelled(operation)?;
             self.check()?;
             if !previous_output {
                 return Err(
@@ -240,6 +247,7 @@ fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operation::{CANCELLED, CancelStatus, Operations};
 
     #[test]
     fn suggests_first_available_name() {
@@ -337,6 +345,68 @@ mod tests {
         fs::write(&output, b"staged").unwrap();
         destination.install(&output, staging).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"staged");
+    }
+
+    #[test]
+    fn cancelling_before_install_preserves_the_overwrite_target_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("saved.mp4");
+        let source = dir.path().join("source.mp4");
+        fs::write(&target, b"approved").unwrap();
+        fs::write(&source, b"original").unwrap();
+        let destination =
+            Destination::confirmed(&target, Some(Destination::inspect(&target))).unwrap();
+        let stage = || {
+            let temp = tempfile::tempdir_in(dir.path()).unwrap();
+            let output = temp.path().join("ready.mp4");
+            fs::write(&output, b"staged").unwrap();
+            (temp, output)
+        };
+        let operations = Operations::default();
+        let (staging, _) = stage();
+        let staging_path = staging.path().to_owned();
+        let result = operations.run("cancelled".into(), |operation| {
+            assert_eq!(operations.cancel("cancelled"), CancelStatus::Cancelling);
+            let finalizing = operation.begin_finalizing();
+            crate::close_staging(staging)?;
+            finalizing
+        });
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert!(!staging_path.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"approved");
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+
+        let (staging, output) = stage();
+        let staging_path = staging.path().to_owned();
+        operations
+            .run("retry".into(), |operation| {
+                operation.begin_finalizing()?;
+                assert_eq!(operations.cancel("retry"), CancelStatus::Finalizing);
+                assert_eq!(operations.cancel("cancelled"), CancelStatus::Finished);
+                destination.install(&output, staging)
+            })
+            .unwrap();
+        assert!(!staging_path.exists());
+        assert_eq!(fs::read(target).unwrap(), b"staged");
+        assert_eq!(fs::read(source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn reports_a_staging_cleanup_error_even_after_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir_in(dir.path()).unwrap();
+        let staging_path = staging.path().to_owned();
+        fs::remove_dir(&staging_path).unwrap();
+        fs::write(&staging_path, b"replacement").unwrap();
+
+        let operations = Operations::default();
+        let result = operations.run("cancelled".into(), |_| {
+            assert_eq!(operations.cancel("cancelled"), CancelStatus::Cancelling);
+            crate::close_staging(staging)
+        });
+        let error = result.unwrap_err();
+        assert!(error.contains("一時フォルダを削除できませんでした"));
+        assert!(error.contains(staging_path.to_str().unwrap()));
     }
 
     #[test]

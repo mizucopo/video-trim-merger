@@ -50,7 +50,7 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     ]))
     .unwrap();
     let plan = Plan::new(&clips, edits, &warnings).unwrap();
-    let partial = Partial::new(&plan, "音声の部分変換テスト".into()).unwrap();
+    let partial = Partial::new(&plan, "音声の部分変換テスト".into(), None).unwrap();
     let approval = partial.approval.as_ref().unwrap();
     assert_eq!(approval.kind, "partial");
     assert_eq!(approval.changes.len(), 3);
@@ -60,7 +60,7 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     assert!(approval.changes[1].contains("末尾を無音"));
 
     let stage = tempfile::tempdir().unwrap();
-    let result = partial.render(&plan, stage.path(), |_| {}).unwrap();
+    let result = partial.render(&plan, stage.path(), None, |_| {}).unwrap();
     let record: Value = serde_json::from_str(&result.record).unwrap();
     assert_eq!(record["mode"], "partialReencode");
     assert_eq!(record["adopted"][0]["source"], "z-short-audio.mp4");
@@ -68,9 +68,9 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     assert_eq!(record["adopted"][1]["outputRange"]["start"], 2.0);
 
     let indexes = [Some(0), Some(1), Some(2)];
-    let original_first = packet_tracks(&first, &indexes, true).unwrap();
-    let original_second = packet_tracks(&second, &indexes, true).unwrap();
-    let output = packet_tracks(&result.path, &indexes, true).unwrap();
+    let original_first = packet_tracks(&first, &indexes, true, None).unwrap();
+    let original_second = packet_tracks(&second, &indexes, true, None).unwrap();
+    let output = packet_tracks(&result.path, &indexes, true, None).unwrap();
     for track in [0, 2] {
         let expected = original_first[track]
             .iter()
@@ -157,7 +157,7 @@ fn normalizes_incompatible_alac_without_encoding_video() {
     ]))
     .unwrap();
     let plan = Plan::new(&clips, requests, &warnings).unwrap();
-    let partial = Partial::new(&plan, needs_encoding(&plan).unwrap()).unwrap();
+    let partial = Partial::new(&plan, needs_encoding(&plan).unwrap(), None).unwrap();
     assert!(
         partial
             .parts
@@ -171,15 +171,15 @@ fn normalizes_incompatible_alac_without_encoding_video() {
             .all(|part| matches!(part.audio[0], Track::Encode { .. }))
     );
     let stage = tempfile::tempdir().unwrap();
-    let result = partial.render(&plan, stage.path(), |_| {}).unwrap();
+    let result = partial.render(&plan, stage.path(), None, |_| {}).unwrap();
 
     let output = media::probe(&result.path).unwrap();
     assert_eq!(output.streams[1]["codec_name"], "aac");
     assert_eq!(output.streams[1]["sample_rate"], "48000");
-    let output = packet_tracks(&result.path, &[Some(0)], true).unwrap();
+    let output = packet_tracks(&result.path, &[Some(0)], true, None).unwrap();
     let mut cursor = 0;
     for (index, clip) in clips.iter().enumerate() {
-        let original = packet_tracks(&clip.path, &[Some(clip.video_index())], true).unwrap();
+        let original = packet_tracks(&clip.path, &[Some(clip.video_index())], true, None).unwrap();
         let end = cursor + original[0].len();
         verify_packets(&original[0], &output[0][cursor..end], index as f64).unwrap();
         cursor = end;

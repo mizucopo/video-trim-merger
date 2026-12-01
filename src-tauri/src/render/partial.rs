@@ -79,10 +79,15 @@ enum Track {
 }
 
 impl Partial {
-    pub(crate) fn new(plan: &Plan, reason: String) -> Result<Self, String> {
+    pub(crate) fn new(
+        plan: &Plan,
+        reason: String,
+        operation: Option<&Operation>,
+    ) -> Result<Self, String> {
+        check_cancelled(operation)?;
         let sources = plan
             .adopted_edits()
-            .map(Source::inspect)
+            .map(|edit| Source::inspect(edit, operation))
             .collect::<Result<Vec<_>, _>>()?;
         let first = sources.first().ok_or("採用する区間がありません。")?;
         check_layout(&sources, first)?;
@@ -106,6 +111,7 @@ impl Partial {
             let mut audio_count = vec![0; audio.len()];
             let mut pad_count = vec![0; audio.len()];
             for (section, &span) in input.edit.kept.iter().enumerate() {
+                check_cancelled(operation)?;
                 let video_track = if let Some(range) = input.video_copy(video, section) {
                     copies = true;
                     Track::Copy(range)
@@ -201,7 +207,8 @@ impl Partial {
 }
 
 impl<'a> Source<'a> {
-    fn inspect(edit: &'a Edit) -> Result<Self, String> {
+    fn inspect(edit: &'a Edit, operation: Option<&Operation>) -> Result<Self, String> {
+        check_cancelled(operation)?;
         let clip = &edit.clip;
         let mut audio = Vec::new();
         for stream in &clip.probe.streams {
@@ -216,8 +223,10 @@ impl<'a> Source<'a> {
             }
             audio.push(stream);
         }
-        let packets = packet_tracks(&clip.path, &source_indexes(clip), false)
-            .map_err(|reason| format!("{} の時刻を確認できません。{reason}", clip.name))?;
+        let packets = packet_tracks(&clip.path, &source_indexes(clip), false, operation);
+        check_cancelled(operation)?;
+        let packets =
+            packets.map_err(|reason| format!("{} の時刻を確認できません。{reason}", clip.name))?;
         let start = clip.video_start();
         let tails = packets[1..]
             .iter()
@@ -237,17 +246,18 @@ impl<'a> Source<'a> {
             .kept
             .iter()
             .map(|span| {
+                check_cancelled(operation)?;
                 let absolute = Span {
                     start: start + span.start,
                     end: start + span.end,
                 };
-                packets
+                Ok(packets
                     .iter()
                     .enumerate()
                     .map(|(track, packets)| copy_range(packets, absolute, track == 0))
-                    .collect()
+                    .collect())
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         Ok(Self {
             edit,
             audio,
@@ -438,8 +448,10 @@ impl Partial {
         &self,
         plan: &Plan,
         folder: &Path,
+        operation: Option<&Operation>,
         mut progress: impl FnMut(Progress),
     ) -> Result<Rendered, String> {
+        check_cancelled(operation)?;
         let mut entries = Vec::new();
         let mut list = String::from("ffconcat version 1.0\n");
         let mut expected = vec![Vec::new(); 1 + self.audio.len()];
@@ -452,16 +464,17 @@ impl Partial {
         let mut staged_audio_format = Vec::new();
         let indexes = (0..expected.len()).map(Some).collect::<Vec<_>>();
         for (index, part) in self.parts.iter().enumerate() {
+            check_cancelled(operation)?;
             let clip = &edits[part.source].clip;
             if previous_source != Some(part.source) {
                 let tracks = source_indexes(clip);
-                source_packets = packet_tracks(&clip.path, &tracks, true)?;
+                source_packets = packet_tracks(&clip.path, &tracks, true, operation)?;
                 previous_source = Some(part.source);
             }
             let duration = part.span.length();
             let name = format!("part-{index}.mp4");
             let path = folder.join(&name);
-            self.stage(clip, part, &path, |elapsed| {
+            self.stage(clip, part, &path, operation, |elapsed| {
                 let update = if self.approval.is_some() {
                     Progress::Encode {
                         processed: Some(cursor + elapsed.min(duration)),
@@ -475,14 +488,14 @@ impl Partial {
                 };
                 progress(update);
             })?;
-            let probe = media::probe(&path)?;
+            let probe = media::probe_with_operation(&path, operation)?;
             self.check_streams(&probe)?;
             if index == 0 {
                 staged_audio_format = probe.streams[1..].to_vec();
             } else {
                 verify_audio_formats(&staged_audio_format, &probe.streams[1..])?;
             }
-            let staged = packet_tracks(&path, &indexes, true)?;
+            let staged = packet_tracks(&path, &indexes, true, operation)?;
             let source_start = clip.video_start() + part.span.start;
             for (track, ((actual, expected), action)) in staged
                 .iter()
@@ -490,6 +503,7 @@ impl Partial {
                 .zip(std::iter::once(&part.video).chain(&part.audio))
                 .enumerate()
             {
+                check_cancelled(operation)?;
                 let complete = Span {
                     start: 0.0,
                     end: duration,
@@ -548,10 +562,13 @@ impl Partial {
         concat_input(&mut command, &bindings, true);
         let path = finish(
             command,
-            folder,
-            self.audio.len(),
-            &record,
+            Mux {
+                folder,
+                audio_tracks: self.audio.len(),
+                record: &record,
+            },
             cursor,
+            operation,
             &mut progress,
             |command| {
                 command.args(["-c", "copy"]);
@@ -576,11 +593,12 @@ impl Partial {
                 }
             },
         )?;
-        let actual = packet_tracks(&path, &indexes, true)?;
+        let actual = packet_tracks(&path, &indexes, true, operation)?;
         for (expected, actual) in expected.iter().zip(&actual) {
+            check_cancelled(operation)?;
             verify_packets(expected, actual, 0.0)?;
         }
-        let output = verify_output(&path, cursor, self.audio.len(), TICK, &record)?;
+        let output = verify_output(&path, cursor, self.audio.len(), TICK, &record, operation)?;
         self.check_streams(&output)?;
         verify_audio_formats(&staged_audio_format, &output.streams[1..])?;
         let protected = &edits[0].clip.protected_features();
@@ -588,6 +606,7 @@ impl Partial {
             return Err("HDR・360度・立体映像の情報が書き出し結果と一致しません。".into());
         }
         for entry in entries.iter().skip(1) {
+            check_cancelled(operation)?;
             let mut seek = media::ffmpeg()?;
             media::input_options(seek.args([
                 "-v",
@@ -600,8 +619,9 @@ impl Partial {
             seek.args(["-ss", &format!("{:.6}", entry.output_range.start), "-i"])
                 .arg(&path)
                 .args(["-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"]);
-            media::run(&mut seek)
-                .map_err(|error| format!("結合位置のシークを確認できません。{error}"))?;
+            let result = media::run_with_operation(&mut seek, operation);
+            check_cancelled(operation)?;
+            result.map_err(|error| format!("結合位置のシークを確認できません。{error}"))?;
         }
         Ok(Rendered { path, record })
     }
@@ -611,6 +631,7 @@ impl Partial {
         clip: &Clip,
         part: &Part,
         path: &Path,
+        operation: Option<&Operation>,
         progress: impl FnMut(f64),
     ) -> Result<(), String> {
         let mut command = output_command()?;
@@ -659,8 +680,9 @@ impl Partial {
         command
             .args(["-avoid_negative_ts", "disabled", "-f", "mp4"])
             .arg(path);
-        run_with_progress(&mut command, progress)
-            .map_err(|reason| format!("{} の部分処理に失敗しました。{reason}", clip.name))
+        let result = run_with_progress(&mut command, operation, progress);
+        check_cancelled(operation)?;
+        result.map_err(|reason| format!("{} の部分処理に失敗しました。{reason}", clip.name))
     }
 
     fn encode_video(
@@ -899,13 +921,16 @@ mod tests {
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(needs_encoding(&plan).is_none());
         let legacy = tempfile::tempdir().unwrap();
-        let Err(reason) = copy(&plan, legacy.path(), |_| {}) else {
+        let Err(reason) = copy(&plan, legacy.path(), None, |_| {}) else {
             panic!("the original concat did not detect the clock mismatch");
         };
-        let method = crate::ExportMethod::after_copy(&plan, reason).unwrap();
+        let operation = Operation::default();
+        let method = crate::ExportMethod::after_copy(&plan, reason, &operation).unwrap();
         assert!(method.approval().is_none());
         let staged = tempfile::tempdir().unwrap();
-        let result = method.render(&plan, staged.path(), |_| {}).unwrap();
+        let result = method
+            .render(&plan, staged.path(), &operation, |_| {})
+            .unwrap();
         let output = media::probe(&result.path).unwrap();
         assert_eq!(number(&output.format, "duration"), Some(1.28));
         let record: Value = serde_json::from_str(&result.record).unwrap();
@@ -935,7 +960,7 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
-        let partial = Partial::new(&plan, needs_encoding(&plan).unwrap()).unwrap();
+        let partial = Partial::new(&plan, needs_encoding(&plan).unwrap(), None).unwrap();
         let changes = &partial.approval.as_ref().unwrap().changes;
         assert!(changes.iter().any(|change| change.contains("small.mp4")));
         assert!(!changes.iter().any(|change| change.contains("large.mp4")));
@@ -943,7 +968,7 @@ mod tests {
         assert!(matches!(partial.parts[1].video, Track::Copy(_)));
 
         let folder = tempfile::tempdir().unwrap();
-        let result = partial.render(&plan, folder.path(), |_| {}).unwrap();
+        let result = partial.render(&plan, folder.path(), None, |_| {}).unwrap();
         let output = media::probe(&result.path).unwrap();
         assert_eq!(output.streams[0]["width"], 3840);
         assert_eq!(output.streams[0]["height"], 2160);
@@ -954,8 +979,8 @@ mod tests {
         assert_eq!(record["adopted"][1]["source"], "large.mp4");
         assert_eq!(record["excluded"][0]["ranges"][0]["end"], 0.08);
 
-        let packets = packet_tracks(&result.path, &[Some(0)], true).unwrap();
-        let source = packet_tracks(&large, &[Some(0)], true).unwrap();
+        let packets = packet_tracks(&result.path, &[Some(0)], true, None).unwrap();
+        let source = packet_tracks(&large, &[Some(0)], true, None).unwrap();
         verify_packets(&source[0], &packets[0][9..], 0.36).unwrap();
         let blue = pixel_at(&result.path, "0");
         assert!(blue[2] > 200 && blue[0] < 20);
