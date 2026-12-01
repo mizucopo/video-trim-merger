@@ -92,7 +92,7 @@ beforeEach(async () => {
   responses.clear();
   responses.set("open_folder", () => ({ root, clips, warnings: [] }));
   responses.set("preview_path", () => `${root}/first.mp4`);
-  responses.set("apply_edits", () => ({ suggestedName: "merged.mp4", duration: 4 }));
+  responses.set("apply_edits", () => 4);
   responses.set("prepare_export", () => ({ path: result.path, overwrite: false, reencode: null }));
   responses.set("export_video", () => result);
   responses.set("open_exported_video", () => undefined);
@@ -124,22 +124,18 @@ describe("save destination", () => {
 
     await beginSave();
 
-    expect(invoke).toHaveBeenCalledWith("prepare_export", { name: null });
+    expect(invoke).toHaveBeenCalledWith("prepare_export");
     await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
     expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
     expect(find<HTMLButtonElement>("#export").disabled).toBe(false);
   });
 
-  it("uses the entered name as the initial value and confirms the returned overwrite path", async () => {
-    const input = find<HTMLInputElement>("#output-name");
-    input.value = "custom.mp4";
-    input.dispatchEvent(new Event("input"));
+  it("confirms the overwrite path selected in the native save dialog", async () => {
     const path = "/selected/other.mp4";
     responses.set("prepare_export", () => ({ path, overwrite: true, reencode: null }));
 
     await beginSave();
 
-    expect(invoke).toHaveBeenCalledWith("prepare_export", { name: "custom.mp4" });
     await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
     expect(find("#confirm-message").textContent).toBe(path);
     expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());

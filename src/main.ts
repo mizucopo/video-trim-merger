@@ -3,7 +3,6 @@ import {
   addRange,
   formatTime,
   moveClip,
-  outputName,
   resizeRange,
   type Clip,
   type Exclusion,
@@ -21,7 +20,6 @@ type ScanProgress = {
   scanned: number | null;
   total: number;
 };
-type Applied = { suggestedName: string; duration: number };
 type Reencode = { reason: string; changes: string[] };
 type ExportPlan = { path: string; overwrite: boolean; reencode: Reencode | null };
 type SavedExport = {
@@ -84,7 +82,6 @@ const ui = {
   reorderHint: element("span", "reorder-hint"),
   orderEmpty: element("p", "order-empty"),
   order: element("ol", "order"),
-  outputName: element("input", "output-name"),
   applyState: element("span", "apply-state"),
   export: element("button", "export"),
   status: element("p", "status"),
@@ -122,8 +119,7 @@ let activeRange = -1;
 let draggedClip: number | null = null;
 let draggedRange: DraggedRange | null = null;
 let exclusions = new Map<number, Exclusion[]>();
-let applied: Applied | null = null;
-let customName = false;
+let appliedDuration: number | null = null;
 let busy = false;
 let folderVersion = 0;
 let previewVersion = 0;
@@ -217,9 +213,8 @@ async function run(message: string, operation: () => Promise<void>): Promise<voi
   }
 }
 
-function invalidate(updateName = false): void {
-  applied = null;
-  if (updateName && !customName) ui.outputName.value = outputName(selectedClips());
+function invalidate(): void {
+  appliedDuration = null;
   renderButtons();
 }
 
@@ -232,17 +227,17 @@ function renderButtons(): void {
     : "選択した動画をスキャン";
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
-  ui.export.disabled = busy || applied === null;
-  ui.outputName.disabled = busy;
+  ui.export.disabled = busy || appliedDuration === null;
   ui.rangeStart.disabled = busy;
   ui.rangeEnd.disabled = busy;
   ui.rangePicker.disabled = busy;
   ui.rangeReason.disabled = busy;
   ui.removeRange.disabled = busy;
   for (const checkbox of ui.clips.querySelectorAll("input")) checkbox.disabled = busy;
-  if (applied) ui.applyState.textContent = `除外適用済み · ${formatTime(applied.duration, true)}`;
+  if (appliedDuration !== null)
+    ui.applyState.textContent = `除外適用済み · ${formatTime(appliedDuration, true)}`;
   else ui.applyState.textContent = "除外未適用";
-  ui.applyState.classList.toggle("applied", applied !== null);
+  ui.applyState.classList.toggle("applied", appliedDuration !== null);
 }
 
 const thumbnailObserver = new IntersectionObserver((entries) => {
@@ -353,7 +348,7 @@ function renderLibrary(): void {
       order = check.checked ? [...order, clip.id] : order.filter((id) => id !== clip.id);
       if (!manuallyOrdered) order = [...clips.keys()].filter((id) => order.includes(id));
       if (order.length === 0) manuallyOrdered = false;
-      invalidate(true);
+      invalidate();
       renderOrder();
       if (check.checked && (activeId === null || !order.includes(activeId))) {
         selectClip(clip.id);
@@ -762,8 +757,7 @@ ui.chooseFolder.addEventListener("click", () => {
     order = [];
     manuallyOrdered = false;
     exclusions = new Map();
-    customName = false;
-    invalidate(true);
+    invalidate();
     ui.folderInfo.hidden = false;
     ui.folderName.textContent = next.root.split("/").filter(Boolean).at(-1) ?? next.root;
     ui.folderName.title = next.root;
@@ -874,18 +868,13 @@ for (const [input, edge] of [
 ui.apply.addEventListener("click", () => {
   void run("除外区間を確認しています…", async () => {
     invalidate();
-    const next = await invoke<Applied>("apply_edits", {
+    appliedDuration = await invoke<number>("apply_edits", {
       clips: order.map((id) => ({ id, exclusions: rangesFor(id) })),
     });
-    applied = next;
-    if (!customName) ui.outputName.value = next.suggestedName;
     status();
   });
 });
 
-ui.outputName.addEventListener("input", () => {
-  customName = true;
-});
 function fillList(list: HTMLUListElement, items: string[]): void {
   list.replaceChildren();
   for (const item of items) {
@@ -975,7 +964,7 @@ function removeMovedClips(ids: number[]): void {
   }
   order = order.filter((id) => !moved.has(id));
   if (!order.length) manuallyOrdered = false;
-  invalidate(true);
+  invalidate();
   renderLibrary();
   renderOrder();
   if (activeId !== null && moved.has(activeId)) {
@@ -1086,11 +1075,9 @@ async function showExportResult(result: SavedExport): Promise<void> {
 }
 
 ui.export.addEventListener("click", () => {
-  if (!applied) return;
+  if (appliedDuration === null) return;
   void run("保存先を選択してください。", async () => {
-    const plan = await invoke<ExportPlan | null>("prepare_export", {
-      name: customName ? ui.outputName.value : null,
-    });
+    const plan = await invoke<ExportPlan | null>("prepare_export");
     if (!plan) {
       status("書き出しを取り消しました。");
       return;

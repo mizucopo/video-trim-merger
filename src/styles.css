@@ -532,18 +532,8 @@ video {
   border-top: 1px solid var(--edge);
   background: #1c2025;
 }
-.output-name {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
-}
-.output-name input {
-  min-width: 3rem;
-  width: clamp(120px, 30vw, 310px);
-}
 .apply-state {
+  margin-inline-start: auto;
   color: var(--muted);
   background: #30363e;
   border-radius: 5px;
@@ -666,9 +656,6 @@ pre {
   }
   .folder-info {
     flex: 1 1 100%;
-  }
-  .output-name {
-    flex-basis: 100%;
   }
   .ruler span:nth-child(even) {
     display: none;

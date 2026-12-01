@@ -262,15 +262,8 @@ fn allow_asset(app: &AppHandle, path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Applied {
-    suggested_name: String,
-    duration: f64,
-}
-
 #[tauri::command]
-async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<Applied, String> {
+async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<f64, String> {
     task(app, move |_, state| {
         state.plan = None;
         state.pending = None;
@@ -280,12 +273,9 @@ async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<Applied, S
             .as_ref()
             .ok_or("入力フォルダを選択してください。")?;
         let plan = Plan::new(&source.clips, clips, &source.warnings)?;
-        let response = Applied {
-            suggested_name: suggested_name(&source.root, plan.date.as_deref())?,
-            duration: plan.duration,
-        };
+        let duration = plan.duration;
         state.plan = Some(plan);
-        Ok(response)
+        Ok(duration)
     })
     .await
 }
@@ -301,7 +291,6 @@ struct Assessment {
 async fn prepare_export(
     app: AppHandle,
     window: WebviewWindow,
-    name: Option<String>,
 ) -> Result<Option<Assessment>, String> {
     task(app, move |app, state| {
         state.pending = None;
@@ -312,10 +301,7 @@ async fn prepare_export(
             .ok_or("入力フォルダを選択してください。")?;
         let plan = state.plan.as_ref().ok_or("先に除外を適用してください。")?;
         let root = directory(&source.root)?;
-        let name = match name {
-            Some(name) => name,
-            None => suggested_name(&root, plan.date.as_deref())?,
-        };
+        let name = suggested_name(&root, plan.date.as_deref())?;
         let Some(picked) = app
             .dialog()
             .file()
