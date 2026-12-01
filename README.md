@@ -1,20 +1,35 @@
 # Video Trim Merger
 
-選んだ動画の不要区間をカットし、1本に結合する macOS 向けデスクトップ GUI です。
+選んだ動画の不要区間をカットし、1本に結合する Windows・macOS 向けデスクトップ GUI です。
 
 ## ダウンロードと起動
 
-Apple Silicon（M シリーズ）の Mac 向けに配布しています。
+[GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases) の **Assets** から、お使いの環境に合う ZIP を取得してください。古いリリースには macOS 版のみのものがあります。
 
-1. [GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases) の **Assets** から `video-trim-merger-<version>-macos-arm64.zip` をダウンロードします。
-2. 動画の読み込みと書き出しに必要な FFmpeg を Homebrew でインストールします。`brew install ffmpeg` で `ffprobe` と H.264 エンコーダー（`libx264`）も利用できます。
-3. ZIP を展開し、`Video Trim Merger.app` を開きます。
+| 対象                              | ZIP                                             |
+| --------------------------------- | ----------------------------------------------- |
+| Windows x64                       | `video-trim-merger-<version>-windows-x64.zip`   |
+| Windows ARM64                     | `video-trim-merger-<version>-windows-arm64.zip` |
+| Apple Silicon（M シリーズ）の Mac | `video-trim-merger-<version>-macos-arm64.zip`   |
+
+### Windows
+
+1. [FFmpeg Builds の Releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/latest) から、x64 なら `win64-gpl`、ARM64 なら `winarm64-gpl` の ZIP を選んで展開します。GPL ビルドには動画の再エンコードに使う H.264 エンコーダー（`libx264`）が含まれます。
+2. `ffmpeg.exe` と `ffprobe.exe` のある `bin` フォルダを、Windows の環境変数設定でユーザーの `Path` に追加します。新しく開いた PowerShell で `ffmpeg -version` と `ffprobe -version` が実行できることを確認します。
+3. アプリの ZIP を展開し、`video-trim-merger.exe` を開きます。WebView2 Runtime が入っていない場合は、[Microsoft の配布ページ](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/#download)から Evergreen Runtime をインストールします。
+
+動画の読み込みと保存には NTFS のフォルダを使用してください。
+
+### macOS
+
+1. 動画の読み込みと書き出しに必要な FFmpeg を Homebrew でインストールします。`brew install ffmpeg` で `ffprobe` と H.264 エンコーダー（`libx264`）も利用できます。
+2. ZIP を展開し、`Video Trim Merger.app` を開きます。
 
 配布版はアドホック署名で、Apple の公証を受けていません。macOS が初回起動を止めた場合は、上記の Releases から取得したことを確認し、システム設定の「プライバシーとセキュリティ」で「このまま開く」を選びます。[Apple の起動手順](https://support.apple.com/ja-jp/102445)
 
 ## ソースから起動
 
-Node.js 24、Rust stable、Xcode Command Line Tools、FFmpeg（`ffprobe` と `libx264` を含む）が必要です。
+macOS では Node.js 24、Rust stable、Xcode Command Line Tools、FFmpeg（`ffprobe` と `libx264` を含む）が必要です。
 
 ```sh
 brew install ffmpeg
@@ -42,7 +57,7 @@ npm run tauri -- icon src-tauri/icons/app-icon.svg --output "$icon_dir" &&
 3. **結合順**をドラッグで変更し、**除外を適用**を押します。除外がない場合も適用を押してください。設定を編集すると再適用が必要です。
 4. **名前を付けて保存**を押し、OS 標準の保存ダイアログでフォルダとファイル名を指定します。最初に開くのは、動画の検索に選んだフォルダです。初期名にはチェックした素材の最も早い撮影日を使い、撮影日がすべて不明なら `merged.mp4` を提案します。同名があるときは空き番号を付けます。
 5. パケットと時刻を検証できる範囲は無劣化でコピーします。正確な切断や形式差により再エンコードする場合は、理由と変換設定を確認して承認します。検証が完了した MP4 に、採用・除外・未処理区間の編集記録を保存します。書き出し完了画面でも確認できます。
-6. 書き出し完了画面で **動画を確認する** を押すと、保存した MP4 を既定のプレイヤーで開けます。既定の選択は **元動画を残す** です。**ゴミ箱に移す** を選ぶと、表示された元動画だけを macOS のゴミ箱へ移します。移せなかった場合はファイル名と理由を表示します。
+6. macOS の書き出し完了画面では、**動画を確認する** で保存した MP4 を既定のプレイヤーで開けます。既定の選択は **元動画を残す** です。**ゴミ箱に移す** を選ぶと、表示された元動画だけをゴミ箱へ移します。移せなかった場合はファイル名と理由を表示します。Windows では、書き出し完了画面に表示された保存先から MP4 を開けます。
 
 上書きできるのは、本アプリの編集記録で書き出しを確認できる未選択のファイルです。原本と同じファイルを指す保存先も検査します。書き出し中に同名ファイルができた場合は保存を中止します。上書きの最中に保存先が外部から変更され、元の名前へ戻せない場合は待避したファイルの場所をエラーに表示します。上書き処理中にアプリが終了した場合も、保存先の `.video-trim-*` フォルダにある `previous.mp4` から復元できます。
 

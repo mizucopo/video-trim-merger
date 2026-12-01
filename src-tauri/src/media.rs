@@ -18,20 +18,82 @@ const SAMPLE_BYTES: usize = 64 * 36;
 const SCAN_PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
 pub(crate) const STAGING_PREFIX: &str = ".video-trim-";
 
-pub(crate) fn directory_identity(path: &Path) -> Result<(u64, u64), String> {
+pub(crate) type FileKey = (u64, u128);
+
+#[cfg(unix)]
+pub(crate) fn directory_identity(path: &Path) -> Result<FileKey, String> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_dir() {
         return Err("フォルダを利用できません。".into());
     }
-    Ok((metadata.dev(), metadata.ino()))
+    Ok((metadata.dev(), metadata.ino().into()))
+}
+
+#[cfg(windows)]
+pub(crate) fn directory_identity(path: &Path) -> Result<FileKey, String> {
+    let (metadata, key, _) = windows_file_info(path).map_err(|error| error.to_string())?;
+    if !metadata.is_dir() {
+        return Err("フォルダを利用できません。".into());
+    }
+    Ok(key)
+}
+
+#[cfg(windows)]
+fn windows_file_info(path: &Path) -> io::Result<(fs::Metadata, FileKey, i64)> {
+    use std::mem::size_of;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_128, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let handle = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = handle.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("リンク先のファイルは選べません。"));
+    }
+    let mut id = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: FILE_ID_128 {
+            Identifier: [0; 16],
+        },
+    };
+    let mut basic = FILE_BASIC_INFO::default();
+    // Query the ID and change time from the same handle as the metadata.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        ) != 0
+            && GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut basic).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+    };
+    if !ok {
+        return Err(io::Error::last_os_error());
+    }
+    let key = (
+        id.VolumeSerialNumber,
+        u128::from_le_bytes(id.FileId.Identifier),
+    );
+    Ok((metadata, key, basic.ChangeTime))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileIdentity {
-    device: u64,
-    inode: u64,
+    key: FileKey,
     size: u64,
     modified: SystemTime,
     created: Option<SystemTime>,
@@ -48,8 +110,7 @@ impl FileIdentity {
             return Err(io::Error::other("通常のファイルを確認できません。"));
         }
         Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            key: (metadata.dev(), metadata.ino().into()),
             size: metadata.len(),
             modified: metadata.modified()?,
             created: metadata.created().ok(),
@@ -57,12 +118,19 @@ impl FileIdentity {
         })
     }
 
-    #[cfg(not(unix))]
-    pub(crate) fn read(_path: &Path) -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "この環境ではファイルの同一性を確認できません。",
-        ))
+    #[cfg(windows)]
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        let (metadata, key, changed) = windows_file_info(path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("通常のファイルを確認できません。"));
+        }
+        Ok(Self {
+            key,
+            size: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+            changed: (changed, 0),
+        })
     }
 
     pub(crate) fn verify(&self, path: &Path) -> io::Result<()> {
@@ -76,8 +144,8 @@ impl FileIdentity {
         self.file_key() == other.file_key()
     }
 
-    pub(crate) fn file_key(&self) -> (u64, u64) {
-        (self.device, self.inode)
+    pub(crate) fn file_key(&self) -> FileKey {
+        self.key
     }
 
     // A rename can update ctime without changing the inode or the data.
@@ -116,7 +184,7 @@ pub(crate) struct Clip {
     #[serde(skip)]
     pub(crate) identity: FileIdentity,
     #[serde(skip)]
-    pub(crate) folder_identity: (u64, u64),
+    pub(crate) folder_identity: FileKey,
     #[serde(skip)]
     pub(crate) probe: Probe,
     #[serde(skip)]
@@ -278,27 +346,47 @@ fn best_stream(streams: &[Value], kind: &str) -> Option<usize> {
         .map(|(position, _, _)| position)
 }
 
-fn executable(name: &str) -> Command {
+fn executable(name: &str) -> Result<Command, String> {
+    #[cfg(unix)]
     let executable = ["/opt/homebrew/bin", "/usr/local/bin"]
         .into_iter()
         .map(|directory| Path::new(directory).join(name))
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(name));
+    #[cfg(windows)]
+    let executable = {
+        let filename = format!("{name}.exe");
+        std::env::var_os("PATH")
+            .as_deref()
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(&filename))
+            .find(|path| path.is_file())
+            .ok_or_else(|| tool_error(name, &io::Error::from(io::ErrorKind::NotFound)))?
+    };
     let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command.stdin(Stdio::null());
-    command
+    Ok(command)
 }
 
-pub(crate) fn ffmpeg() -> Command {
+pub(crate) fn ffmpeg() -> Result<Command, String> {
     executable("ffmpeg")
 }
 
-pub(crate) fn ffprobe() -> Command {
+pub(crate) fn ffprobe() -> Result<Command, String> {
     executable("ffprobe")
 }
 
 pub(crate) fn check_tools() -> Result<(), String> {
-    for mut command in [ffprobe(), ffmpeg()] {
+    for mut command in [ffprobe()?, ffmpeg()?] {
         run(command.arg("-version"))?;
     }
     Ok(())
@@ -315,9 +403,12 @@ pub(crate) fn input_options(command: &mut Command) -> &mut Command {
 }
 
 pub(crate) fn tool_error(tool: &str, error: &io::Error) -> String {
-    format!(
-        "{tool} を起動できません。Homebrew で brew install ffmpeg を実行してください。({error})"
-    )
+    let setup = if cfg!(target_os = "macos") {
+        "Homebrew で brew install ffmpeg を実行してください。"
+    } else {
+        "FFmpeg と ffprobe をインストールし、PATH に追加してください。"
+    };
+    format!("{tool} を起動できません。{setup}({error})")
 }
 
 pub(crate) fn command_error(tool: &str, output: &[u8]) -> String {
@@ -331,24 +422,20 @@ pub(crate) fn command_error(tool: &str, output: &[u8]) -> String {
 }
 
 pub(crate) fn run(command: &mut Command) -> Result<Vec<u8>, String> {
-    let tool = command
-        .get_program()
-        .to_string_lossy()
-        .rsplit('/')
-        .next()
-        .unwrap_or("FFmpeg")
-        .to_owned();
-    let output = command
-        .output()
-        .map_err(|error| tool_error(&tool, &error))?;
+    let result = command.output();
+    let tool = Path::new(command.get_program())
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("FFmpeg");
+    let output = result.map_err(|error| tool_error(tool, &error))?;
     if !output.status.success() {
-        return Err(command_error(&tool, &output.stderr));
+        return Err(command_error(tool, &output.stderr));
     }
     Ok(output.stdout)
 }
 
 pub(crate) fn probe(path: &Path) -> Result<Probe, String> {
-    let output = run(input_options(ffprobe().args(["-v", "error"]))
+    let output = run(input_options(ffprobe()?.args(["-v", "error"]))
         .args([
             "-show_format",
             "-show_streams",
@@ -510,12 +597,15 @@ fn clip(root: &Path, path: PathBuf, id: usize) -> Result<(Clip, Option<NaiveDate
         .and_then(|name| name.to_str())
         .ok_or("ファイル名を表示できません。")?
         .to_owned();
-    let relative_path = path
+    let relative = path
         .strip_prefix(root)
         .ok()
         .and_then(Path::to_str)
-        .ok_or("ファイルの場所を表示できません。")?
-        .to_owned();
+        .ok_or("ファイルの場所を表示できません。")?;
+    #[cfg(windows)]
+    let relative_path = relative.replace('\\', "/");
+    #[cfg(not(windows))]
+    let relative_path = relative.to_owned();
     let identity = FileIdentity::read(&path).map_err(|error| error.to_string())?;
     let folder_identity = directory_identity(path.parent().ok_or("フォルダがありません。")?)?;
     let probe = probe(&path)?;
@@ -747,7 +837,7 @@ pub(crate) fn scan_caps(
     mut on_progress: impl FnMut(f64),
 ) -> Result<Vec<Span>, String> {
     clip.verify()?;
-    let mut child = input_options(ffmpeg().args(["-v", "error", "-nostdin", "-xerror"]))
+    let mut child = input_options(ffmpeg()?.args(["-v", "error", "-nostdin", "-xerror"]))
         .arg("-i")
         .arg(&clip.path)
         .args([
@@ -834,7 +924,7 @@ pub(crate) fn thumbnail(clip: &Clip, time: f64, destination: &Path) -> Result<()
         - number(&clip.probe.format, "start_time").unwrap_or(0.0))
     .max(0.0);
     run(
-        input_options(ffmpeg().args(["-v", "error", "-nostdin", "-xerror", "-n"]))
+        input_options(ffmpeg()?.args(["-v", "error", "-nostdin", "-xerror", "-n"]))
             .args(["-ss", &format!("{seek:.6}"), "-i"])
             .arg(&clip.path)
             .args([
@@ -860,7 +950,7 @@ pub(crate) fn thumbnail(clip: &Clip, time: f64, destination: &Path) -> Result<()
 
 pub(crate) fn preview(clip: &Clip, destination: &Path) -> Result<(), String> {
     clip.verify()?;
-    let mut command = ffmpeg();
+    let mut command = ffmpeg()?;
     input_options(command.args(["-v", "error", "-nostdin", "-xerror", "-n"]))
         .arg("-i")
         .arg(&clip.path)
@@ -988,6 +1078,7 @@ mod tests {
         for duration in [600, 5] {
             let path = directory.path().join(format!("{duration}s.mp4"));
             run(ffmpeg()
+                .unwrap()
                 .args([
                     "-v",
                     "error",

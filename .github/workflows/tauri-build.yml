@@ -117,7 +117,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.release_tag }}
-          RELEASE_ASSET_NAMES: "${{ steps.metadata.outputs.zip_prefix }}-macos-arm64.zip"
+          RELEASE_ASSET_NAMES: "${{ steps.metadata.outputs.zip_prefix }}-windows-x64.zip|${{ steps.metadata.outputs.zip_prefix }}-windows-arm64.zip|${{ steps.metadata.outputs.zip_prefix }}-macos-arm64.zip"
           INSPECT_DRAFT_RELEASES: "true"
         run: |
           set -euo pipefail
@@ -354,6 +354,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - platform: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
           - platform: macos-arm64
             runner: macos-latest
             target: aarch64-apple-darwin
@@ -538,11 +544,11 @@ jobs:
         run: |
           set -euo pipefail
           artifact_dir="$RUNNER_TEMP/release-assets"
-          if [ "$(find "$artifact_dir" -maxdepth 1 -type f | wc -l)" -ne 1 ]; then
+          if [ "$(find "$artifact_dir" -maxdepth 1 -type f | wc -l)" -ne 3 ]; then
             echo "::error::Unexpected number of distribution ZIPs."
             exit 1
           fi
-          for platform in macos-arm64; do
+          for platform in windows-x64 windows-arm64 macos-arm64; do
             zip_path="$artifact_dir/$ZIP_PREFIX-$platform.zip"
             if [ ! -s "$zip_path" ]; then
               echo "::error::Missing distribution ZIP: $zip_path"
@@ -559,7 +565,7 @@ jobs:
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           INSPECT_DRAFT_RELEASES: "true"
         run: |
-          RELEASE_ASSET_NAMES="$ZIP_PREFIX-macos-arm64.zip"
+          RELEASE_ASSET_NAMES="$ZIP_PREFIX-windows-x64.zip|$ZIP_PREFIX-windows-arm64.zip|$ZIP_PREFIX-macos-arm64.zip"
           inspect_release_state() {
             set -euo pipefail
 
@@ -732,15 +738,6 @@ jobs:
                    (.size | type == "number" and . > 0))))' \
               "$RELEASE_RESPONSE" > /dev/null
           }
-          reject_unselected_distribution_assets() {
-            local unselected_names="$ZIP_PREFIX-windows-x64.zip|$ZIP_PREFIX-windows-arm64.zip"
-            if ! jq -e --arg names "$unselected_names" \
-              '.assets as $assets | all($names | split("|")[]; . as $name | all($assets[]; .name != $name))' \
-              "$RELEASE_RESPONSE" > /dev/null; then
-              echo "::error::Draft GitHub Release contains a ZIP for an unselected Tauri target."
-              exit 1
-            fi
-          }
           inspect_release_state
 
           if [ "$release_exists" != "true" ]; then
@@ -772,9 +769,8 @@ jobs:
             exit 0
           fi
 
-          reject_unselected_distribution_assets
           artifact_dir="$RUNNER_TEMP/release-assets"
-          for platform in macos-arm64; do
+          for platform in windows-x64 windows-arm64 macos-arm64; do
             asset_name="$ZIP_PREFIX-$platform.zip"
             if [ "$(jq -r --arg name "$asset_name" \
               'any(.assets[]; .name == $name and .state == "uploaded" and
@@ -797,7 +793,6 @@ jobs:
           done
 
           gh api "/repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RELEASE_RESPONSE"
-          reject_unselected_distribution_assets
           if ! verify_release_assets true; then
             echo "::error::Draft GitHub Release $TAG is not ready for publication."
             exit 1

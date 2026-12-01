@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::edit::Plan;
-use crate::media::{self, Clip, FileIdentity, directory_identity};
+use crate::media::{self, Clip, FileIdentity, FileKey, directory_identity};
 
 pub(crate) fn directory(path: &Path) -> Result<PathBuf, String> {
     let path = path.canonicalize().map_err(|error| error.to_string())?;
@@ -34,7 +34,7 @@ pub(crate) fn suggested_name(directory: &Path, date: Option<&str>) -> Result<Str
 
 pub(crate) struct Destination {
     pub(crate) path: PathBuf,
-    folder_identity: (u64, u64),
+    folder_identity: FileKey,
     existing: Option<FileIdentity>,
 }
 
@@ -109,7 +109,9 @@ impl Destination {
     }
 
     pub(crate) fn install(&self, staged: &Path, staging: TempDir) -> Result<(), String> {
-        fs::File::open(staged)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(staged)
             .and_then(|file| file.sync_all())
             .map_err(|error| format!("書き出しを同期できません: {error}"))?;
         self.check()?;
@@ -174,7 +176,27 @@ fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let from = wide(from);
+    let to = wide(to);
+    // With no flags, the same-volume move fails if the destination already exists.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     // Both paths are on the same volume. The staging directory owns cleanup.
     fs::hard_link(from, to)
@@ -185,10 +207,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suggests_first_available_name_and_counts_symlinks() {
+    fn suggests_first_available_name() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("2026-11-19.mp4"), b"existing").unwrap();
-        std::os::unix::fs::symlink("missing", dir.path().join("2026-11-19(1).mp4")).unwrap();
+        fs::write(dir.path().join("2026-11-19(1).mp4"), b"existing").unwrap();
         fs::write(dir.path().join("2026-11-19(3).mp4"), b"existing").unwrap();
         assert_eq!(
             suggested_name(dir.path(), Some("2026-11-19")).unwrap(),
@@ -196,6 +218,14 @@ mod tests {
         );
         assert_eq!(suggested_name(dir.path(), None).unwrap(), "merged.mp4");
         fs::write(dir.path().join("merged.mp4"), b"existing").unwrap();
+        assert_eq!(suggested_name(dir.path(), None).unwrap(), "merged(1).mp4");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn treats_a_dangling_symlink_as_an_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("missing", dir.path().join("merged.mp4")).unwrap();
         assert_eq!(suggested_name(dir.path(), None).unwrap(), "merged(1).mp4");
     }
 

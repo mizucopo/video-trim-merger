@@ -47,6 +47,7 @@ it("keeps viewing and editing independent on a long clip and previews each adjus
       case "open_folder":
         return {
           root: "/fixtures",
+          name: "fixtures",
           warnings: [],
           clips: [
             {

@@ -66,6 +66,7 @@ async fn task<T: Send + 'static>(
 #[derive(Serialize)]
 struct Folder {
     root: PathBuf,
+    name: String,
     clips: Vec<Clip>,
     warnings: Vec<String>,
 }
@@ -89,6 +90,11 @@ async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
             .tempdir()
             .map_err(|error| error.to_string())?;
         let response = Folder {
+            name: root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
             root: root.clone(),
             clips: clips.clone(),
             warnings: warnings.clone(),
@@ -350,6 +356,8 @@ enum ExportResult {
         path: PathBuf,
         record: String,
         sources: Vec<String>,
+        #[serde(rename = "postExportActions")]
+        post_export_actions: bool,
     },
 }
 
@@ -412,6 +420,7 @@ async fn export_video(
             path: saved.path.clone(),
             record: rendered.record,
             sources: saved.source_names(),
+            post_export_actions: cfg!(target_os = "macos"),
         };
         state.saved = Some(saved);
         Ok(result)

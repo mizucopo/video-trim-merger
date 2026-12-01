@@ -1,6 +1,5 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -380,6 +379,23 @@ pub(crate) enum Progress {
     Save,
 }
 
+#[cfg(unix)]
+fn concat_source(path: &Path, folder: &Path, index: usize) -> Result<String, String> {
+    let relative = format!("source-{index}");
+    std::os::unix::fs::symlink(path, folder.join(&relative)).map_err(|error| error.to_string())?;
+    Ok(relative)
+}
+
+#[cfg(windows)]
+fn concat_source(path: &Path, _folder: &Path, _index: usize) -> Result<String, String> {
+    let path = path.to_str().ok_or("動画の場所を読み取れません。")?;
+    if path.contains(['\r', '\n', '\0']) {
+        return Err("結合に使えない文字が動画の場所に含まれています。".into());
+    }
+    // file: keeps the absolute Windows path independent of the manifest directory.
+    Ok(format!("'file:{}'", path.replace('\'', "'\\''")))
+}
+
 pub(crate) fn copy(
     plan: &Plan,
     folder: &Path,
@@ -411,9 +427,8 @@ pub(crate) fn copy(
         let streams = packets(&clip.path, Some(clip), true)?;
         for &span in &edit.kept {
             let index = entries.len();
-            let relative = format!("source-{index}");
-            symlink(&clip.path, folder.join(&relative)).map_err(|error| error.to_string())?;
-            list.push_str(&format!("file {relative}\nduration {:.6}\n", span.length()));
+            let source = concat_source(&clip.path, folder, index)?;
+            list.push_str(&format!("file {source}\nduration {:.6}\n", span.length()));
             let abs_start = clip.video_start() + span.start;
             let abs_end = clip.video_start() + span.end;
             // ffconcat in/outpoints are in the source's original timestamp domain.
@@ -495,7 +510,7 @@ pub(crate) fn copy(
     let record = plan.record("streamCopy", &entries, &[])?;
     let bindings = folder.join("sources.ffconcat");
     fs::write(&bindings, list).map_err(|error| error.to_string())?;
-    let mut command = output_command();
+    let mut command = output_command()?;
     let direct = entries.len() == 1
         && whole(
             plan.adopted_edits().next().unwrap(),
@@ -506,7 +521,7 @@ pub(crate) fn copy(
             .arg("-i")
             .arg(&first.path);
     } else {
-        concat_input(&mut command, &bindings);
+        concat_input(&mut command, &bindings, !cfg!(windows));
     }
     let path = finish(
         command,
@@ -631,8 +646,8 @@ pub(crate) fn encode(
     let record = plan.record("reencode", &entries, &settings.approval.changes)?;
     let bindings = folder.join("encoded.ffconcat");
     fs::write(&bindings, list).map_err(|error| error.to_string())?;
-    let mut command = output_command();
-    concat_input(&mut command, &bindings);
+    let mut command = output_command()?;
+    concat_input(&mut command, &bindings, true);
     let path = finish(
         command,
         folder,
@@ -708,7 +723,7 @@ fn encode_part(
             ));
         }
     }
-    let mut command = output_command();
+    let mut command = output_command()?;
     command.args(["-copyts"]);
     if span.start >= 3.0 && abs_start >= 3.0 {
         command.args([
@@ -764,10 +779,10 @@ fn encode_part(
     Ok(())
 }
 
-fn output_command() -> Command {
-    let mut command = media::ffmpeg();
+fn output_command() -> Result<Command, String> {
+    let mut command = media::ffmpeg()?;
     command.args(["-v", "error", "-xerror", "-nostdin", "-n"]);
-    command
+    Ok(command)
 }
 
 fn run_with_progress(command: &mut Command, progress: impl FnMut(f64)) -> Result<(), String> {
@@ -815,20 +830,22 @@ fn read_progress(reader: impl BufRead, mut progress: impl FnMut(f64)) -> io::Res
     Ok(())
 }
 
-fn concat_input(command: &mut Command, list: &Path) {
+fn concat_input(command: &mut Command, list: &Path, safe: bool) {
+    // Resolve generated relative paths without interpreting the staging directory as a URL.
     command
+        .current_dir(list.parent().expect("concat list has a directory"))
         .args([
             "-protocol_whitelist",
             "file",
             "-f",
             "concat",
             "-safe",
-            "1",
+            if safe { "1" } else { "0" },
             "-auto_convert",
             "0",
             "-i",
         ])
-        .arg(list);
+        .arg(list.file_name().expect("concat list has a filename"));
 }
 
 fn finish(
@@ -903,7 +920,7 @@ impl Packet {
 }
 
 fn packets(path: &Path, clip: Option<&Clip>, hash: bool) -> Result<[Vec<Packet>; 2], String> {
-    let mut command = media::ffprobe();
+    let mut command = media::ffprobe()?;
     media::input_options(command.args(["-v", "error"]));
     command.args([
         "-show_packets",
@@ -1014,7 +1031,7 @@ fn verify_output(
     {
         return Err("書き出しの長さ・音声同期・編集記録を確認できません。".into());
     }
-    let mut decode = media::ffmpeg();
+    let mut decode = media::ffmpeg()?;
     media::input_options(decode.args(["-v", "error", "-xerror", "-nostdin"]));
     decode
         .arg("-i")
@@ -1082,6 +1099,7 @@ mod tests {
     fn fixture(path: &Path, video_filter: &str, size: &str, date: &str) {
         media::run(
             output_command()
+                .unwrap()
                 .args([
                     "-f",
                     "lavfi",
@@ -1118,7 +1136,7 @@ mod tests {
 
         let input = tempfile::tempdir().unwrap();
         let root = input.path().canonicalize().unwrap();
-        let first = root.join("first.mp4");
+        let first = root.join("1本目's 動画.mp4");
         let subfolder = root.join("subfolder");
         fs::create_dir(&subfolder).unwrap();
         let second = subfolder.join("second.mp4");
@@ -1134,16 +1152,23 @@ mod tests {
             { "id": excluded.id, "exclusions": [
                 { "start": 0.0, "end": excluded.duration, "kind": "manual" }
             ] },
-            { "id": find("first.mp4").id, "exclusions": [] },
+            { "id": find("1本目's 動画.mp4").id, "exclusions": [] },
         ]))
         .unwrap();
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
-        let stage = tempfile::tempdir_in(&root).unwrap();
-        let destination = Destination::new(&root, "saved.mp4", &clips, &plan).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let output_folder = output.path().join("保存先 #1");
+        fs::create_dir(&output_folder).unwrap();
+        let output_folder = output_folder.canonicalize().unwrap();
+        let stage = tempfile::tempdir_in(&output_folder).unwrap();
+        let destination = Destination::new(&output_folder, "saved.mp4", &clips, &plan).unwrap();
         let rendered = copy(&plan, stage.path(), |_| {}).unwrap();
         let saved = SavedExport::install(destination, &rendered.path, stage, &plan).unwrap();
-        assert_eq!(saved.source_names(), ["subfolder/second.mp4", "first.mp4"]);
-        assert_eq!(saved.path, root.join("saved.mp4"));
+        assert_eq!(
+            saved.source_names(),
+            ["subfolder/second.mp4", "1本目's 動画.mp4"]
+        );
+        assert_eq!(saved.path, output_folder.join("saved.mp4"));
         let saved_probe = media::probe(&saved.path).unwrap();
         assert!(crate::destination::edit_record(&saved_probe.format).is_some());
         assert!(clips.iter().all(|clip| clip.verify().is_ok()));
@@ -1212,6 +1237,7 @@ mod tests {
         let path = dir.path().join("source.mp4");
         media::run(
             output_command()
+                .unwrap()
                 .args([
                     "-f",
                     "lavfi",
@@ -1274,6 +1300,7 @@ mod tests {
         let base = encode_dir.path().join("base.mp4");
         media::run(
             output_command()
+                .unwrap()
                 .args([
                     "-f",
                     "lavfi",
@@ -1296,6 +1323,7 @@ mod tests {
         let rotated = dir.path().join("rotated.mp4");
         media::run(
             output_command()
+                .unwrap()
                 .args(["-display_rotation", "90", "-i"])
                 .arg(&base)
                 .args(["-c", "copy", "-tag:v", "hvc1", "-f", "mp4"])
@@ -1324,6 +1352,7 @@ mod tests {
         let source = input.path().join("red.mp4");
         media::run(
             output_command()
+                .unwrap()
                 .args([
                     "-f",
                     "lavfi",
@@ -1346,7 +1375,7 @@ mod tests {
         let settings = Encode::new(&plan, "変換テスト".into()).unwrap();
         let stage = tempfile::tempdir().unwrap();
         let output = encode(&plan, stage.path(), &settings, |_| {}).unwrap();
-        let pixels = media::run(output_command().arg("-i").arg(output.path).args([
+        let pixels = media::run(output_command().unwrap().arg("-i").arg(output.path).args([
             "-frames:v",
             "1",
             "-f",
