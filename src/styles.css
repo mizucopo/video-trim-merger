@@ -137,6 +137,8 @@ input[type="range"] {
   overflow-wrap: anywhere;
 }
 #folder-path {
+  max-height: 25vh;
+  overflow-y: auto;
   white-space: pre-wrap;
 }
 #preview-name,

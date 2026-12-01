@@ -854,6 +854,7 @@ ui.chooseFolder.addEventListener("click", () => {
     ui.folderPath.textContent = next.root;
     ui.folderGuide.hidden = true;
     ui.folderInfo.hidden = false;
+    ui.folderPath.scrollTop = 0;
     renderLibrary();
     renderOrder();
     selectClip(next.clips[0]?.id ?? null, true);
