@@ -1,6 +1,6 @@
 [package]
 name = "video-trim-merger"
-version = "0.2.0"
+version = "0.2.1"
 description = "選んだ動画の不要区間をカットし、1本に結合するデスクトップGUI"
 authors = ["\u307f\u305a"]
 edition = "2024"
@@ -10,11 +10,11 @@ name = "video_trim_merger_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
-tauri = { version = "~2.12.7", features = ["protocol-asset"] }
-tauri-plugin-dialog = "2.8.4"
+tauri = { version = "~2.13.0", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2.9.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

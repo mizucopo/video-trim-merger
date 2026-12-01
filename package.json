@@ -1,6 +1,6 @@
 {
   "name": "video-trim-merger",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "選んだ動画の不要区間をカットし、1本に結合するデスクトップGUI",
   "private": true,
   "type": "module",
@@ -23,10 +23,10 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@tauri-apps/api": "~2.12.5"
+    "@tauri-apps/api": "~2.13.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.11.4",
+    "@tauri-apps/cli": "^2.13.0",
     "@types/node": "^24.19.4",
     "oxlint": "^1.95.0",
     "oxlint-tsgolint": "^7.0.2006",
