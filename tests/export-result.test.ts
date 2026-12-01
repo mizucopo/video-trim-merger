@@ -136,6 +136,77 @@ describe("saving with exclusion edits", () => {
     expect(commands).not.toContain("export_video");
   }
 
+  function expectSingleSaveBlocked(): void {
+    expect(find<HTMLButtonElement>("#export").disabled).toBe(true);
+    const hint = find("#export-hint");
+    expect(hint.hidden).toBe(false);
+    expect(hint.textContent?.trim()).toBe("動画を1本だけ保存するには、除外区間を設定してください");
+  }
+
+  it("allows scanning one clip and only saves when a detected range is applied", async () => {
+    click(".clip-row:nth-child(2) input");
+    expectSingleSaveBlocked();
+
+    let ranges: { start: number; end: number }[] = [];
+    responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges }] }));
+    const scan = async (): Promise<void> => {
+      const button = find<HTMLButtonElement>("#scan-caps");
+      expect(button.disabled).toBe(false);
+      button.click();
+      await vi.waitFor(() => expect(button.disabled).toBe(false));
+    };
+    await scan();
+    expect(find("#progress-label").textContent).toBe("0件のキャップ候補を検出しました。");
+    expectSingleSaveBlocked();
+
+    ranges = [{ start: 0, end: 1 }];
+    await scan();
+    expect(find("#export-hint").hidden).toBe(true);
+    expectApplyGuidance();
+
+    responses.set("apply_edits", () => 1);
+    responses.set("prepare_export", () => null);
+    await beginSave();
+    await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
+    expect(invoke).toHaveBeenCalledWith("prepare_export", {
+      clips: [{ id: 0, exclusions: [{ start: 0, end: 1, kind: "cap" }] }],
+    });
+
+    ranges = [];
+    await scan();
+    expectSingleSaveBlocked();
+  });
+
+  it("requires a remaining segment and blocks a single clip after deleting its last manual range", async () => {
+    click(".clip-row:nth-child(2) input");
+    click("#add-range");
+    expectApplyGuidance();
+    responses.set("apply_edits", () => {
+      throw new Error("採用する区間がありません。除外範囲を見直してください。");
+    });
+    click("#apply-edits");
+    await vi.waitFor(() =>
+      expect(find("#status").textContent).toContain("採用する区間がありません"),
+    );
+    expectApplyGuidance();
+
+    const end = find<HTMLInputElement>("#range-end");
+    end.valueAsNumber = 1;
+    end.dispatchEvent(new Event("change"));
+    responses.set("apply_edits", () => 1);
+    responses.set("prepare_export", () => null);
+    await beginSave();
+    await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
+    expect(invoke).toHaveBeenCalledWith("prepare_export", {
+      clips: [{ id: 0, exclusions: [{ start: 0, end: 1, kind: "manual" }] }],
+    });
+
+    click("#remove-range");
+    expectSingleSaveBlocked();
+    find("#export").dispatchEvent(new Event("click"));
+    expect(invoke.mock.calls.filter(([command]) => command === "prepare_export")).toHaveLength(1);
+  });
+
   it("opens the save dialog and exports the selected clips in order without applying exclusions", async () => {
     find('#order [data-clip="1"]').dispatchEvent(
       new KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, bubbles: true }),
@@ -179,6 +250,13 @@ describe("saving with exclusion edits", () => {
     click("#remove-range");
     expectApplyGuidance();
     expect(find("#range-controls").hidden).toBe(true);
+
+    click(".clip-row:nth-child(2) input");
+    expectSingleSaveBlocked();
+    expect(find("#status").hidden).toBe(true);
+    click(".clip-row:nth-child(2) input");
+    expect(find("#export-hint").hidden).toBe(true);
+    expectApplyGuidance();
 
     responses.set("apply_edits", () => {
       throw new Error("動画の確認に失敗しました。");

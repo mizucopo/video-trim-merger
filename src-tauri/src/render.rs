@@ -1156,6 +1156,47 @@ mod tests {
 
     #[test]
     #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn export_plan_requires_an_exclusion_for_a_single_selected_clip() {
+        let input = tempfile::tempdir().unwrap();
+        let first = input.path().join("first.mp4");
+        fixture(&first, "", "160x90", "2025-11-19T12:00:00Z");
+        fs::copy(&first, input.path().join("second.mp4")).unwrap();
+        let (clips, warnings) = media::discover(input.path()).unwrap();
+        let first = &clips[0];
+        let single = |exclusions| {
+            serde_json::from_value(serde_json::json!([
+                { "id": first.id, "exclusions": exclusions },
+            ]))
+            .unwrap()
+        };
+        let no_exclusions = || single(serde_json::json!([]));
+        assert!(Plan::new(&clips, no_exclusions(), &warnings).is_ok());
+        assert_eq!(
+            Plan::for_export(&clips, no_exclusions(), &warnings)
+                .err()
+                .as_deref(),
+            Some("動画を1本だけ保存するには、除外区間を設定してください")
+        );
+
+        let with_exclusion = |end| {
+            single(serde_json::json!([
+                { "start": 0.0, "end": end, "kind": "manual" },
+            ]))
+        };
+        assert!(Plan::for_export(&clips, with_exclusion(first.duration / 2.0), &warnings).is_ok());
+        assert!(Plan::for_export(&clips, with_exclusion(first.duration), &warnings).is_err());
+        assert!(Plan::for_export(&clips, with_exclusion(first.duration + 1.0), &warnings).is_err());
+
+        let untrimmed = serde_json::from_value(serde_json::json!([
+            { "id": first.id, "exclusions": [] },
+            { "id": clips[1].id, "exclusions": [] },
+        ]))
+        .unwrap();
+        assert!(Plan::for_export(&clips, untrimmed, &warnings).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
     fn publication_lists_only_originals_with_adopted_ranges() {
         use crate::post_export::SavedExport;
 

@@ -39,6 +39,20 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn for_export(
+        source: &[Clip],
+        edits: Vec<ClipEdits>,
+        unavailable: &[String],
+    ) -> Result<Self, String> {
+        let plan = Self::new(source, edits, unavailable)?;
+        if let [edit] = plan.edits.as_slice()
+            && edit.exclusions.is_empty()
+        {
+            return Err("動画を1本だけ保存するには、除外区間を設定してください".into());
+        }
+        Ok(plan)
+    }
+
     pub(crate) fn new(
         source: &[Clip],
         edits: Vec<ClipEdits>,
