@@ -257,16 +257,25 @@ function renderButtons(): void {
   const selected = activeId !== null && order.includes(activeId);
   const scanTarget = order.length === 0 ? "動画" : `${order.length}本`;
   const needsExclusion = needsExclusionToSave();
+  const unapplied = hasUnappliedExclusions();
+  const hasExclusions = order.some((id) => rangesFor(id).length > 0);
   ui.chooseFolder.disabled = busy;
   ui.scan.disabled = busy || order.length === 0;
   ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
   ui.export.disabled = busy || order.length === 0 || needsExclusion;
-  ui.exportHint.hidden = !needsExclusion;
-  if (needsExclusion) ui.export.setAttribute("aria-describedby", ui.exportHint.id);
+  let exportHint = "";
+  if (order.length === 0) exportHint = "結合する動画にチェックを入れてください。";
+  else if (needsExclusion) exportHint = "動画を1本だけ保存するには、除外区間を設定してください";
+  else if (!unapplied && !hasExclusions)
+    exportHint = "選んだ動画はスキャンせずに結合・保存できます。";
+  ui.exportHint.textContent = exportHint;
+  ui.exportHint.hidden = busy || !exportHint;
+  if (!ui.exportHint.hidden) ui.export.setAttribute("aria-describedby", ui.exportHint.id);
   else ui.export.removeAttribute("aria-describedby");
-  if (needsExclusion && ui.status.textContent === unappliedExclusionsMessage) status();
+  if ((!unapplied || needsExclusion) && ui.status.textContent === unappliedExclusionsMessage)
+    status();
   ui.rangeStart.disabled = busy;
   ui.rangeEnd.disabled = busy;
   ui.rangePicker.disabled = busy;
@@ -275,9 +284,7 @@ function renderButtons(): void {
   ui.timelineZoom.disabled = busy || !selected || maxTimelineScale() === 1;
   ui.timelineFit.disabled = ui.timelineZoom.disabled || ui.timelineZoom.valueAsNumber === 0;
   for (const checkbox of ui.clips.querySelectorAll("input")) checkbox.disabled = busy;
-  const unapplied = hasUnappliedExclusions();
-  const applied =
-    !unapplied && (appliedDuration !== null || order.some((id) => rangesFor(id).length));
+  const applied = !unapplied && (appliedDuration !== null || hasExclusions);
   if (unapplied) ui.applyState.textContent = "除外未適用";
   else if (appliedDuration !== null)
     ui.applyState.textContent = `除外適用済み · ${formatTime(appliedDuration, true)}`;
@@ -1229,7 +1236,7 @@ ui.export.addEventListener("click", () => {
     status(unappliedExclusionsMessage, true);
     return;
   }
-  void run("保存先を選択してください。", async () => {
+  void run("保存の準備をしています…", async () => {
     const plan = await invoke<ExportPlan | null>("prepare_export", { clips: selectedEdits() });
     if (!plan) {
       status("書き出しを取り消しました。");
