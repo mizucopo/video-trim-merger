@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -367,7 +367,27 @@ pub(crate) struct Rendered {
     pub(crate) record: String,
 }
 
-pub(crate) fn copy(plan: &Plan, folder: &Path) -> Result<Rendered, String> {
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub(crate) enum Progress {
+    Preparing,
+    Concat {
+        processed: Option<f64>,
+        duration: f64,
+    },
+    Encode {
+        processed: Option<f64>,
+        duration: f64,
+    },
+    Verify,
+    Save,
+}
+
+pub(crate) fn copy(
+    plan: &Plan,
+    folder: &Path,
+    mut progress: impl FnMut(Progress),
+) -> Result<Rendered, String> {
     if let Some(edit) = active(plan).find(|edit| edit.clip.probe.has_spatial_boxes) {
         return Err(format!(
             "{} のコンテナ固有の360度・立体映像情報を検証できません。",
@@ -488,6 +508,8 @@ pub(crate) fn copy(plan: &Plan, folder: &Path) -> Result<Rendered, String> {
         folder,
         first.audio().is_some(),
         &record,
+        plan.duration,
+        &mut progress,
         |command| {
             if !direct && start_offset < 0.0 {
                 command.args(["-output_ts_offset", &format!("{start_offset:.6}")]);
@@ -547,10 +569,22 @@ pub(crate) fn copy(plan: &Plan, folder: &Path) -> Result<Rendered, String> {
     Ok(Rendered { path, record })
 }
 
-pub(crate) fn encode(plan: &Plan, folder: &Path, settings: &Encode) -> Result<Rendered, String> {
+pub(crate) fn encode(
+    plan: &Plan,
+    folder: &Path,
+    settings: &Encode,
+    mut progress: impl FnMut(Progress),
+) -> Result<Rendered, String> {
     let timeline = settings.encode_timeline(plan)?;
     let mut list = String::from("ffconcat version 1.0\n");
     let mut index = 0;
+    let mut report = |processed: Option<f64>| {
+        progress(Progress::Encode {
+            processed: processed.map(|time| time.min(plan.duration)),
+            duration: plan.duration,
+        });
+    };
+    report(None);
     for edit in active(plan) {
         for _ in &edit.kept {
             let (entry, frames) = &timeline[index];
@@ -564,7 +598,13 @@ pub(crate) fn encode(plan: &Plan, folder: &Path, settings: &Encode) -> Result<Re
                 duration,
                 &folder.join(&name),
                 settings,
+                |elapsed| {
+                    report(Some(
+                        (entry.output_range.start + elapsed).min(entry.output_range.end),
+                    ));
+                },
             )?;
+            report(Some(entry.output_range.end));
             list.push_str(&format!(
                 "file {name}\nduration {:.6}\n",
                 entry.output_range.length()
@@ -586,12 +626,20 @@ pub(crate) fn encode(plan: &Plan, folder: &Path, settings: &Encode) -> Result<Re
     fs::write(&bindings, list).map_err(|error| error.to_string())?;
     let mut command = output_command();
     concat_input(&mut command, &bindings);
-    let path = finish(command, folder, settings.audio, &record, |command| {
-        command.args(["-c:v", "copy"]);
-        if settings.audio {
-            command.args(["-c:a", "aac", "-b:a", "192k"]);
-        }
-    })?;
+    let path = finish(
+        command,
+        folder,
+        settings.audio,
+        &record,
+        plan.duration,
+        &mut progress,
+        |command| {
+            command.args(["-c:v", "copy"]);
+            if settings.audio {
+                command.args(["-c:a", "aac", "-b:a", "192k"]);
+            }
+        },
+    )?;
     let output = verify_output(&path, duration, settings.audio, 0.023, &record)?;
     let video = &output.streams[0];
     if video["width"] != settings.width
@@ -623,6 +671,7 @@ fn encode_part(
     samples: u64,
     path: &Path,
     settings: &Encode,
+    progress: impl FnMut(f64),
 ) -> Result<(), String> {
     let (w, h) = display_size(clip)?;
     let factor =
@@ -695,7 +744,7 @@ fn encode_part(
             "mov",
         ])
         .arg(path);
-    media::run(&mut command)?;
+    run_with_progress(&mut command, progress)?;
     let output = media::probe(path)?;
     let actual = media::number(&output.streams[0], "nb_frames")
         .ok_or("採用区間の出力フレーム数を確認できません。")?;
@@ -712,6 +761,51 @@ fn output_command() -> Command {
     let mut command = media::ffmpeg();
     command.args(["-v", "error", "-xerror", "-nostdin", "-n"]);
     command
+}
+
+fn run_with_progress(command: &mut Command, progress: impl FnMut(f64)) -> Result<(), String> {
+    let mut child = command
+        .args(["-progress", "pipe:1", "-nostats", "-stats_period", "0.25"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| media::tool_error("ffmpeg", &error))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stderr = std::thread::spawn(move || {
+        let mut message = Vec::new();
+        stderr.read_to_end(&mut message).map(|_| message)
+    });
+    let read = read_progress(BufReader::new(stdout), progress);
+    if read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|error| error.to_string())?;
+    let stderr = stderr
+        .join()
+        .map_err(|_| "FFmpeg の処理結果を取得できませんでした。")?
+        .map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(media::command_error("ffmpeg", &stderr));
+    }
+    read.map_err(|error| error.to_string())
+}
+
+fn read_progress(reader: impl BufRead, mut progress: impl FnMut(f64)) -> io::Result<()> {
+    let mut latest = None;
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(time) = line
+            .strip_prefix("out_time_us=")
+            .and_then(|value| value.parse::<i64>().ok())
+            && time >= 0
+            && latest.is_none_or(|earlier| time > earlier)
+        {
+            latest = Some(time);
+            progress(time as f64 / 1_000_000.0);
+        }
+    }
+    Ok(())
 }
 
 fn concat_input(command: &mut Command, list: &Path) {
@@ -735,6 +829,8 @@ fn finish(
     folder: &Path,
     audio: bool,
     record: &str,
+    duration: f64,
+    progress: &mut impl FnMut(Progress),
     configure: impl FnOnce(&mut Command),
 ) -> Result<PathBuf, String> {
     let record_path = folder.join("edit.ffmetadata");
@@ -766,7 +862,17 @@ fn finish(
             "mp4",
         ])
         .arg(&path);
-    media::run(&mut command)?;
+    progress(Progress::Concat {
+        processed: None,
+        duration,
+    });
+    run_with_progress(&mut command, |elapsed| {
+        progress(Progress::Concat {
+            processed: Some(elapsed.min(duration)),
+            duration,
+        });
+    })?;
+    progress(Progress::Verify);
     Ok(path)
 }
 
@@ -953,6 +1059,19 @@ mod tests {
     use super::*;
     use crate::destination::Destination;
 
+    #[test]
+    fn reads_increasing_elapsed_microseconds_from_ffmpeg() {
+        let reports = b"out_time_us=N/A\nprogress=continue\n\
+                        out_time_us=-1000\nprogress=continue\n\
+                        out_time_us=250000\nprogress=continue\n\
+                        out_time_us=250000\nprogress=continue\n\
+                        out_time_us=100000\nprogress=continue\n\
+                        out_time_us=1500000\nprogress=end\n";
+        let mut elapsed = Vec::new();
+        read_progress(&reports[..], |time| elapsed.push(time)).unwrap();
+        assert_eq!(elapsed, [0.25, 1.5]);
+    }
+
     fn fixture(path: &Path, video_filter: &str, size: &str, date: &str) {
         media::run(
             output_command()
@@ -1003,7 +1122,7 @@ mod tests {
         assert!(Destination::new(destination.path(), "external.mp4", &clips, &plan).is_err());
 
         let stage = tempfile::tempdir().unwrap();
-        let output = copy(&plan, stage.path()).unwrap();
+        let output = copy(&plan, stage.path(), |_| {}).unwrap();
         fs::copy(output.path, &external).unwrap();
         assert!(
             Destination::new(destination.path(), "external.mp4", &clips, &plan)
@@ -1034,7 +1153,7 @@ mod tests {
         assert_eq!(plan.date.as_deref(), Some("2025-11-19"));
         assert!(needs_encoding(&plan).is_none());
         let stage = tempfile::tempdir().unwrap();
-        let result = copy(&plan, stage.path()).unwrap();
+        let result = copy(&plan, stage.path(), |_| {}).unwrap();
         let record: Value = serde_json::from_str(&result.record).unwrap();
         assert_eq!(record["adopted"][0]["source"], "後の動画.mp4");
         assert_eq!(record["adopted"][1]["source"], "子 フォルダ/最初 & #1.mp4");
@@ -1072,7 +1191,25 @@ mod tests {
         .unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         let stage = tempfile::tempdir().unwrap();
-        let output = copy(&plan, stage.path()).unwrap();
+        let mut updates = Vec::new();
+        let output = copy(&plan, stage.path(), |event| updates.push(event)).unwrap();
+        assert_eq!(
+            updates.first(),
+            Some(&Progress::Concat {
+                processed: None,
+                duration: 2.0,
+            })
+        );
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Progress::Concat { processed: Some(time), duration: 2.0 } if *time > 0.0 && *time <= 2.0
+        )));
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, Progress::Encode { .. }))
+        );
+        assert_eq!(updates.last(), Some(&Progress::Verify));
         let record: Value = serde_json::from_str(&output.record).unwrap();
         assert_eq!(
             record["adopted"][0]["sourceRange"],
@@ -1128,7 +1265,7 @@ mod tests {
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(Encode::new(&plan, "変換テスト".into()).is_err());
         let stage = tempfile::tempdir().unwrap();
-        let result = copy(&plan, stage.path()).unwrap();
+        let result = copy(&plan, stage.path(), |_| {}).unwrap();
         let probe = media::probe(&result.path).unwrap();
         let video = &probe.streams[0];
         assert_eq!(video["color_transfer"], "smpte2084");
@@ -1163,7 +1300,7 @@ mod tests {
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
         let settings = Encode::new(&plan, "変換テスト".into()).unwrap();
         let stage = tempfile::tempdir().unwrap();
-        let output = encode(&plan, stage.path(), &settings).unwrap();
+        let output = encode(&plan, stage.path(), &settings, |_| {}).unwrap();
         let pixels = media::run(output_command().arg("-i").arg(output.path).args([
             "-frames:v",
             "1",
@@ -1212,7 +1349,26 @@ mod tests {
         assert!(needs_encoding(&plan).is_some());
         let settings = Encode::new(&plan, needs_encoding(&plan).unwrap()).unwrap();
         let stage = tempfile::tempdir().unwrap();
-        let result = encode(&plan, stage.path(), &settings).unwrap();
+        let mut updates = Vec::new();
+        let result = encode(&plan, stage.path(), &settings, |event| updates.push(event)).unwrap();
+        assert_eq!(
+            updates.first(),
+            Some(&Progress::Encode {
+                processed: None,
+                duration: plan.duration,
+            })
+        );
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Progress::Encode { processed: Some(time), duration }
+                if *duration == plan.duration && *time > 0.0 && *time < *duration
+        )));
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Progress::Concat { processed: Some(time), duration }
+                if *duration == plan.duration && *time > 0.0 && *time <= *duration
+        )));
+        assert_eq!(updates.last(), Some(&Progress::Verify));
         let record: Value = serde_json::from_str(&result.record).unwrap();
         assert_eq!(record["adopted"].as_array().unwrap().len(), 3);
         assert_eq!(record["excluded"][0]["ranges"][0]["reason"], "手ブレ");

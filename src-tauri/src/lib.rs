@@ -13,7 +13,7 @@ use edit::{ClipEdits, Plan};
 use media::{Clip, Span};
 use render::{Approval, Encode};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, async_runtime::spawn_blocking};
+use tauri::{AppHandle, Manager, async_runtime::spawn_blocking, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 use tempfile::TempDir;
 
@@ -119,8 +119,23 @@ struct ScannedClip {
     error: Option<String>,
 }
 
+#[derive(Serialize)]
+struct ScanProgress {
+    index: usize,
+    count: usize,
+    name: String,
+    processed: Option<f64>,
+    duration: f64,
+    scanned: Option<f64>,
+    total: f64,
+}
+
 #[tauri::command]
-async fn scan_caps(app: AppHandle, ids: Vec<usize>) -> Result<Scan, String> {
+async fn scan_caps(
+    app: AppHandle,
+    ids: Vec<usize>,
+    progress: Channel<ScanProgress>,
+) -> Result<Scan, String> {
     task(app, move |_, state| {
         let source = state
             .source
@@ -134,23 +149,47 @@ async fn scan_caps(app: AppHandle, ids: Vec<usize>) -> Result<Scan, String> {
             .collect::<Result<Vec<_>, _>>()?;
         state.plan = None;
         state.pending = None;
-        Ok(Scan {
-            clips: clips
-                .into_iter()
-                .map(|clip| match media::scan_caps(clip) {
-                    Ok(ranges) => ScannedClip {
-                        id: clip.id,
-                        ranges,
-                        error: None,
-                    },
-                    Err(error) => ScannedClip {
-                        id: clip.id,
-                        ranges: Vec::new(),
-                        error: Some(error),
-                    },
-                })
-                .collect(),
-        })
+        let count = clips.len();
+        let total = clips.iter().map(|clip| clip.duration).sum();
+        let mut scanned = 0.0;
+        let mut outcomes = Vec::with_capacity(count);
+        for (index, clip) in clips.into_iter().enumerate() {
+            let report = |processed: Option<f64>| {
+                let _ = progress.send(ScanProgress {
+                    index: index + 1,
+                    count,
+                    name: clip.name.clone(),
+                    processed,
+                    duration: clip.duration,
+                    scanned: processed.map(|seconds| scanned + seconds),
+                    total,
+                });
+            };
+            report(None);
+            let mut processed = 0.0;
+            let outcome = match media::scan_caps(clip, |seconds| {
+                processed = seconds;
+                report(Some(seconds));
+            }) {
+                Ok(ranges) => ScannedClip {
+                    id: clip.id,
+                    ranges,
+                    error: None,
+                },
+                Err(error) => ScannedClip {
+                    id: clip.id,
+                    ranges: Vec::new(),
+                    error: Some(error),
+                },
+            };
+            scanned += if outcome.error.is_none() {
+                clip.duration
+            } else {
+                processed
+            };
+            outcomes.push(outcome);
+        }
+        Ok(Scan { clips: outcomes })
     })
     .await
 }
@@ -327,8 +366,12 @@ async fn export_video(
     app: AppHandle,
     overwrite: bool,
     reencode: bool,
+    progress: Channel<render::Progress>,
 ) -> Result<ExportResult, String> {
     task(app, move |_, state| {
+        let report = |update| {
+            let _ = progress.send(update);
+        };
         let plan = state.plan.as_ref().ok_or("先に除外を適用してください。")?;
         let pending = state
             .pending
@@ -347,11 +390,12 @@ async fn export_video(
             .tempdir_in(pending.destination.parent())
             .map_err(|error| format!("保存先に一時フォルダを作成できません: {error}"))?;
         let rendered = if let Some(settings) = &pending.encode {
-            render::encode(plan, staging.path(), settings)?
+            render::encode(plan, staging.path(), settings, report)?
         } else {
-            match render::copy(plan, staging.path()) {
+            match render::copy(plan, staging.path(), report) {
                 Ok(rendered) => rendered,
                 Err(reason) => {
+                    report(render::Progress::Preparing);
                     plan.verify()?;
                     pending.destination.check()?;
                     let settings = Encode::new(
@@ -373,6 +417,7 @@ async fn export_video(
             }
         };
         plan.verify()?;
+        report(render::Progress::Save);
         pending.destination.install(&rendered.path, staging)?;
         Ok(ExportResult {
             path: pending.destination.path,
