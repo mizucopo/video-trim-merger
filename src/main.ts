@@ -1165,6 +1165,9 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
         case "verify":
           showProgress("出力を検証中");
           break;
+        case "save":
+          showProgress("書き出しを保存中");
+          break;
       }
     },
   );

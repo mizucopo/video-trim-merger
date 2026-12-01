@@ -68,16 +68,10 @@ impl SavedExport {
         staging: TempDir,
         plan: &Plan,
     ) -> Result<Self, String> {
-        let identity = FileIdentity::read(verified).map_err(|error| error.to_string())?;
-        destination.install(verified, staging)?;
-        let saved = FileIdentity::read(&destination.path)
-            .map_err(|error| format!("保存した動画を確認できません: {error}"))?;
-        if !identity.same_contents(&saved) {
-            return Err("保存した動画が変更または置換されています。".into());
-        }
+        let identity = destination.install(verified, staging)?;
         Ok(Self {
             path: destination.path,
-            identity: saved,
+            identity,
             sources: plan
                 .adopted_edits()
                 .map(|edit| Original::from(&edit.clip))

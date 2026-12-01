@@ -131,63 +131,184 @@ impl Destination {
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
-        if directory_identity(self.parent()).ok() != Some(self.folder_identity) {
-            return Err(RESELECT_DESTINATION.into());
-        }
+        self.check_folder()?;
         if identity_at(&self.path)? != self.existing {
             return Err(RESELECT_DESTINATION.into());
         }
         Ok(())
     }
 
-    pub(crate) fn install(&self, staged: &Path, staging: TempDir) -> Result<(), String> {
+    fn check_folder(&self) -> Result<(), String> {
+        if directory_identity(self.parent()).ok() != Some(self.folder_identity) {
+            return Err(RESELECT_DESTINATION.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install(&self, staged: &Path, staging: TempDir) -> Result<FileIdentity, String> {
+        self.install_with(staged, staging, place_exclusive)
+    }
+
+    fn install_with(
+        &self,
+        staged: &Path,
+        staging: TempDir,
+        place: impl Fn(&Path, &Path, &FileIdentity) -> io::Result<FileIdentity>,
+    ) -> Result<FileIdentity, String> {
+        let verified = FileIdentity::read(staged).map_err(|error| error.to_string())?;
         fs::OpenOptions::new()
             .write(true)
             .open(staged)
             .and_then(|file| file.sync_all())
             .map_err(|error| format!("書き出しを同期できません: {error}"))?;
         self.check()?;
+        let publish = || {
+            self.check_folder()?;
+            let saved = place(staged, &self.path, &verified).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    RESELECT_DESTINATION.into()
+                } else {
+                    format!("書き出しを配置できません: {error}")
+                }
+            })?;
+            self.check_folder()?;
+            Ok(saved)
+        };
         let Some(approved) = &self.existing else {
-            return self.publish(staged);
+            return publish();
         };
 
         let backup = staging.path().join("previous.mp4");
         fs::rename(&self.path, &backup).map_err(|error| {
             format!("{RESELECT_DESTINATION} (確認済み出力を待避できません: {error})")
         })?;
-        let result = (|| {
-            let moved = FileIdentity::read(&backup)
-                .map_err(|error| format!("{RESELECT_DESTINATION} ({error})"))?;
-            if !approved.same_contents(&moved) {
-                return Err(RESELECT_DESTINATION.into());
-            }
-            if directory_identity(self.parent()).ok() != Some(self.folder_identity) {
-                return Err(RESELECT_DESTINATION.into());
-            }
-            self.publish(staged)
-        })();
-        if let Err(error) = result {
-            if let Err(restore) = move_exclusive(&backup, &self.path) {
-                let path = staging.keep().join("previous.mp4");
-                return Err(format!(
-                    "{error} 待避したファイル: {} ({restore})",
-                    path.display()
+        let moved = FileIdentity::read(&backup);
+        let result = match &moved {
+            Ok(moved) if approved.same_after_rename(moved) => publish(),
+            _ => Err(RESELECT_DESTINATION.into()),
+        };
+        let Err(error) = result else {
+            return result;
+        };
+        let restore = self.check_folder().and_then(|()| {
+            let moved = moved.map_err(|error| error.to_string())?;
+            place(&backup, &self.path, &moved).map_err(|error| error.to_string())
+        });
+        if let Err(restore) = restore {
+            let path = staging.keep().join("previous.mp4");
+            return Err(format!(
+                "{error} 待避したファイル: {} ({restore})",
+                path.display()
+            ));
+        }
+        Err(error)
+    }
+}
+
+fn place_exclusive(from: &Path, to: &Path, expected: &FileIdentity) -> io::Result<FileIdentity> {
+    match move_exclusive(from, to) {
+        Ok(()) => {
+            let saved = FileIdentity::read(to)?;
+            if !expected.same_after_rename(&saved) {
+                return Err(io::Error::other(
+                    "保存した動画が変更または置換されています。",
                 ));
             }
-            return Err(error);
+            Ok(saved)
         }
-        Ok(())
+        #[cfg(target_os = "macos")]
+        // On Darwin, ErrorKind::Unsupported does not cover ENOTSUP.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) => {
+            copy_exclusive(from, to, expected, |source, output| {
+                io::copy(source, output)
+            })
+        }
+        Err(error) => Err(error),
     }
+}
 
-    fn publish(&self, staged: &Path) -> Result<(), String> {
-        move_exclusive(staged, &self.path).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                RESELECT_DESTINATION.into()
-            } else {
-                format!("書き出しを配置できません: {error}")
-            }
-        })
+#[cfg(target_os = "macos")]
+fn copy_exclusive(
+    from: &Path,
+    to: &Path,
+    expected: &FileIdentity,
+    copy: impl FnOnce(&mut fs::File, &mut fs::File) -> io::Result<u64>,
+) -> io::Result<FileIdentity> {
+    let mut source = fs::File::open(from)?;
+    if FileIdentity::from_file(&source)? != *expected {
+        return Err(io::Error::other(
+            "配置するファイルが変更または置換されています。",
+        ));
     }
+    let folder = to.parent().expect("destination has a directory");
+    // Reserve space for a private cleanup entry before copying can fill the volume.
+    let quarantine = tempfile::Builder::new()
+        .prefix(media::STAGING_PREFIX)
+        .tempdir_in(folder)?;
+    // The open file is ours even if someone later changes the directory entry.
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let result = (|| {
+        if copy(&mut source, &mut output)? != expected.size()
+            || FileIdentity::from_file(&source)? != *expected
+        {
+            return Err(io::Error::other(
+                "配置するファイルがコピー中に変更されました。",
+            ));
+        }
+        output.sync_all()?;
+        let saved = FileIdentity::from_file(&output)?;
+        if saved.size() != expected.size() {
+            return Err(io::Error::other(
+                "保存した動画のファイルサイズが一致しません。",
+            ));
+        }
+        saved.verify(to)?;
+        Ok(saved)
+    })();
+    let Err(error) = result else {
+        return result;
+    };
+    if let Err(cleanup) = remove_partial_copy(to, &output, quarantine) {
+        return Err(io::Error::other(format!(
+            "{error} コピー途中のファイルを削除できません: {cleanup}"
+        )));
+    }
+    Err(error)
+}
+
+#[cfg(target_os = "macos")]
+fn remove_partial_copy(path: &Path, output: &fs::File, quarantine: TempDir) -> io::Result<()> {
+    let partial = FileIdentity::from_file(output)?;
+    if partial.verify(path).is_err() {
+        return Ok(());
+    }
+    quarantine_partial_copy(path, &partial, quarantine)
+}
+
+#[cfg(target_os = "macos")]
+fn quarantine_partial_copy(
+    path: &Path,
+    partial: &FileIdentity,
+    quarantine: TempDir,
+) -> io::Result<()> {
+    let name = path.file_name().expect("destination has a filename");
+    let displaced = quarantine.path().join(name);
+    // The entry may change after verify. Delete only after moving it to a private directory.
+    match fs::rename(path, &displaced) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    }
+    if FileIdentity::read(&displaced).is_ok_and(|moved| partial.same_after_rename(&moved)) {
+        return quarantine.close();
+    }
+    let recovery = quarantine.keep().join(name);
+    Err(io::Error::other(format!(
+        "削除前に保存先が変更されました。待避したファイル: {}",
+        recovery.display()
+    )))
 }
 
 pub(crate) fn edit_record(format: &serde_json::Value) -> Option<serde_json::Value> {
@@ -345,6 +466,99 @@ mod tests {
         fs::write(&output, b"staged").unwrap();
         destination.install(&output, staging).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"staged");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copy_fallback_restores_approved_output_after_a_partial_write() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.mp4");
+        fs::write(&path, b"approved").unwrap();
+        let destination = Destination::confirmed(&path, Some(Destination::inspect(&path))).unwrap();
+        let staging = tempfile::tempdir_in(dir.path()).unwrap();
+        let output = staging.path().join("ready.mp4");
+        fs::write(&output, b"staged").unwrap();
+
+        let error = destination
+            .install_with(&output, staging, |from, to, expected| {
+                copy_exclusive(from, to, expected, |source, target| {
+                    if from == output {
+                        target.write_all(b"partial")?;
+                        return Err(io::Error::other("injected write failure"));
+                    }
+                    io::copy(source, target)
+                })
+            })
+            .unwrap_err();
+        assert!(error.contains("injected write failure"));
+        assert_eq!(fs::read(path).unwrap(), b"approved");
+        assert!(!output.parent().unwrap().exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copy_fallback_retains_backup_when_another_file_claims_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.mp4");
+        fs::write(&path, b"approved").unwrap();
+        let destination = Destination::confirmed(&path, Some(Destination::inspect(&path))).unwrap();
+        let staging = tempfile::tempdir_in(dir.path()).unwrap();
+        let output = staging.path().join("ready.mp4");
+        let backup = staging.path().join("previous.mp4");
+        fs::write(&output, b"staged").unwrap();
+
+        let error = destination
+            .install_with(&output, staging, |from, to, expected| {
+                if from == output {
+                    fs::write(to, b"competitor")?;
+                }
+                copy_exclusive(from, to, expected, |source, target| {
+                    io::copy(source, target)
+                })
+            })
+            .unwrap_err();
+        assert!(error.contains(RESELECT_DESTINATION));
+        assert!(error.contains(backup.to_str().unwrap()));
+        assert_eq!(fs::read(path).unwrap(), b"competitor");
+        assert_eq!(fs::read(backup).unwrap(), b"approved");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copy_fallback_does_not_write_to_a_replacement_directory_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("ready.mp4");
+        let path = dir.path().join("saved.mp4");
+        fs::write(&staged, b"verified").unwrap();
+        let expected = FileIdentity::read(&staged).unwrap();
+
+        let result = copy_exclusive(&staged, &path, &expected, |source, target| {
+            fs::rename(&path, dir.path().join("displaced.mp4"))?;
+            fs::write(&path, b"competitor")?;
+            io::copy(source, target)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"competitor");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copy_cleanup_keeps_a_file_that_replaces_the_partial_before_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.mp4");
+        fs::write(&path, b"partial").unwrap();
+        let partial = FileIdentity::read(&path).unwrap();
+        partial.verify(&path).unwrap();
+        fs::rename(&path, dir.path().join("displaced.mp4")).unwrap();
+        fs::write(&path, b"competitor").unwrap();
+
+        let quarantine = tempfile::tempdir_in(dir.path()).unwrap();
+        let kept = quarantine.path().join("saved.mp4");
+        let error = quarantine_partial_copy(&path, &partial, quarantine).unwrap_err();
+        assert!(error.to_string().contains(kept.to_str().unwrap()));
+        assert_eq!(fs::read(kept).unwrap(), b"competitor");
     }
 
     #[test]
