@@ -352,7 +352,7 @@ async fn prepare_export(
             .source
             .as_ref()
             .ok_or("入力フォルダを選択してください。")?;
-        let plan = Plan::new(&source.clips, clips, &source.warnings)?;
+        let plan = Plan::for_export(&source.clips, clips, &source.warnings)?;
         let root = directory(&source.root)?;
         let name = suggested_name(&root, plan.date.as_deref())?;
         let Some(path) = save_dialog::select_export_path(&window, root, name)? else {

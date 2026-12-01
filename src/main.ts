@@ -44,6 +44,9 @@ type DraggedRange = {
   grabOffset: number;
 };
 
+const unappliedExclusionsMessage =
+  "除外区間に未適用の変更があります。『除外区間を適用』を押してから保存してください";
+
 function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   id: string,
@@ -94,6 +97,7 @@ const ui = {
   order: element("ol", "order"),
   applyState: element("span", "apply-state"),
   export: element("button", "export"),
+  exportHint: element("p", "export-hint"),
   status: element("p", "status"),
   progress: element("div", "task-progress"),
   progressLabel: element("span", "progress-label"),
@@ -166,6 +170,11 @@ function selectedEdits(): { id: number; exclusions: Exclusion[] }[] {
 
 function hasUnappliedExclusions(): boolean {
   return order.some((id) => unappliedExclusions.has(id));
+}
+
+function needsExclusionToSave(): boolean {
+  const [id] = order;
+  return id !== undefined && order.length === 1 && rangesFor(id).length === 0;
 }
 
 function status(message = "", error = false): void {
@@ -247,12 +256,17 @@ function markExclusionsEdited(id: number): void {
 function renderButtons(): void {
   const selected = activeId !== null && order.includes(activeId);
   const scanTarget = order.length === 0 ? "動画" : `${order.length}本`;
+  const needsExclusion = needsExclusionToSave();
   ui.chooseFolder.disabled = busy;
   ui.scan.disabled = busy || order.length === 0;
   ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
-  ui.export.disabled = busy || order.length === 0;
+  ui.export.disabled = busy || order.length === 0 || needsExclusion;
+  ui.exportHint.hidden = !needsExclusion;
+  if (needsExclusion) ui.export.setAttribute("aria-describedby", ui.exportHint.id);
+  else ui.export.removeAttribute("aria-describedby");
+  if (needsExclusion && ui.status.textContent === unappliedExclusionsMessage) status();
   ui.rangeStart.disabled = busy;
   ui.rangeEnd.disabled = busy;
   ui.rangePicker.disabled = busy;
@@ -1209,13 +1223,10 @@ async function showExportResult(result: SavedExport): Promise<void> {
 }
 
 ui.export.addEventListener("click", () => {
-  if (busy || order.length === 0) return;
+  if (busy || order.length === 0 || needsExclusionToSave()) return;
   if (hasUnappliedExclusions()) {
     ui.progress.hidden = true;
-    status(
-      "除外区間に未適用の変更があります。『除外区間を適用』を押してから保存してください",
-      true,
-    );
+    status(unappliedExclusionsMessage, true);
     return;
   }
   void run("保存先を選択してください。", async () => {
