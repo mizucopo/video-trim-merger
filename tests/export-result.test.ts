@@ -269,6 +269,67 @@ describe("save destination", () => {
   });
 });
 
+describe("partial conversion approval", () => {
+  it.each(["confirm", "cancel"])(
+    "waits for a separate fallback decision (%s)",
+    async (decision) => {
+      const partial = {
+        kind: "partial",
+        reason: "映像の形式を揃える必要があります。",
+        changes: ["second.mp4 の映像を再エンコードします。"],
+      };
+      const fallback = {
+        kind: "full",
+        reason: "部分再エンコード後のつなぎ目を検証できませんでした。",
+        changes: ["両方の素材を再エンコードします。"],
+      };
+      const exportCalls = () => invoke.mock.calls.filter(([command]) => command === "export_video");
+      responses.set("prepare_export", () => ({
+        path: result.path,
+        overwrite: false,
+        reencode: partial,
+      }));
+      responses.set("export_video", () =>
+        exportCalls().length === 1 ? { retry: fallback } : result,
+      );
+
+      await beginSave();
+      await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+      expect(find("#confirm-heading").textContent).toBe("部分再エンコードの確認");
+      expect(find("#confirm-message").textContent).toBe(partial.reason);
+      expect(find("#confirm-changes li").textContent).toBe(partial.changes[0]);
+      expect(exportCalls()).toHaveLength(0);
+
+      dialog("confirm").close("confirm");
+      await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+      expect(find("#confirm-heading").textContent).toBe("追加の再エンコードの確認");
+      expect(find("#confirm-message").textContent).toBe(fallback.reason);
+      expect(find("#confirm-changes li").textContent).toBe(fallback.changes[0]);
+      expect(exportCalls()).toEqual([
+        ["export_video", expect.objectContaining({ partial: true, reencode: false })],
+      ]);
+
+      dialog("confirm").close(decision);
+      if (decision === "cancel") {
+        await vi.waitFor(() =>
+          expect(find("#status").textContent).toBe("書き出しを取り消しました。"),
+        );
+        expect(exportCalls()).toHaveLength(1);
+        expect(dialog("result").open).toBe(false);
+      } else {
+        await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+        expect(exportCalls()).toHaveLength(2);
+        expect(exportCalls().at(-1)).toEqual([
+          "export_video",
+          expect.objectContaining({ partial: false, reencode: true }),
+        ]);
+        click("#keep-sources");
+        await expectKept();
+      }
+    },
+  );
+});
+
 describe("export cleanup confirmation", () => {
   it("lists the saved export's original files and defaults to keeping them", async () => {
     await saveSuccessfully();

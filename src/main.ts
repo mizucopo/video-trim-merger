@@ -20,7 +20,8 @@ type ScanProgress = {
   scanned: number | null;
   total: number;
 };
-type Reencode = { reason: string; changes: string[] };
+type Reencode = { kind?: "partial" | "full"; reason: string; changes: string[] };
+type ExportMode = "copy" | "partial" | "full";
 type ExportPlan = { path: string; overwrite: boolean; reencode: Reencode | null };
 type SavedExport = {
   path: string;
@@ -1027,18 +1028,23 @@ function confirm(
   );
 }
 
-function approveReencode(reencode: Reencode): Promise<boolean> {
-  return confirmExport("再エンコードの確認待ちです。", () =>
-    confirm("再エンコードの確認", reencode.reason, "承認して書き出す", reencode.changes),
+function approveReencode(reencode: Reencode, fallback = false): Promise<boolean> {
+  const title = fallback
+    ? "追加の再エンコードの確認"
+    : reencode.kind === "partial"
+      ? "部分再エンコードの確認"
+      : "再エンコードの確認";
+  return confirmExport(`${title}待ちです。`, () =>
+    confirm(title, reencode.reason, "承認して書き出す", reencode.changes),
   );
 }
 
-async function exportVideo(overwrite: boolean, reencode: boolean): Promise<ExportResult> {
+async function exportVideo(overwrite: boolean, mode: ExportMode): Promise<ExportResult> {
   status();
   showProgress("書き出しを準備中");
   return invokeWithProgress<ExportResult, ExportProgress>(
     "export_video",
-    { overwrite, reencode },
+    { overwrite, partial: mode === "partial", reencode: mode === "full" },
     (update) => {
       switch (update.stage) {
         case "preparing":
@@ -1225,13 +1231,17 @@ ui.export.addEventListener("click", () => {
       return;
     if (plan.reencode && !(await approveReencode(plan.reencode))) return;
     ui.player.pause();
-    const overwrite = plan.overwrite;
-    let result = await exportVideo(overwrite, plan.reencode !== null);
-    if ("retry" in result) {
-      if (!(await approveReencode(result.retry))) return;
-      result = await exportVideo(overwrite, true);
+    let mode: ExportMode = plan.reencode ? (plan.reencode.kind ?? "full") : "copy";
+    let result = await exportVideo(plan.overwrite, mode);
+    while ("retry" in result) {
+      const nextMode = result.retry.kind ?? "full";
+      if (mode === "full" || nextMode === mode) {
+        throw new Error("書き出しを完了できませんでした。");
+      }
+      if (!(await approveReencode(result.retry, mode === "partial"))) return;
+      mode = nextMode;
+      result = await exportVideo(plan.overwrite, mode);
     }
-    if ("retry" in result) throw new Error("書き出しを完了できませんでした。");
     showProgress("書き出しました。", 100, result.path);
     await showExportResult(result);
   });

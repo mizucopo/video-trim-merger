@@ -10,11 +10,15 @@ use crate::destination::edit_record;
 use crate::edit::{Edit, Plan, TimelineEntry};
 use crate::media::{self, Clip, Span, number};
 
+mod partial;
+pub(crate) use partial::Partial;
+
 const TICK: f64 = 0.001;
 const SAMPLE_RATE: u32 = 48_000;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct Approval {
+    kind: &'static str,
     reason: String,
     pub(crate) changes: Vec<String>,
 }
@@ -306,7 +310,11 @@ impl Encode {
             changes.push(format!("色の記録がない項目は BT.709 と素材のピクセル形式の標準レンジとして扱います（{}）。", assumptions.join("、")));
         }
         let settings = Self {
-            approval: Approval { reason, changes },
+            approval: Approval {
+                kind: "full",
+                reason,
+                changes,
+            },
             width,
             height,
             fps,
@@ -526,7 +534,7 @@ pub(crate) fn copy(
     let path = finish(
         command,
         folder,
-        first.audio().is_some(),
+        usize::from(first.audio().is_some()),
         &record,
         plan.duration,
         &mut progress,
@@ -568,7 +576,13 @@ pub(crate) fn copy(
             );
         }
     }
-    let output = verify_output(&path, cursor, first.audio().is_some(), TICK, &record)?;
+    let output = verify_output(
+        &path,
+        cursor,
+        usize::from(first.audio().is_some()),
+        TICK,
+        &record,
+    )?;
     let protected = output.protected_features(&output.streams[0]);
     let dolby_tag_verified = !matches!(
         first.video()["codec_tag_string"].as_str(),
@@ -651,7 +665,7 @@ pub(crate) fn encode(
     let path = finish(
         command,
         folder,
-        settings.audio,
+        usize::from(settings.audio),
         &record,
         plan.duration,
         &mut progress,
@@ -662,7 +676,7 @@ pub(crate) fn encode(
             }
         },
     )?;
-    let output = verify_output(&path, duration, settings.audio, 0.023, &record)?;
+    let output = verify_output(&path, duration, usize::from(settings.audio), 0.023, &record)?;
     let video = &output.streams[0];
     if video["width"] != settings.width
         || video["height"] != settings.height
@@ -851,7 +865,7 @@ fn concat_input(command: &mut Command, list: &Path, safe: bool) {
 fn finish(
     mut command: Command,
     folder: &Path,
-    audio: bool,
+    audio_tracks: usize,
     record: &str,
     duration: f64,
     progress: &mut impl FnMut(Progress),
@@ -867,8 +881,8 @@ fn finish(
         .map_err(|error| error.to_string())?;
     command.args(["-f", "ffmetadata", "-i"]).arg(record_path);
     command.args(["-map", "0:v:0"]);
-    if audio {
-        command.args(["-map", "0:a:0"]);
+    for index in 0..audio_tracks {
+        command.args(["-map", &format!("0:a:{index}")]);
     }
     configure(&mut command);
     let path = folder.join("verified.mp4");
@@ -920,6 +934,19 @@ impl Packet {
 }
 
 fn packets(path: &Path, clip: Option<&Clip>, hash: bool) -> Result<[Vec<Packet>; 2], String> {
+    let indexes = [
+        Some(clip.map_or(0, Clip::video_index)),
+        clip.map_or(Some(1), Clip::audio_index),
+    ];
+    let mut tracks = packet_tracks(path, &indexes, hash)?.into_iter();
+    Ok([tracks.next().unwrap(), tracks.next().unwrap()])
+}
+
+fn packet_tracks(
+    path: &Path,
+    indexes: &[Option<usize>],
+    hash: bool,
+) -> Result<Vec<Vec<Packet>>, String> {
     let mut command = media::ffprobe()?;
     media::input_options(command.args(["-v", "error"]));
     command.args([
@@ -939,8 +966,7 @@ fn packets(path: &Path, clip: Option<&Clip>, hash: bool) -> Result<[Vec<Packet>;
         .map_err(|error| error.to_string())?;
     let streams = parse_packets(
         BufReader::new(child.stdout.take().ok_or("パケットを読み出せません。")?),
-        clip.map_or(0, Clip::video_index),
-        clip.map_or(Some(1), Clip::audio_index),
+        indexes,
     );
     let status = child.wait().map_err(|error| error.to_string())?;
     if !status.success() {
@@ -951,11 +977,10 @@ fn packets(path: &Path, clip: Option<&Clip>, hash: bool) -> Result<[Vec<Packet>;
 
 fn parse_packets(
     reader: impl BufRead,
-    video: usize,
-    audio: Option<usize>,
-) -> Result<[Vec<Packet>; 2], String> {
-    let mut streams = [Vec::new(), Vec::new()];
-    let mut last_dts = [None, None];
+    indexes: &[Option<usize>],
+) -> Result<Vec<Vec<Packet>>, String> {
+    let mut streams = vec![Vec::new(); indexes.len()];
+    let mut last_dts = vec![None; indexes.len()];
     let mut invalid = false;
     for line in reader.lines() {
         let line = line.map_err(|error| error.to_string())?;
@@ -976,11 +1001,11 @@ fn parse_packets(
                 _ => {}
             }
         }
-        let track = if index == Some(video) {
-            0
-        } else if index.is_some() && index == audio {
-            1
-        } else {
+        let Some(track) = index.and_then(|index| {
+            indexes
+                .iter()
+                .position(|&candidate| candidate == Some(index))
+        }) else {
             continue;
         };
         let (Some(pts), Some(dts), Some(length)) = (pts, dts, length) else {
@@ -1014,12 +1039,12 @@ fn parse_packets(
 fn verify_output(
     path: &Path,
     duration: f64,
-    audio: bool,
+    audio_tracks: usize,
     tolerance: f64,
     record: &str,
 ) -> Result<media::Probe, String> {
     let output = media::probe(path)?;
-    if output.streams.len() != 1 + usize::from(audio)
+    if output.streams.len() != 1 + audio_tracks
         || number(&output.format, "duration")
             .is_none_or(|actual| (actual - duration).abs() > tolerance)
         || output.streams.iter().any(|stream| {
@@ -1036,7 +1061,7 @@ fn verify_output(
     decode
         .arg("-i")
         .arg(path)
-        .args(["-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"]);
+        .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"]);
     media::run(&mut decode)?;
     Ok(output)
 }
