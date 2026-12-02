@@ -5,10 +5,11 @@
 読み取り権限のみで動作します。Release・タグ・レジストリは更新しません。
 
 対象は `tauri_native_pr_targets` です。Windows x64 / ARM64、macOS ARM64
-が初期値で、既存の Linux 品質ジョブはそのままです。
+が初期値です。Linux x86_64 を追加で選択できます。既存の Linux 品質ジョブも動作します。
 コミット済みの `package-lock.json` と `src-tauri/Cargo.lock` を用意し、
 `npm ci`、frontend build、`cargo clippy --locked` と `cargo test --locked` でネイティブの Rust 回帰を検証します。
-Tauri Release の配布先や公開用マトリクスは変更しません。
+`tauri_native_pr_distribution=true` にすると共通の配布 ZIP を作り、展開済みのアプリを起動してから
+検証用 artifact を保持します。公開対象は `tauri_release_targets` で別に指定します。
 
 ## 製品固有の拡張
 
@@ -19,6 +20,9 @@ LF 改行を使い、Git for Windows の Bash でも実行できるようにし�
 診断および追加データなど製品固有の処理を hook に入れます。
 `NATIVE_PR_TARGET`、Rust の `after` では `NATIVE_PR_ARTIFACT_DIR` が参照できます。
 いずれかの hook の失敗も CI を失敗させます。
+Tauri 配布でも hook を使う場合は `tauri_release_native_hook=true` を指定します。各 build runner で `after` が成功してから ZIP を作ります。
+ZIP を検証する PR と hook を有効にした公開では、Linux 共通品質ジョブも `before` を呼びます。
+`tauri_distribution_smoke_script` の引数と同梱ファイルの指定は [共通配布設定](native-distribution-configuration.md) を参照してください。
 認証情報、公開、production リソースへの書き込みを hook に含めません。
 
 ## 既存 PR CI から移行

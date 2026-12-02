@@ -1,6 +1,7 @@
 {
   "version": {
     "scheme": "semver",
+    "use_recorded_version_sources": true,
 
     "sources": [
       {

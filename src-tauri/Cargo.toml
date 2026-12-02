@@ -10,7 +10,7 @@ name = "video_trim_merger_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.8.0", features = [] }
+tauri-build = { version = "~2.8.0", features = [] }
 
 [dependencies]
 tauri = { version = "~2.13.0", features = ["protocol-asset"] }
