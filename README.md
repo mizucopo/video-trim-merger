@@ -18,12 +18,27 @@
 Linux x86_64 版は Ubuntu 22.04 でビルドしています。デスクトップ環境で、WebKitGTK 4.1、GTK 3、動画プレビュー用の GStreamer プラグインを用意します。Ubuntu 22.04 では次のコマンドでインストールできます。
 
 ```sh
-sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 gstreamer1.0-plugins-good gstreamer1.0-libav unzip
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 gstreamer1.0-plugins-good gstreamer1.0-libav curl unzip
 ```
 
 1. `libx264` を含む FFmpeg と ffprobe をインストールし、`PATH` に追加します。CI では FFmpeg 8.1 系を使用しています。Ubuntu 22.04 標準の FFmpeg 4.4 には一部の書き出し処理で使うオプションがないため、`linux64-gpl` の 8.1 系を利用できます。[FFmpeg Builds の Releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)
-2. アプリの ZIP を `unzip` で展開し、展開先で `./video-trim-merger` を実行します。
-3. 保存ダイアログでは新しいファイル名を指定し、ハードリンクをサポートする Linux のファイルシステム（ext4 など）に保存します。
+2. アプリの ZIP を `unzip` で展開し、端末で展開先に移動します。動画をプレビューするには、Tauri 2.13 が指定する GStreamer プラグインを展開先に追加します。ダウンロード後に、Tauri が公開している SHA-256 と照合します。
+
+   ```sh
+   mkdir -p gstreamer-1.0 &&
+     curl -fL -o gstreamer-1.0/libgsttauriasset.so \
+       https://github.com/tauri-apps/tauri-gstreamer-plugin/releases/download/gst-plugin-tauri-v0.0.2/libgsttauriasset-x86_64.so &&
+     printf '%s  %s\n' 7e94585bd146e20022df4fee574f10967840bae9ded3b5099a13b182cdb0d2f8 \
+       gstreamer-1.0/libgsttauriasset.so | sha256sum -c -
+   ```
+
+3. ハッシュの照合が通ったら、展開先で次のコマンドを実行します。
+
+   ```sh
+   GST_PLUGIN_PATH="$PWD/gstreamer-1.0${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}" ./video-trim-merger
+   ```
+
+   保存ダイアログでは新しいファイル名を指定し、ハードリンクをサポートする Linux のファイルシステム（ext4 など）に保存します。
 
 ### Windows
 
