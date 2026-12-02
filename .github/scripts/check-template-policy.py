@@ -88,6 +88,14 @@ EXACT.add("vitest.config.ts")
 CHROME_QUALITY = ".github/workflows/chrome-extension-quality-checks.yml"
 CHROME_RELEASE = ".github/workflows/chrome-extension-release.yml"
 CHROME_WORKFLOWS = {CHROME_QUALITY, CHROME_RELEASE}
+RUST_CLI_DISTRIBUTION = {
+    ".github/workflows/release.yml",
+    ".github/workflows/rust-quality-checks.yml",
+    ".github/scripts/rust-verified-distribution.py",
+}
+RUST_CLI_CHECKS = {
+    "rust_quality_unittest", "rust_quality_build_release", "rust_quality_locked",
+}
 TAURI_QUALITY = ".github/workflows/tauri-quality-checks.yml"
 TAURI_RELEASE = ".github/workflows/tauri-build.yml"
 TAURI_APP_CONFIG = "src-tauri/tauri.conf.json"
@@ -324,21 +332,30 @@ def managed_values(name, key, configs):
     return [value if value is MISSING else (type(value), value) for value in values]
 
 
-def differences(base, head, old, new, migration, rules, chrome_to_tauri):
+def differences(base, head, old, new, migration, rules, chrome_to_tauri, rust_to_tauri):
     local_workflows, local_keys = rules
     failures = []
     replacements = set()
     configs_to_check = CONFIG
-    if chrome_to_tauri:
+    to_tauri = chrome_to_tauri or rust_to_tauri
+    if to_tauri:
         configs_to_check = CONFIG | {
             "package.json": CONFIG["package.json"] + TAURI_PACKAGE_KEYS,
             TAURI_APP_CONFIG: (("build", "beforeBuildCommand"), ("build", "frontendDist")),
         }
         replacements.add(TAURI_QUALITY)
-        if CHROME_RELEASE in old.files or CHROME_RELEASE in base.files or TAURI_RELEASE in new.files:
+        if (rust_to_tauri or CHROME_RELEASE in old.files
+                or CHROME_RELEASE in base.files or TAURI_RELEASE in new.files):
             replacements.add(TAURI_RELEASE)
             if TAURI_RELEASE in new.files:
                 configs_to_check[RELEASE_CONFIG] = TAURI_RELEASE_KEYS
+        if rust_to_tauri:
+            replacements.update({
+                ".github/workflows/tauri-release-monitor.yml",
+                ".github/workflows/release-classification.yml",
+                ".github/scripts/release.py",
+            })
+            configs_to_check[RELEASE_CONFIG] = (("version",), ("publication",))
         # Vite's configuration is product-owned, but the build needs the file.
         if head.read("vite.config.ts") is None:
             failures.append("vite.config.ts")
@@ -357,7 +374,8 @@ def differences(base, head, old, new, migration, rules, chrome_to_tauri):
             if expected is None or after != expected:
                 failures.append(name)
             continue
-        if chrome_to_tauri and name in CHROME_WORKFLOWS:
+        if ((chrome_to_tauri and name in CHROME_WORKFLOWS)
+                or (rust_to_tauri and name in RUST_CLI_DISTRIBUTION)):
             if after is not None or new.read(name) is not None:
                 failures.append(name)
             continue
@@ -380,12 +398,16 @@ def differences(base, head, old, new, migration, rules, chrome_to_tauri):
             failures.append(name)
     for name, keys in configs_to_check.items():
         before, after = base.read(name), head.read(name)
-        replacement = chrome_to_tauri and name in TAURI_CONFIGS
+        replacement = to_tauri and name in TAURI_CONFIGS
         if before == after and not replacement:
             continue
         expected_before, expected = old.read(name), new.read(name)
         if replacement and (expected is None or after is None):
             failures.append(name)
+            continue
+        # Copier may retire the root CLI manifest with its workflow. If the
+        # product keeps that crate, its ordinary managed keys still apply.
+        if rust_to_tauri and name == "Cargo.toml" and after is expected is None:
             continue
         if expected_before is None and expected is None:
             continue
@@ -411,9 +433,9 @@ def differences(base, head, old, new, migration, rules, chrome_to_tauri):
             before_value, after_value, old_value, expected_value, migration_value = values
             # A profile switch must apply its canonical settings even where
             # the PR left the old product file or key untouched.
-            chrome_only = chrome_to_tauri and key in CHROME_ONLY_KEYS.get(name, ())
+            retired_key = chrome_to_tauri and key in CHROME_ONLY_KEYS.get(name, ())
             profile_change = replacement and (
-                expected_value != migration_value or (chrome_only and old_value != expected_value)
+                expected_value != migration_value or (retired_key and old_value != expected_value)
             )
             if before_value == after_value and not profile_change:
                 continue
@@ -424,19 +446,45 @@ def differences(base, head, old, new, migration, rules, chrome_to_tauri):
                 continue
             disabled = (not optional_python and old_value is not MISSING and
                         expected_value is MISSING and migration_value is not MISSING)
-            if (disabled and not chrome_only) or after_value != expected_value:
+            if (disabled and not retired_key) or after_value != expected_value:
                 failures.append(label)
     return failures
 
 
-def disabled_checks(old, new):
-    # Rendered answers include Copier defaults and have their declared types.
-    before, after = (yaml.safe_load(rendered.read(".copier-answers.yml")) for rendered in (old, new))
-    disabled = [option for option in OPTIONAL_CHECKS if before.get(option) and not after.get(option)]
+def disabled_checks(before, after, retired=()):
+    disabled = [
+        option for option in OPTIONAL_CHECKS
+        if option not in retired and before.get(option) and not after.get(option)
+    ]
     disabled.extend(
         option for option in CHECK_TARGETS if set(before.get(option, ())) - set(after.get(option, ()))
     )
     return [f".copier-answers.yml:{option}" for option in disabled]
+
+
+def rust_cli_to_tauri(before, after):
+    if not (
+        before.get("use_rust") is True
+        and before.get("rust_verified_distribution")
+        and not before.get("use_tauri")
+        and after.get("use_tauri") is True
+        and not after.get("use_rust")
+    ):
+        return False
+    targets = set(before["rust_release_targets"])
+    if not (
+        after.get("use_gh_actions_tauri_build") is True
+        and after.get("tauri_native_pr_distribution") is True
+        and after.get("use_gh_actions_native_pr") is True
+        and (after.get("tauri_distribution_smoke") or after.get("tauri_distribution_smoke_script"))
+        and targets <= set(after["tauri_release_targets"])
+        and targets <= set(after["tauri_native_pr_targets"])
+    ):
+        raise ValueError(
+            "verified Rust CLI migration requires Tauri release and native PR ZIP smoke "
+            "on every previous Rust release target"
+        )
+    return True
 
 
 def check(base_path, head_path, canonical, head_commit=None):
@@ -469,9 +517,14 @@ def check(base_path, head_path, canonical, head_commit=None):
         migration = old if old_sha == new_sha else (
             new if old_values == new_values else render(canonical, new_sha, old_values, root / "migration")
         )
-        failures = differences(base, head, old, new, migration, rules, chrome_to_tauri)
-        if chrome_to_tauri:
-            failures.extend(disabled_checks(old, new))
+        # Read canonical rendered answers, which include defaults and validated types.
+        previous, proposed = (
+            yaml.safe_load(profile.read(".copier-answers.yml")) for profile in (old, new)
+        )
+        rust_to_tauri = RUST_CLI_DISTRIBUTION <= old.files and rust_cli_to_tauri(previous, proposed)
+        failures = differences(base, head, old, new, migration, rules, chrome_to_tauri, rust_to_tauri)
+        if chrome_to_tauri or rust_to_tauri:
+            failures.extend(disabled_checks(previous, proposed, RUST_CLI_CHECKS if rust_to_tauri else ()))
     if failures:
         raise ValueError("unapproved local changes; update repo-template first:\n- " +
                          "\n- ".join(failures))

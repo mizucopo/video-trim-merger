@@ -16,7 +16,7 @@ Tap 側 workflow は事前に main へ配置し、登録済みアプリの公開
 
 1. 専用 GitHub App を作り、`mizucopo/homebrew-tap` だけにインストールします。Repository permissions は Actions read/write と暗黙の Metadata read-only のみ。Contents・Administration・Secrets・Workflows 権限や Webhook は不要です。Actions write は起動以外の Actions 操作も含み、名前付き workflow だけの権限ではありません。
 2. 利用先 repository に変数 `HOMEBREW_TAP_APP_CLIENT_ID` と secret `HOMEBREW_TAP_APP_PRIVATE_KEY` を登録します。秘密鍵は所有者が GitHub の安全な入力欄に直接登録し、チャット・コード・ログには載せません。
-   - 固定した `actions/create-github-app-token` v3.3.0 は [`client-id` を定義し、`app-id` を非推奨にしています](https://github.com/actions/create-github-app-token/blob/64ab729a6294000f5aa4a4bc0b73d1f32bc45510/action.yml#L7-L13)。変数には App の Client ID を使います。
+   - 固定した `actions/create-github-app-token` v3.4.0 は [`client-id` を定義し、`app-id` を非推奨にしています](https://github.com/actions/create-github-app-token/blob/f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc/action.yml#L7-L13)。変数には App の Client ID を使います。
 3. Tap の受信・検証・公開の設定を完了し、まず Tap 側で dry run を確認します。
 4. 利用先の変数 `HOMEBREW_TAP_NOTIFY_ENABLED=true` を設定します。この変数が未設定または false の間、通知ジョブは実行しません。
 
