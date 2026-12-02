@@ -2855,7 +2855,7 @@ HOSTED_RUNNER_UNACQUIRED = (
     "The job was not acquired by Runner of type hosted even after multiple attempts"
 )
 TAURI_PLATFORMS = ["linux-x86_64", "windows-x64", "windows-arm64", "macos-arm64"]
-TAURI_RELEASE_PLATFORMS = ["windows-x64", "windows-arm64", "macos-arm64"]
+TAURI_RELEASE_PLATFORMS = ["linux-x86_64", "windows-x64", "windows-arm64", "macos-arm64"]
 REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 RELEASE_ALERT_BOT = "github-actions[bot]"
 

@@ -11,12 +11,14 @@ project_name: video-trim-merger
 project_version: 0.1.0
 repo_template_policy_ruleset_source: false
 rust_version: stable
-tauri_distribution_licenses: []
+tauri_distribution_licenses:
+- docs/THIRD-PARTY-NOTICES.txt
 tauri_distribution_smoke: true
 tauri_distribution_smoke_script: ''
 tauri_identifier: dev.mizu.video-trim-merger
-tauri_native_pr_distribution: false
+tauri_native_pr_distribution: true
 tauri_native_pr_targets:
+- x86_64-unknown-linux-gnu
 - x86_64-pc-windows-msvc
 - aarch64-pc-windows-msvc
 tauri_package_name: video-trim-merger
@@ -24,6 +26,7 @@ tauri_product_name: Video Trim Merger
 tauri_release_commit: main
 tauri_release_native_hook: false
 tauri_release_targets:
+- x86_64-unknown-linux-gnu
 - x86_64-pc-windows-msvc
 - aarch64-pc-windows-msvc
 - aarch64-apple-darwin

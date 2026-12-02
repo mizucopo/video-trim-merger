@@ -1,6 +1,6 @@
 # Video Trim Merger
 
-選んだ動画の不要区間をカットし、1本に結合する Windows・macOS 向けデスクトップ GUI です。
+選んだ動画の不要区間をカットし、1本に結合する Linux・Windows・macOS 向けデスクトップ GUI です。
 
 ## ダウンロードと起動
 
@@ -8,9 +8,37 @@
 
 | 対象                              | ZIP                                             |
 | --------------------------------- | ----------------------------------------------- |
+| Linux x86_64                      | `video-trim-merger-<version>-linux-x86_64.zip`  |
 | Windows x64                       | `video-trim-merger-<version>-windows-x64.zip`   |
 | Windows ARM64                     | `video-trim-merger-<version>-windows-arm64.zip` |
 | Apple Silicon（M シリーズ）の Mac | `video-trim-merger-<version>-macos-arm64.zip`   |
+
+### Linux
+
+Linux x86_64 版は Ubuntu 22.04 でビルドしています。デスクトップ環境で、WebKitGTK 4.1、GTK 3、動画プレビュー用の GStreamer プラグインを用意します。Ubuntu 22.04 では次のコマンドでインストールできます。
+
+```sh
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 gstreamer1.0-plugins-good gstreamer1.0-libav curl unzip
+```
+
+1. `libx264` を含む FFmpeg と ffprobe をインストールし、`PATH` に追加します。CI では FFmpeg 8.1 系を使用しています。Ubuntu 22.04 標準の FFmpeg 4.4 には一部の書き出し処理で使うオプションがないため、`linux64-gpl` の 8.1 系を利用できます。[FFmpeg Builds の Releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)
+2. アプリの ZIP を `unzip` で展開し、端末で展開先に移動します。動画をプレビューするには、Tauri 2.13 が指定する GStreamer プラグインを展開先に追加します。ダウンロード後に、Tauri が公開している SHA-256 と照合します。
+
+   ```sh
+   mkdir -p gstreamer-1.0 &&
+     curl -fL -o gstreamer-1.0/libgsttauriasset.so \
+       https://github.com/tauri-apps/tauri-gstreamer-plugin/releases/download/gst-plugin-tauri-v0.0.2/libgsttauriasset-x86_64.so &&
+     printf '%s  %s\n' 7e94585bd146e20022df4fee574f10967840bae9ded3b5099a13b182cdb0d2f8 \
+       gstreamer-1.0/libgsttauriasset.so | sha256sum -c -
+   ```
+
+3. ハッシュの照合が通ったら、展開先で次のコマンドを実行します。
+
+   ```sh
+   GST_PLUGIN_PATH="$PWD/gstreamer-1.0${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}" ./video-trim-merger
+   ```
+
+   保存ダイアログでは新しいファイル名を指定し、ハードリンクをサポートする Linux のファイルシステム（ext4 など）に保存します。
 
 ### Windows
 
@@ -57,7 +85,7 @@ npm run tauri -- icon src-tauri/icons/app-icon.svg --output "$icon_dir" &&
 3. 必要に応じて **結合順**をドラッグで変更します。除外区間を追加・変更・削除したら **除外区間を適用** を押します。未適用の編集がある状態で保存を押すと、適用を促す案内が表示されます。1本だけ選んだ場合は、除外区間を設定し、適用後に残る区間があるときに保存できます。2本以上を選んでいて除外区間を編集していなければ、そのまま保存できます。
 4. **名前を付けて保存**を押し、OS 標準の保存ダイアログでフォルダとファイル名を指定します。最初に開くのは、動画の検索に選んだフォルダです。初期名にはチェックした素材の最も早い撮影日を使い、撮影日がすべて不明なら `merged.mp4` を提案します。同名があるときは空き番号を付けます。
 5. そのまま連結できる映像と音声は無劣化でコピーします。正確な切断や形式差により変換が必要な場合は、対象の素材・トラックと変換設定を確認して承認します。始点と途中の時刻が揃った音声が末尾でわずかに短い場合は、そのトラックの不足分を無音で補います。部分変換の結果を検証できず再エンコードの範囲を広げる場合は、理由を表示して改めて承認を求めます。検証済みの MP4 には採用・除外・未処理区間の編集記録が入り、書き出し完了画面でも確認できます。
-6. macOS の書き出し完了画面では、**動画を確認する** で保存した MP4 を既定のプレイヤーで開けます。既定の選択は **元動画を残す** です。**ゴミ箱に移す** を選ぶと、表示された元動画だけをゴミ箱へ移します。移せなかった場合はファイル名と理由を表示します。Windows では、書き出し完了画面に表示された保存先から MP4 を開けます。
+6. macOS の書き出し完了画面では、**動画を確認する** で保存した MP4 を既定のプレイヤーで開けます。既定の選択は **元動画を残す** です。**ゴミ箱に移す** を選ぶと、表示された元動画だけをゴミ箱へ移します。移せなかった場合はファイル名と理由を表示します。Linux と Windows では、書き出し完了画面に表示された保存先から MP4 を開けます。
 
 不要区間のスキャンや書き出しの準備・連結・再エンコード中に **Esc** を押すと、処理の中止を確認できます。確認画面で **処理を続ける** を選ぶか、もう一度 **Esc** を押すと処理が続きます。**処理を中止** した後も、同じ選択と除外区間でやり直せます。**出力を確定中** と表示されている間は保存の完了を待ちます。
 
@@ -79,3 +107,5 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored
 ```
 
 後者は `libx264` と `libx265` を含む FFmpeg を使い、合成した素材の無劣化結合、4K と 1080p の部分変換、短い音声トラックの補正、映像と音声の同期、HDR と回転情報の保持を検証します。
+
+配布 ZIP には第三者ライセンス文書を同梱しています。配布依存のロックファイルを変更する際は、対象バージョンのライセンスと通知も更新してください。[第三者ライセンス文書](docs/THIRD-PARTY-NOTICES.txt)
