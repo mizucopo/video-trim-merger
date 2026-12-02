@@ -13,7 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
-      POLICY_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # pull_request_target runs from the default branch; pull_request.base.sha can be stale.
+      POLICY_BASE_SHA: ${{ github.sha }}
       POLICY_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       POLICY_PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
@@ -21,8 +22,8 @@ jobs:
         shell: bash
         run: |
           if ! [[ "$POLICY_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$POLICY_HEAD_SHA" =~ ^[0-9a-f]{40}$ &&
-                  "$POLICY_PR_NUMBER" =~ ^[1-9][0-9]*$ && "$GITHUB_SHA" == "$POLICY_BASE_SHA" ]]; then
-            echo "::error::GitHub did not provide matching base and PR event inputs."
+                  "$POLICY_PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::GitHub did not provide valid base and PR event inputs."
             exit 1
           fi
       - name: Check out trusted base

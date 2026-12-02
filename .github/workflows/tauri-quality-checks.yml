@@ -10,9 +10,13 @@ permissions:
 jobs:
   tauri-quality-checks:
     runs-on: ubuntu-latest
+    env:
+      NATIVE_PR_TARGET: x86_64-unknown-linux-gnu
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -23,6 +27,7 @@ jobs:
         run: rustup show
 
       - name: Install Tauri Linux dependencies
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -31,6 +36,11 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libxdo-dev
+
+      - name: Run project preflight
+        timeout-minutes: 5
+        shell: bash
+        run: bash scripts/native-pr-hook.sh before
 
       - name: Install dependencies
         run: |
@@ -49,17 +59,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            platform: linux-x86_64
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
+            platform: windows-x64
           - target: aarch64-pc-windows-msvc
             runner: windows-11-arm
+            platform: windows-arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
       NATIVE_PR_TARGET: ${{ matrix.target }}
+      RUST_TARGET: ${{ matrix.target }}
+      ARTIFACT_PLATFORM: ${{ matrix.platform }}
+      ZIP_PREFIX: tauri-pr
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,8 +94,21 @@ jobs:
           rustup show
           rustup target add "$NATIVE_PR_TARGET"
 
+      - name: Install Tauri Linux dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libxdo-dev xvfb xauth
+
       - name: Run project preflight
         timeout-minutes: 5
+        shell: bash
         run: bash scripts/native-pr-hook.sh before
 
       - name: Install locked Node dependencies and build frontend assets
@@ -96,7 +127,210 @@ jobs:
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml \
             --target "$NATIVE_PR_TARGET" --all-targets --all-features
-
       - name: Run project native verification
-        timeout-minutes: 5
+        timeout-minutes: 20
+        shell: bash
         run: bash scripts/native-pr-hook.sh after
+
+      - name: Build Windows application
+        if: runner.os == 'Windows'
+        shell: bash
+        run: npm run tauri -- build --target "$RUST_TARGET" --no-bundle
+
+      - name: Build Linux application
+        if: runner.os == 'Linux'
+        shell: bash
+        run: npm run tauri -- build --target "$RUST_TARGET" --no-bundle
+
+      - name: Build macOS application
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: npm run tauri -- build --target "$RUST_TARGET" --bundles app
+
+      - name: Create Windows distribution ZIP
+        if: runner.os == 'Windows'
+        id: windows-zip
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "Could not locate the Cargo target directory." }
+          $releaseDir = Join-Path (Join-Path $metadata.target_directory $env:RUST_TARGET) "release"
+          $applications = @(Get-ChildItem -LiteralPath $releaseDir -Filter "*.exe" -File)
+          if ($applications.Count -ne 1) { throw "Expected exactly one Windows application in $releaseDir." }
+          $artifactDir = Join-Path $env:RUNNER_TEMP "tauri-artifacts"
+          New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
+          $zipPath = Join-Path $artifactDir "$($env:ZIP_PREFIX)-$($env:ARTIFACT_PLATFORM).zip"
+          $distributionFiles = @(
+            $applications[0].FullName,
+            "docs/THIRD-PARTY-NOTICES.txt"
+          )
+          foreach ($path in $distributionFiles) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Windows distribution file: $path" }
+          }
+          Compress-Archive -LiteralPath $distributionFiles -DestinationPath $zipPath
+          "path=$zipPath" >> $env:GITHUB_OUTPUT
+
+      - name: Create macOS distribution ZIP
+        if: runner.os == 'macOS'
+        id: macos-zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          cargo_target_dir="$(
+            cd src-tauri
+            cargo metadata --no-deps --format-version 1 |
+              node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).target_directory'
+          )"
+          bundle_dir="$cargo_target_dir/$RUST_TARGET/release/bundle/macos"
+          applications=("$bundle_dir"/*.app)
+          if [ "${#applications[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one macOS application in $bundle_dir."
+            exit 1
+          fi
+          artifact_dir="$RUNNER_TEMP/tauri-artifacts"
+          mkdir -p "$artifact_dir"
+
+
+
+
+          for license in "THIRD-PARTY-NOTICES.txt"; do
+            resource="${applications[0]}/Contents/Resources/licenses/$license"
+            if [ ! -f "$resource" ] || ! cmp -s "docs/$license" "$resource"; then
+              echo "::error::Missing or different macOS license resource: $resource"
+              exit 1
+            fi
+          done
+          ditto -c -k --keepParent "${applications[0]}" \
+            "$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip"
+          echo "path=$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Create Linux distribution ZIP
+        if: runner.os == 'Linux'
+        id: linux-zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_target_dir="$(
+            cd src-tauri
+            cargo metadata --no-deps --format-version 1 |
+              node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).target_directory'
+          )"
+          release_dir="$cargo_target_dir/$RUST_TARGET/release"
+          applications=()
+          for candidate in "$release_dir"/*; do
+            if [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]]; then
+              applications+=("$candidate")
+            fi
+          done
+          if [ "${#applications[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one executable in $release_dir."
+            exit 1
+          fi
+          executable="${applications[0]}"
+          header="$(LC_ALL=C readelf --file-header "$executable")"
+          if ! grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64$' <<< "$header"; then
+            echo "::error::Expected an x86_64 ELF executable."
+            exit 1
+          fi
+          staging="$(mktemp -d "$RUNNER_TEMP/tauri-stage.XXXXXX")"
+          trap 'rm -rf "$staging"' EXIT
+          install -m 755 "$executable" "$staging/"
+          for license in "docs/THIRD-PARTY-NOTICES.txt"; do
+            if [ -e "$staging/${license##*/}" ]; then
+              echo "::error::Linux distribution filename collision: $license"
+              exit 1
+            fi
+            install -m 644 "$license" "$staging/"
+          done
+          artifact_dir="$RUNNER_TEMP/tauri-artifacts"
+          mkdir -p "$artifact_dir"
+          zip_path="$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip"
+          zip -q -j "$zip_path" "$staging"/*
+          unzip -tq "$zip_path"
+          echo "path=$zip_path" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test Windows distribution ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          ZIP_PATH: ${{ steps.windows-zip.outputs.path }}
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP "tauri-smoke"
+          Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $destination
+          $applications = @(Get-ChildItem -LiteralPath $destination -Filter "*.exe" -File)
+          if ($applications.Count -ne 1) { throw "Expected exactly one extracted Windows application." }
+          $process = Start-Process -FilePath $applications[0].FullName -WorkingDirectory $destination -PassThru
+          try {
+            if ($process.WaitForExit(5000)) { throw "Extracted Windows application exited during startup (exit $($process.ExitCode))." }
+          } finally {
+            if (-not $process.HasExited) { Stop-Process -InputObject $process -Force }
+          }
+
+      - name: Smoke test macOS distribution ZIP
+        if: runner.os == 'macOS'
+        shell: bash
+        timeout-minutes: 5
+        env:
+          ZIP_PATH: ${{ steps.macos-zip.outputs.path }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          destination="$(mktemp -d "$RUNNER_TEMP/tauri-smoke.XXXXXX")"
+          ditto -x -k "$ZIP_PATH" "$destination"
+          applications=("$destination"/*.app)
+          if [ "${#applications[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one extracted macOS application."
+            exit 1
+          fi
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${applications[0]}/Contents/Info.plist")"
+          "${applications[0]}/Contents/MacOS/$executable" &
+          app_pid=$!
+          trap 'kill -KILL "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+          sleep 5
+          if ! kill -0 "$app_pid" 2>/dev/null; then
+            echo "::error::Extracted macOS application exited during startup."
+            exit 1
+          fi
+
+      - name: Smoke test Linux distribution ZIP
+        if: runner.os == 'Linux'
+        shell: bash
+        timeout-minutes: 5
+        env:
+          ZIP_PATH: ${{ steps.linux-zip.outputs.path }}
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+        run: |
+          set -euo pipefail
+          destination="$(mktemp -d "$RUNNER_TEMP/tauri-smoke.XXXXXX")"
+          unzip -q "$ZIP_PATH" -d "$destination"
+          applications=()
+          for candidate in "$destination"/*; do
+            if [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]]; then
+              applications+=("$candidate")
+            fi
+          done
+          if [ "${#applications[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one extracted Linux application."
+            exit 1
+          fi
+          cd "$destination"
+          dbus-run-session -- xvfb-run -a bash -e -s -- "${applications[0]}" <<'BASH'
+          "$1" &
+          app_pid=$!
+          trap 'kill -KILL "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+          sleep 5
+          if ! kill -0 "$app_pid" 2>/dev/null; then
+            echo "::error::Extracted Linux application exited during startup."
+            exit 1
+          fi
+          BASH
+      - name: Retain verified Tauri PR distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.windows-zip.outputs.path || steps.macos-zip.outputs.path || steps.linux-zip.outputs.path }}
+          archive: false
+          if-no-files-found: error
