@@ -19,6 +19,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest",
+    "test:coverage": "vitest run --coverage",
     "test:run": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
@@ -34,6 +35,7 @@
     "prettier": "^3.9.10",
     "typescript": "^7.0.2",
     "vite": "^8.4.0",
+    "@vitest/coverage-v8": "^5.1.2",
     "vitest": "^5.1.2"
   }
 }

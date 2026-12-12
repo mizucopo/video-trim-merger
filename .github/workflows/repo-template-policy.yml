@@ -114,24 +114,40 @@ jobs:
           authorization=$(printf 'x-access-token:%s' "$POLICY_READ_TOKEN" | base64 | tr -d '\n')
           unset POLICY_READ_TOKEN
 
+          remote_git() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+              GIT_CONFIG_VALUE_0="Authorization: Basic $authorization" \
+              git -C trusted-base -c http.lowSpeedLimit=1 -c http.lowSpeedTime=15 "$@"
+          }
+
+          current_refs() {
+            local refs head_ref="refs/pull/$1/head"
+            refs=$(remote_git ls-remote --refs origin "$GITHUB_REF" "$head_ref") &&
+              grep -Fxq "$POLICY_BASE_SHA"$'\t'"$GITHUB_REF" <<< "$refs" &&
+              grep -Fxq "$2"$'\t'"$head_ref" <<< "$refs"
+          }
+
           check_pr() {
-            local number=$1 head=$2 candidate parents
-            # Fetch the candidate as Git objects. Scope authentication to Git.
-            if ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
-                GIT_CONFIG_VALUE_0="Authorization: Basic $authorization" \
-                git -C trusted-base fetch --no-tags --no-recurse-submodules --depth=2 origin \
-                "+refs/pull/$number/merge:refs/template-policy/candidate" ||
-                ! candidate=$(git -C trusted-base rev-parse --verify 'refs/template-policy/candidate^{commit}') ||
-                ! parents=$(git -C trusted-base show -s --format='%P' "$candidate"); then
-              echo "::error::Could not read the proposed merge for PR #$number."
-              return 1
-            fi
-            if [[ "$parents" != "$POLICY_BASE_SHA $head" ]]; then
-              echo "::error::The proposed merge for PR #$number does not match the selected base and head."
-              return 1
-            fi
-            python -I trusted-base/.github/scripts/check-template-policy.py \
-              --base trusted-base --head trusted-base --head-commit "$candidate" --template canonical-template
+            local number=$1 head=$2 delay candidate parents result=0
+            reason="Base or head changed or could not be read."
+            for delay in 0 1 2; do
+              if (( delay )); then sleep "$delay"; fi
+              current_refs "$number" "$head" || return 2
+              # Read Git objects only. Never reuse a previous PR's ref after a failed fetch.
+              if remote_git fetch --no-tags --no-recurse-submodules --depth=2 origin "refs/pull/$number/merge" &&
+                  candidate=$(git -C trusted-base rev-parse --verify 'FETCH_HEAD^{commit}') &&
+                  parents=$(git -C trusted-base show -s --format='%P' "$candidate") &&
+                  [[ "$parents" == "$POLICY_BASE_SHA $head" ]]; then
+                python -I trusted-base/.github/scripts/check-template-policy.py \
+                  --base trusted-base --head trusted-base --head-commit "$candidate" --template canonical-template || result=$?
+                reason="Base or head changed during the check or could not be read."
+                current_refs "$number" "$head" || return 2
+                reason="The policy checker could not complete."
+                return "$result"
+              fi
+            done
+            reason="Merge candidate unavailable or stale after 3 attempts."
+            return 2
           }
 
           rows=$(jq -er '.[] | [.number, .head] | @tsv' <<< "$POLICY_PRS")
@@ -145,12 +161,17 @@ jobs:
             printf "## PR [#%s](%s/%s/pull/%s) at \`%s\`\n\n" \
               "$number" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$number" "$head" >> "$GITHUB_STEP_SUMMARY"
             echo "::group::Check PR #$number at $head"
-            if check_pr "$number" "$head"; then
-              echo "Passed." >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "Failed. See the job log for details." >> "$GITHUB_STEP_SUMMARY"
-              status=1
-            fi
+            result=0
+            check_pr "$number" "$head" || result=$?
+            case "$result" in
+              0) echo "Passed." >> "$GITHUB_STEP_SUMMARY" ;;
+              3) echo "Policy violation. See the job log for details." >> "$GITHUB_STEP_SUMMARY" ;;
+              *)
+                echo "::error::PR #$number not checked. $reason"
+                echo "Not checked. $reason" >> "$GITHUB_STEP_SUMMARY"
+                ;;
+            esac
+            if (( result )); then status=1; fi
             echo '::endgroup::'
           done <<< "$rows"
           exit "$status"

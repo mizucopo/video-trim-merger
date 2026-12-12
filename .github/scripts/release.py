@@ -1127,7 +1127,10 @@ def policy_at(git, commit):
     if tag_modes:
         require(
             len(tag_modes) == 1
-            and all(publish[mode] is True for mode in tag_modes)
+            and (
+                publish.get("python_tag_numbering") == "auto"
+                or all(publish[mode] is True for mode in tag_modes)
+            )
             and version["scheme"] == "semver"
             and publish["github_release"] is True
             and not publish["images"],
@@ -1153,12 +1156,12 @@ def policy_at(git, commit):
     return policy
 
 
-def numbering_tag_marker(policy):
-    publish = policy["publication"]
-    return next(
-        (marker for mode, marker in NUMBERING_TAG_MARKERS.items() if mode in publish),
-        None,
-    )
+def python_numbering_destination():
+    # This workflow only runs on main. Freeze the choice on the candidate so
+    # later jobs and reruns never reinterpret a change in branch protection.
+    protected = os.environ.get("GITHUB_REF_PROTECTED", "").lower()
+    require(protected in ("true", "false"), "Expected GITHUB_REF_PROTECTED on main")
+    return "tag" if protected == "true" else "main"
 
 
 def classification(pr):
@@ -1193,7 +1196,15 @@ def record_at(git, commit):
             key, sep, value = line.partition(":")
             require(sep and key[8:] not in fields, "Invalid release commit trailers")
             fields[key[8:]] = value.strip()
+    policy = policy_at(git, commit)
+    publish = policy["publication"]
     required_fields = {"Source", "Run", "Tag", "Version", "PRs"}
+    if publish.get("python_tag_numbering") == "auto":
+        required_fields.add("Python-Commit")
+        require(
+            fields.get("Python-Commit") in ("main", "tag"),
+            "Invalid Python release destination",
+        )
     require(set(fields) - {"Base"} == required_fields, "Invalid release commit record")
     require(
         SHA.fullmatch(fields["Source"]) and fields["Run"].isdigit(),
@@ -1204,7 +1215,6 @@ def record_at(git, commit):
         == [commit, fields["Source"]],
         "Release source must be the sole parent",
     )
-    policy = policy_at(git, commit)
     require(
         read_version(git, commit, policy) == fields["Version"],
         "Release version differs from its record",
@@ -1228,8 +1238,10 @@ def record_at(git, commit):
         "Invalid release numbering baseline",
     )
     fields["commit"] = commit
-    if marker := numbering_tag_marker(policy):
-        fields["tag_marker"] = marker
+    # Legacy Python and Tauri tag policies have no destination trailer.
+    for mode, marker in NUMBERING_TAG_MARKERS.items():
+        if mode in publish and fields.get("Python-Commit") != "main":
+            fields["tag_marker"] = marker
     return fields
 
 
@@ -1813,6 +1825,8 @@ def prepare(git, gh, run_id, control_commit=None):
         f"Release-Tag: {plan['release_tag']}\n"
         f"Release-Version: {version}\nRelease-PRs: {number}\nRelease-Base: {base}\n"
     )
+    if policy["publication"].get("python_tag_numbering") == "auto":
+        message += f"Release-Python-Commit: {python_numbering_destination()}\n"
     commit = git.commit(tree, main, message)
     ref = candidate_ref(run_id)
     try:
@@ -2444,17 +2458,25 @@ def build_rust_distribution(git, plan, release_sha, target, directory):
         platform.system() == system and machine == architecture,
         "Rust distribution requires a native runner for build and startup smoke",
     )
+    require(
+        (Path(git.root) / "Cargo.lock").is_file(),
+        "Commit Cargo.lock before building distributions",
+    )
     package = rust_package(git)
     metadata = json.loads(
-        run("cargo", "metadata", "--no-deps", "--format-version=1", cwd=git.root)
+        run(
+            "cargo",
+            "metadata",
+            "--locked",
+            "--no-deps",
+            "--format-version=1",
+            cwd=git.root,
+        )
     )
     entry = next(p for p in metadata["packages"] if p["name"] == package)
     targets = [t for t in entry["targets"] if "bin" in t["kind"]]
     binaries = []
     if targets:
-        # The old quality gate created an optional lock before the locked build.
-        if not (Path(git.root) / "Cargo.lock").exists():
-            run("cargo", "generate-lockfile", cwd=git.root)
         build = run(
             "cargo",
             "build",
@@ -3523,7 +3545,6 @@ def main():
     )
     parser.add_argument("--root", default=".")
     parser.add_argument("--image-tag")
-    parser.add_argument("--verify-target-sha", action="store_true")
     parser.add_argument("--draft-response", type=Path)
     parser.add_argument("--path")
     read_mode = parser.add_mutually_exclusive_group()
@@ -3620,9 +3641,7 @@ def main():
                     gh,
                     plan["publication"],
                     git=git,
-                    target_sha=os.environ["RELEASE_SHA"]
-                    if args.verify_target_sha or tag_oid
-                    else None,
+                    target_sha=os.environ["RELEASE_SHA"] if tag_oid else None,
                     tag_oid=tag_oid,
                 )
             }

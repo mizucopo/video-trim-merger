@@ -111,7 +111,7 @@ upstream-revision でも公開する PR には [分類ラベルと理由](../CON
 
 Docker Release（Rust の有無にかかわらず）と Docker project pipeline は新規 Release を draft として作り、最終 image 照会と配布案内の本文更新が成功した時点で公開する。照会・本文更新が失敗した場合は draft のまま元 run を再実行する。
 
-`use_rust=true` の汎用 Release・Docker Release は `rust_release_targets` で通常の Rust CLI / Exporter の配布対象を選ぶ。既定は既存の Linux x64（GNU）。root Cargo package の default features で有効な全 executable を同梱し、library のみ・無効な optional CLI のみの場合は配布 archive を作らない。Tauri の bundle 経路とは独立しており、Python のみの project や Docker project pipeline にこの配布 job は生成しない。
+`use_rust=true` の汎用 Release・Docker Release では、次の4対象すべてに Rust CLI を配布する。`tests/release_smoke.py` があれば、PR と公開の両方で作成済みアーカイブを検証する。root Cargo package の default features で有効な全 executable を同梱し、library のみ・無効な optional CLI のみの場合は配布 archive を作らない。Tauri の bundle 経路とは独立しており、Python のみの project や Docker project pipeline にこの配布 job は生成しない。
 
 | Rust target                | Native runner                  | Archive                               |
 | -------------------------- | ------------------------------ | ------------------------------------- |
@@ -122,7 +122,7 @@ Docker Release（Rust の有無にかかわらず）と Docker project pipeline 
 
 各 archive の隣に `<archive>.sha256` を添付する。形式は SHA-256 の小文字 hexadecimal、空白二つ、archive の実名、改行。既存 Linux の archive 名・default features・実行権限を維持する。Windows は `.exe`、macOS/Linux は executable を archive 直下へ置く。tag の `+build` は実名に保持し、`/` 等はファイル名で percent encode、upload URL ではさらに transport 用 encode を行う。添付ファイルは GitHub の Assets に表示される。
 
-採番 commit にある `.github/release.json` の `publication.rust.targets` から matrix を読み、全 runner が同じ `release_sha` を checkout・採番記録と候補 SHA を検証する。既存設定で optional な `Cargo.lock` が無い binary project は、旧品質 gate と同様に `cargo generate-lockfile` で build 前に作る。存在する lock は保持し、library のみなら作らない。各 runner は `cargo build --release --locked --package <package> --bins --target <target>` の Cargo artifact から実行ファイルを集め、archive を別 directory へ展開し、各 executable を `smoke_args`（既定 `["--help"]`）で起動する。起動の timeout は各 30 秒。native OS / CPU と target が一致しなければ失敗する。ARM64 クロスビルド成功を実行確認として扱わない。依存機能の実動作や署名・notarization・一般利用者環境での起動は、この最小 smoke と別の製品検証である。
+採番 commit にある `.github/release.json` の `publication.rust.targets` から matrix を読み、全 runner が同じ `release_sha` を checkout・採番記録と候補 SHA を検証する。ルートの `Cargo.lock` を必ずコミットする。各 runner は `cargo build --release --locked --package <package> --bins --target <target>` の Cargo artifact から実行ファイルを集め、archive を別 directory へ展開し、各 executable を `smoke_args`（既定 `["--help"]`）で起動する。起動の timeout は各 30 秒。native OS / CPU と target が一致しなければ失敗する。ARM64 クロスビルド成功を実行確認として扱わない。依存機能の実動作や署名・notarization・一般利用者環境での起動は、この最小 smoke と別の製品検証である。
 
 全 target の build・展開・起動成功後、共通公開 job が manifest の commit/tag/target/package/native smoke、archive 名・内容・checksum と target 間の executable 一致を検証する。不足・不一致では公開しない。全 archive と checksum の upload と照会、Docker の場合は image 照会、Docker image 参照の本文更新が揃った時点で draft を公開する。検証が失敗したときは正式タグを発行しない。タグ発行後の失敗ではタグと draft を保持する。元 run の再実行は正式タグに記録した検証済み archive を使い、不足分と incomplete asset のみ継続する。既存の完成済み checksum が archive と違えば停止する。公開済み Release の不足 asset は補完せず停止する。
 
@@ -132,7 +132,7 @@ Docker Release（Rust の有無にかかわらず）と Docker project pipeline 
 
 ```json
 "rust": {
-  "targets": ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "aarch64-apple-darwin"],
+  "targets": ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "aarch64-apple-darwin"],
   "smoke_args": ["--help"],
   "stage_command": ["python", "scripts/package-release.py"]
 }
@@ -142,14 +142,9 @@ Docker Release（Rust の有無にかかわらず）と Docker project pipeline 
 
 ### Copier 更新
 
-clean な専用 branch で上流を更新し、必要な対象を選択する。通常の three-way update を使い、回答だけを変更する場合は `--vcs-ref=:current:` にする。
-
-```sh
-copier update --trust --defaults --vcs-ref HEAD \
-  -d 'rust_release_targets=["x86_64-unknown-linux-gnu","x86_64-pc-windows-msvc","aarch64-pc-windows-msvc","aarch64-apple-darwin"]'
-```
-
-`.copier-answers.yml`、`release.json`、通常または Docker Release、`release.py`、製品の依存導入 step・stage hook の差分と競合を確認する。旧 Linux 固定処理から更新すると checksum 添付と native build job が追加される。Linux 配布を維持する製品は Linux target を残す。生成・更新テスト、製品の品質 gate、選択した全 OS/CPU の archive 展開と起動を PR で検証し、未実機確認の範囲を記載する。認証・repository 設定・製品 release は更新 PR と別に扱う。
+専用の作業ブランチで `copier update --trust --defaults --vcs-ref HEAD` を実行する。
+`.github/release.json` の4対象、依存の導入手順、ステージング処理と `tests/release_smoke.py` が維持されていることを確認する。
+PR で全対象のアーカイブを展開し、起動を確認する。
 
 ### Tauri 配布
 
