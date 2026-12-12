@@ -377,6 +377,11 @@ fn executable(name: &str) -> Result<Command, String> {
         .map(|directory| Path::new(directory).join(name))
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(name));
+    // Native PR tests must use the verified tools even on hosts with Homebrew.
+    #[cfg(all(test, unix))]
+    let executable = std::env::var_os("VIDEO_TRIM_TEST_FFMPEG_DIR")
+        .map(|directory| PathBuf::from(directory).join(name))
+        .unwrap_or(executable);
     #[cfg(windows)]
     let executable = {
         let filename = format!("{name}.exe");
