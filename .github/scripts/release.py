@@ -27,6 +27,10 @@ from urllib import error, parse, request
 
 POLICY = ".github/release.json"
 TAURI_NUMBERING_TAG = "Repo Template Tauri Release "
+NUMBERING_TAG_MARKERS = {
+    "tauri_tag_numbering": TAURI_NUMBERING_TAG,
+    "python_tag_numbering": "Repo Template Python Release ",
+}
 LEVELS = {"patch", "minor", "major"}
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 # The first nonnumeric prerelease character uniquely splits the identifier.
@@ -112,6 +116,25 @@ def version_key(version, scheme):
     return core, 0, identifiers
 
 
+def policy_version_key(policy, version):
+    config = policy["version"]
+    scheme = config["scheme"]
+    if scheme != "upstream-revision":
+        return version_key(version, scheme)
+    if config.get("upstream_format") != "semver-python":
+        return version_key(version, "semver")
+    match = (
+        re.fullmatch(
+            r"([0-9][0-9A-Za-z.-]*)-python([1-9][0-9]*)\.(0|[1-9][0-9]*)", version
+        )
+        if isinstance(version, str)
+        else None
+    )
+    require(match, f"Invalid upstream version with Python variant: {version}")
+    upstream, major, minor = match.groups()
+    return (*version_key(upstream, "semver"), int(major), int(minor))
+
+
 def bump(version, level, scheme):
     require(level in LEVELS, f"Unsupported release level: {level}")
     version_key(version, scheme)
@@ -153,23 +176,12 @@ def revision_number(value):
 
 def publication(policy, version, revision=None):
     spec = policy["publication"]
-    source_commit = spec.get("tag_source_commit") is True
     if revision is not None:
-        if source_commit:
-            require(
-                re.fullmatch(r"r[0-9]+", revision),
-                "Invalid authored image revision",
-            )
-        else:
-            revision_number(revision)
+        revision_number(revision)
     context = {
         "version": version,
         "revision": revision or "r0",
-        "revision_suffix": (
-            f"-{revision}"
-            if revision is not None and (source_commit or revision != "r0")
-            else ""
-        ),
+        "revision_suffix": f"-{revision}" if revision not in (None, "r0") else "",
     }
     try:
         tag = spec["release_tag"].format_map(context)
@@ -218,11 +230,12 @@ def publication(policy, version, revision=None):
         "release_paths": spec["release_paths"],
         "latest_image": spec.get("latest_image"),
         "github_release": spec["github_release"],
+        # Historical numbering records may carry an explicit classification.
         "is_prerelease": (
             spec["github_release_prerelease"]
             if "github_release_prerelease" in spec
             else policy["version"]["scheme"] != "chrome"
-            and version_key(version, "semver")[1] == 0
+            and policy_version_key(policy, version)[1] == 0
         ),
     }
 
@@ -242,8 +255,8 @@ def choose(
     scheme = policy["version"]["scheme"]
     if scheme == "upstream-revision":
         version = input_version or base_version
-        precedence = version_key(version, "semver")
-        base_precedence = version_key(base_version, "semver")
+        precedence = policy_version_key(policy, version)
+        base_precedence = policy_version_key(policy, base_version)
         require(precedence >= base_precedence, "Upstream version would decrease")
         floor = (
             revision_number(base_revision or "r0") + 1
@@ -589,9 +602,15 @@ class Git:
             .strip()
         )
 
-    def tag_object(self, commit, tag, tag_numbering=False, trailers=""):
-        ident = self.text("var", "GIT_COMMITTER_IDENT")
-        subject = f"{TAURI_NUMBERING_TAG}{tag}" if tag_numbering else f"Release {tag}"
+    def tag_object(self, commit, tag, marker=None, trailers=""):
+        headers = self.text("cat-file", "commit", commit).partition("\n\n")[0]
+        ident = next(
+            line.removeprefix("committer ")
+            for line in headers.splitlines()
+            if line.startswith("committer ")
+        )
+        ident = f"{ident.rsplit(' ', 2)[0]} {int(time.time())} +0000"
+        subject = f"{marker or 'Release '}{tag}"
         data = (
             f"object {commit}\ntype commit\ntag {tag}\ntagger {ident}\n\n"
             f"{subject}\n{trailers}"
@@ -602,8 +621,6 @@ class Git:
 def read_version(git, tree, policy, allow_missing=False, allow_legacy_prefix=False):
     specs = policy["version"]["sources"]
     require(specs, "No version sources declared")
-    scheme = policy["version"]["scheme"]
-    scheme = "semver" if scheme == "upstream-revision" else scheme
     values = []
     for spec in specs:
         blob = git.blob(tree, spec["path"], allow_missing)
@@ -628,12 +645,12 @@ def read_version(git, tree, policy, allow_missing=False, allow_legacy_prefix=Fal
             value = value.removeprefix("v")
         if allow_missing:
             # A new field may be absent; existing fields must still be valid.
-            version_key(value, scheme)
+            policy_version_key(policy, value)
         values.append(value)
     require(len(set(values)) <= 1, "Declared version sources disagree")
     if len(values) != len(specs):
         return None
-    version_key(values[0], scheme)
+    policy_version_key(policy, values[0])
     return values[0]
 
 
@@ -1087,19 +1104,17 @@ def policy_at(git, commit):
         "release.json requires version and publication only",
     )
     version = policy["version"]
-    if "revision_policy" in version:
+    if "upstream_format" in version:
         require(
-            version["revision_policy"] == "authored"
-            and version["scheme"] == "upstream-revision"
-            and version.get("revision_path"),
-            "Authored revisions require an upstream-revision path",
+            version["scheme"] == "upstream-revision"
+            and version["upstream_format"] in ("semver", "semver-python"),
+            "Invalid upstream_format for automatic upstream-revision",
         )
     if "initial_revision_zero" in version:
         require(
             type(version["initial_revision_zero"]) is bool
             and version["scheme"] == "upstream-revision"
-            and version.get("revision_path")
-            and version.get("revision_policy") != "authored",
+            and version.get("revision_path"),
             "initial_revision_zero requires a numbered upstream-revision path",
         )
     if "github_release_prerelease" in policy["publication"]:
@@ -1107,15 +1122,43 @@ def policy_at(git, commit):
             type(policy["publication"]["github_release_prerelease"]) is bool,
             "github_release_prerelease must be boolean",
         )
-    if "tauri_tag_numbering" in policy["publication"]:
+    publish = policy["publication"]
+    tag_modes = NUMBERING_TAG_MARKERS.keys() & publish.keys()
+    if tag_modes:
         require(
-            policy["publication"]["tauri_tag_numbering"] is True
+            len(tag_modes) == 1
+            and all(publish[mode] is True for mode in tag_modes)
             and version["scheme"] == "semver"
-            and policy["publication"]["github_release"] is True
-            and not policy["publication"]["images"],
-            "Tag-only numbering requires a Tauri SemVer Release",
+            and publish["github_release"] is True
+            and not publish["images"],
+            "Tag-only numbering requires a SemVer GitHub Release",
+        )
+    if "python_tag_numbering" in tag_modes:
+        source = {
+            "path": "pyproject.toml",
+            "format": "toml",
+            "key": ["project", "version"],
+        }
+        require(
+            version["sources"] == [source]
+            and any(
+                spec["path"] == "uv.lock"
+                and spec["format"] == "toml-lock"
+                and not spec.get("optional")
+                and not spec.get("optional_package")
+                for spec in version.get("locks", [])
+            ),
+            "Python tag-only numbering requires pyproject.toml and uv.lock",
         )
     return policy
+
+
+def numbering_tag_marker(policy):
+    publish = policy["publication"]
+    return next(
+        (marker for mode, marker in NUMBERING_TAG_MARKERS.items() if mode in publish),
+        None,
+    )
 
 
 def classification(pr):
@@ -1150,10 +1193,8 @@ def record_at(git, commit):
             key, sep, value = line.partition(":")
             require(sep and key[8:] not in fields, "Invalid release commit trailers")
             fields[key[8:]] = value.strip()
-    require(
-        set(fields) == {"Source", "Run", "Tag", "Version", "PRs"},
-        "Invalid release commit record",
-    )
+    required_fields = {"Source", "Run", "Tag", "Version", "PRs"}
+    require(set(fields) - {"Base"} == required_fields, "Invalid release commit record")
     require(
         SHA.fullmatch(fields["Source"]) and fields["Run"].isdigit(),
         "Invalid release source/run",
@@ -1182,9 +1223,13 @@ def record_at(git, commit):
         ).splitlines()
     )
     require(changed <= allowed, "Release commit changes files outside version metadata")
+    require(
+        fields.get("Base", "-") == "-" or SHA.fullmatch(fields["Base"]),
+        "Invalid release numbering baseline",
+    )
     fields["commit"] = commit
-    if policy["publication"].get("tauri_tag_numbering"):
-        fields["tag_numbering"] = True
+    if marker := numbering_tag_marker(policy):
+        fields["tag_marker"] = marker
     return fields
 
 
@@ -1196,44 +1241,49 @@ def numbered_tags(git):
         "refs/tags",
     ).split(b"\n")
     tags = []
-    marker = TAURI_NUMBERING_TAG.encode()
+    markers = tuple(marker.encode() for marker in NUMBERING_TAG_MARKERS.values())
     for row in rows:
         if not row:
             continue
         ref, oid, kind, commit, subject = row.split(b"\0", 4)
-        if kind != b"tag" or not subject.startswith(marker):
+        if kind != b"tag" or not subject.startswith(markers):
             continue
-        tag = ref.removeprefix(b"refs/tags/").decode()
+        name = ref.removeprefix(b"refs/tags/")
+        tag = name.decode()
         commit = commit.decode()
         require(
-            SHA.fullmatch(commit) and subject == marker + tag.encode(),
-            f"Invalid Tauri numbering tag: {tag}",
+            SHA.fullmatch(commit)
+            and any(subject == marker + name for marker in markers),
+            f"Invalid numbering tag: {tag}",
         )
-        tags.append((ref, oid, tag, commit))
+        tags.append((ref, oid, tag, commit, subject))
     if not tags:
         return []
     remote_rows = git.command("ls-remote", "--refs", "--tags", "origin").split(b"\n")
     remote = {ref: oid for oid, ref in (row.split(b"\t") for row in remote_rows if row)}
     result = []
-    for ref, oid, tag, commit in tags:
-        require(remote.get(ref) == oid, f"Tauri numbering tag changed: {tag}")
+    for ref, oid, tag, commit, subject in tags:
+        require(remote.get(ref) == oid, f"Numbering tag changed: {tag}")
         annotation = git.text("cat-file", "tag", oid.decode())
         headers = annotation.split("\n\n", 1)[0].splitlines()
         require(
             headers[:3] == [f"object {commit}", "type commit", f"tag {tag}"],
-            f"Tauri numbering tag does not point directly to its commit: {tag}",
+            f"Numbering tag does not point directly to its commit: {tag}",
         )
         record = record_at(git, commit)
         require(
-            record and record.get("tag_numbering") and record["Tag"] == tag,
-            f"Tauri tag does not match a numbering record: {tag}",
+            record
+            and record.get("tag_marker")
+            and record["Tag"] == tag
+            and subject == (record["tag_marker"] + tag).encode(),
+            f"Tag does not match a numbering record: {tag}",
         )
         result.append(record)
     return result
 
 
 def numbering_source(record):
-    return record["Source"] if record.get("tag_numbering") else record["commit"]
+    return record["Source"] if record.get("tag_marker") else record["commit"]
 
 
 def records(git, main):
@@ -1248,7 +1298,7 @@ def records(git, main):
         record
         for commit in commits.splitlines()
         if (record := record_at(git, commit)) is not None
-        and not record.get("tag_numbering")
+        and not record.get("tag_marker")
     ]
     tags = numbered_tags(git)
     if not tags:
@@ -1258,7 +1308,7 @@ def records(git, main):
     sources = [numbering_source(record) for record in history]
     require(
         set(sources) <= positions.keys() and len(sources) == len(set(sources)),
-        "Tauri numbering tags must identify distinct commits on main",
+        "Numbering tags must identify distinct commits on main",
     )
     require(
         len({record["Run"] for record in history}) == len(history),
@@ -1347,7 +1397,8 @@ def image_digest(image):
                 "--repository-name",
                 image["repository"],
                 "--image-ids",
-                f"imageTag={image['tag']}",
+                ("imageDigest=" if image["tag"].startswith("sha256:") else "imageTag=")
+                + image["tag"],
             ],
             capture_output=True,
         )
@@ -1477,19 +1528,10 @@ def remote_collisions(gh, plan):
 
 def prepared(git, record):
     require(not record["Tag"].startswith("-"), "Release tag must not start with '-'")
-    require(
-        git.text("rev-parse", "refs/tags/" + record["Tag"] + "^{commit}")
-        == record["commit"],
-        "Reserved release tag does not point to its numbering commit",
-    )
-    if record.get("tag_numbering"):
-        ref = "refs/tags/" + record["Tag"]
-        marker = git.text("for-each-ref", "--format=%(contents:subject)", ref)
-        require(
-            marker == TAURI_NUMBERING_TAG + record["Tag"],
-            "Reserved Tauri release tag is missing its numbering marker",
-        )
+    if record.get("tag_marker"):
         verify_tag_snapshot(git, record)
+    if "Base" not in record:
+        require(finalized_tag(git, record), "Historical numbering tag is missing")
     return {
         "publish": "true",
         "release_sha": record["commit"],
@@ -1504,7 +1546,7 @@ def verify_tag_snapshot(git, record):
     tree = update_versions(git, source, policy, record["Version"], None)
     require(
         tree == git.text("rev-parse", record["commit"] + "^{tree}"),
-        "Tauri numbering tag contains changes beyond generated version metadata",
+        "Numbering tag contains changes beyond generated version metadata",
     )
 
 
@@ -1531,57 +1573,36 @@ def verify_squash_merge(git, gh, commit, pr):
     )
 
 
-def filtered_release_paths(policy):
-    # A wake-up on controller edits must not turn implementation changes into
-    # release input. A project can still explicitly declare its own hook.
-    controller_files = {
-        POLICY,
-        ".github/scripts/release.py",
-        ".github/scripts/docker-image-pipeline.py",
-        ".github/scripts/manage-docker-image-owner.sh",
-    }
-    return [
-        safe_path(path)
-        for path in policy["publication"]["release_paths"]
-        if path not in controller_files and not path.startswith(".github/workflows/")
-    ]
-
-
-def release_filter_baseline(git, main):
-    # With no prior release record, enabling the option establishes a baseline
-    # without reserving a historical tag. Continue through later policy edits.
-    baseline = main
-    for commit in git.text(
-        "log", "--first-parent", "--format=%H", main, "--", POLICY
-    ).splitlines():
-        blob = git.blob(commit, POLICY, optional=True)
-        if (
-            not blob
-            or json.loads(blob).get("publication", {}).get("filter_release_push")
-            is not True
-        ):
-            break
-        baseline = commit
-    return baseline
-
-
-def pending_release_input_commits(git, main, last, policy):
-    paths = filtered_release_paths(policy)
-    require(paths, "Filtered release requires at least one release input path")
-    baseline = last["commit"] if last else release_filter_baseline(git, main)
-    before, after = git.entries(baseline), git.entries(main)
-    if all(before.get(path) == after.get(path) for path in paths):
-        return set()
-    return set(
-        git.text(
-            "log",
-            "--first-parent",
-            "--format=%H",
-            f"{baseline}..{main}",
-            "--",
-            *(f":(literal){path}" for path in paths),
-        ).splitlines()
+def remote_ref(git, ref):
+    row = git.text("ls-remote", "--refs", "origin", ref)
+    if not row:
+        return None
+    oid, separator, name = row.partition("\t")
+    require(
+        separator and name == ref and SHA.fullmatch(oid), f"Invalid remote ref: {ref}"
     )
+    return oid
+
+
+def candidate_ref(run_id):
+    require(str(run_id).isdigit(), "GITHUB_RUN_ID is required")
+    return f"refs/heads/automation/release-candidates/{run_id}"
+
+
+def saved_candidate(git, run_id):
+    ref = candidate_ref(run_id)
+    if not remote_ref(git, ref):
+        return None
+    tracking = "refs/remotes/origin/" + ref.removeprefix("refs/heads/")
+    git.command("fetch", "--no-tags", "origin", f"{ref}:{tracking}")
+    commit = git.text("rev-parse", tracking)
+    require(remote_ref(git, ref) == commit, "Release candidate changed during fetch")
+    record = record_at(git, commit)
+    require(
+        record and record["Run"] == str(run_id) and "Base" in record,
+        "Release candidate does not match its run",
+    )
+    return record
 
 
 def preparation_input(git, gh, run_id, control_commit=None):
@@ -1592,6 +1613,13 @@ def preparation_input(git, gh, run_id, control_commit=None):
     main = git.fetch_main()
     history = records(git, main)
     prior = next((r for r in history if r["Run"] == str(run_id)), None)
+    saved = saved_candidate(git, run_id)
+    if saved:
+        require(
+            not prior or saved == prior,
+            "Release candidate differs from finalized history",
+        )
+        return {"record": saved}
     if prior:
         return {"record": prior}
     if control_commit:
@@ -1614,24 +1642,14 @@ def preparation_input(git, gh, run_id, control_commit=None):
             )
             return None
     last = history[0] if history else None
-    if last and last.get("tag_numbering"):
+    if last and last.get("tag_marker"):
         verify_tag_snapshot(git, last)
     policy = policy_at(git, main)
-    input_commits = None
-    if (
-        os.environ.get("GITHUB_EVENT_NAME") == "push"
-        and policy["publication"].get("filter_release_push") is True
-    ):
-        input_commits = pending_release_input_commits(git, main, last, policy)
-        if not input_commits:
-            return None
-    if policy["version"].get("revision_policy") == "authored":
-        # A fresh manual run can resume the exact current frozen publication.
-        if last and last["commit"] == main:
-            if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-                return {"record": last}
-            return None
-        return {"main": main, "authored": True}
+    require(
+        policy["version"].get("revision_policy") != "authored"
+        and policy["publication"].get("tag_source_commit") is not True,
+        "Legacy Docker publication settings cannot be used for new releases",
+    )
     introduction = None
     if last:
         boundary = numbering_source(last)
@@ -1651,8 +1669,6 @@ def preparation_input(git, gh, run_id, control_commit=None):
         boundary = parents[1] if len(parents) == 2 else None
     commits = git.ancestors(main)
     pending = commits[: commits.index(boundary)] if boundary else commits
-    if input_commits is not None:
-        pending = [commit for commit in pending if commit in input_commits]
     if not pending:
         return None
     # Stop at the newest merge on main; older PR classifications are irrelevant.
@@ -1686,14 +1702,9 @@ def preparation_input(git, gh, run_id, control_commit=None):
             break
     if pr is None:
         return None
-    # Upstream numbering preserves the project-provided version; a new merged
-    # PR always publishes, including docs-only changes. Labels are irrelevant.
-    if policy["version"]["scheme"] == "upstream-revision":
-        level = None
-    else:
-        level = classification(pr)
-        if level is None:
-            return None
+    level = classification(pr)
+    if level is None:
+        return None
     return {
         "main": main,
         "last": last,
@@ -1713,72 +1724,21 @@ def intent(git, gh, run_id, control_commit=None):
     return {"publish": "true"}
 
 
-def uses_tauri_version_sources(policy):
-    version = policy["version"]
-    sources = version["sources"]
-    return (
-        version["scheme"] == "semver"
-        and {"path": "src-tauri/tauri.conf.json", "format": "json", "key": ["version"]}
-        in sources
-        and {
-            "path": "src-tauri/Cargo.toml",
-            "format": "toml",
-            "key": ["package", "version"],
-        }
-        in sources
-    )
-
-
-def chrome_to_semver(version):
-    major, minor, patch, fourth = version_key(version, "chrome")
-    require(
-        fourth == 0,
-        f"Cannot convert Chrome version {version} to SemVer: "
-        "the fourth component must be zero",
-    )
-    return f"{major}.{minor}.{patch}"
-
-
 def numbered_baseline_version(git, last, policy):
     version = policy["version"]
-    tauri = uses_tauri_version_sources(policy)
-    use_recorded_sources = version.get("use_recorded_version_sources") is True
-    if tauri or use_recorded_sources:
+    if version.get("use_recorded_version_sources") is True:
         recorded_policy = policy_at(git, last["commit"])
-        recorded_scheme = recorded_policy["version"]["scheme"]
-        if tauri and recorded_scheme == "chrome":
-            # records() already checked the numbered snapshot against the trailer.
-            # The Chrome source may predate that increment, but must also agree.
-            source = read_version(git, last["Source"], recorded_policy)
-            numbered = last["Version"]
-            require(
-                version_key(source, "chrome") <= version_key(numbered, "chrome"),
-                f"Chrome numbering record {numbered} precedes "
-                f"its source version {source}",
-            )
-            return chrome_to_semver(numbered)
-        if use_recorded_sources and recorded_scheme == version["scheme"]:
+        if recorded_policy["version"]["scheme"] == version["scheme"]:
             policy = recorded_policy
     return read_version(git, last["commit"], policy)
 
 
 def initial_baseline_version(git, baseline, introduction, policy):
-    introductory_policy = (
-        policy_at(git, introduction) if uses_tauri_version_sources(policy) else None
-    )
-    chrome_to_tauri = (
-        introductory_policy is not None
-        and introductory_policy["version"]["scheme"] == "chrome"
-    )
     baseline_policy = policy
-    if introductory_policy is not None and (
-        chrome_to_tauri
-        or (
-            policy["version"].get("use_recorded_version_sources") is True
-            and introductory_policy["version"]["scheme"] == policy["version"]["scheme"]
-        )
-    ):
-        baseline_policy = introductory_policy
+    if policy["version"].get("use_recorded_version_sources") is True:
+        introductory_policy = policy_at(git, introduction)
+        if introductory_policy["version"]["scheme"] == policy["version"]["scheme"]:
+            baseline_policy = introductory_policy
     version = read_version(
         git,
         baseline,
@@ -1789,138 +1749,238 @@ def initial_baseline_version(git, baseline, introduction, policy):
     if version is None:
         # Preserve the adoption value even when unlabeled PRs defer publication.
         baseline = introduction
-        version = read_version(
-            git, baseline, introductory_policy or policy_at(git, baseline)
-        )
-    if chrome_to_tauri:
-        version = chrome_to_semver(version)
+        version = read_version(git, baseline, policy_at(git, baseline))
     return baseline, version
 
 
-def prepare(git, gh, run_id, control_commit=None, *, tag_trailers=None):
-    for _ in range(3):
-        candidate = preparation_input(git, gh, run_id, control_commit)
-        if candidate is None:
-            return {"publish": "false"}
-        if "record" in candidate:
-            return prepared(git, candidate["record"])
-        main = candidate["main"]
-        policy = policy_at(git, main)
-        tag_numbering = policy["publication"].get("tauri_tag_numbering", False)
-        version = read_version(git, main, policy)
-        revision_path = policy["version"].get("revision_path")
-        revision = (
-            (git.blob(main, revision_path, True) or b"r0").decode().strip()
-            if revision_path
-            else None
+def prepare(git, gh, run_id, control_commit=None):
+    candidate = preparation_input(git, gh, run_id, control_commit)
+    if candidate is None:
+        return {"publish": "false"}
+    if "record" in candidate:
+        return prepared(git, candidate["record"])
+    main = candidate["main"]
+    policy = policy_at(git, main)
+    version = read_version(git, main, policy)
+    revision_path = policy["version"].get("revision_path")
+    revision = (
+        (git.blob(main, revision_path, True) or b"r0").decode().strip()
+        if revision_path
+        else None
+    )
+    number = candidate["pr"]["number"]
+    level, last = candidate["level"], candidate["last"]
+    baseline = candidate["baseline"]
+    if last:
+        base_version = numbered_baseline_version(git, last, policy)
+    else:
+        baseline, base_version = initial_baseline_version(
+            git, baseline, candidate["introduction"], policy
         )
-        if candidate.get("authored"):
-            # Adopt the version/revision already committed by the project.
-            # Preserve source bytes and bind the selected tags to the usual
-            # numbering record even when the resulting tree is unchanged.
-            plan = publication(policy, version, revision)
+    base_revision = (
+        (git.blob(baseline, revision_path, True) or b"r0").decode().strip()
+        if baseline and revision_path
+        else revision
+    )
+    last_source_version = base_version
+    if last and last.get("tag_marker"):
+        source_policy = policy_at(git, last["Source"])
+        last_source_version = read_version(git, last["Source"], source_policy)
+    explicit = version if not revision_path and version != last_source_version else None
+    # The seed revision is not a release record. For projects that
+    # formerly reserved the bare tag, probe r0 first on the initial run
+    # while retaining an explicitly seeded rN and any prior history.
+    zero_seed = policy["version"].get("initial_revision_zero", False)
+    initial = last is None and zero_seed
+    version, revision, plan = choose(
+        policy,
+        base_version,
+        level,
+        explicit,
+        lambda p: remote_collisions(gh, p),
+        base_revision=base_revision,
+        input_version=version,
+        explicit_revision=revision
+        if revision_path and (revision != base_revision or initial)
+        else None,
+        initial=initial,
+    )
+    base = last["commit"] if last else "-"
+    tree = update_versions(git, main, policy, version, revision)
+    message = (
+        f"chore(release): {plan['release_tag']}\n\nRepo-Template-Release: 1\n"
+        f"Release-Source: {main}\nRelease-Run: {run_id}\n"
+        f"Release-Tag: {plan['release_tag']}\n"
+        f"Release-Version: {version}\nRelease-PRs: {number}\nRelease-Base: {base}\n"
+    )
+    commit = git.commit(tree, main, message)
+    ref = candidate_ref(run_id)
+    try:
+        git.command("push", f"--force-with-lease={ref}:", "origin", f"{commit}:{ref}")
+    except PreparationError:
+        # An accepted push can lose its response. Always read the frozen candidate.
+        if not remote_ref(git, ref):
+            raise
+    saved = saved_candidate(git, run_id)
+    require(saved, "Release candidate was not saved")
+    return prepared(git, saved)
+
+
+def verified_files(directory):
+    root = Path(directory)
+    paths = sorted(path for path in root.rglob("*") if path.is_file())
+    require(paths, "Verified release artifacts are missing")
+    files = {}
+    for path in paths:
+        require(
+            path.resolve().is_relative_to(root.resolve()) and not path.is_symlink(),
+            f"Invalid release artifact: {path.name}",
+        )
+        files[path.relative_to(root).as_posix()] = file_sha256(path)
+    return files
+
+
+def finalized_tag(git, record):
+    ref = f"refs/tags/{record['Tag']}"
+    oid = remote_ref(git, ref)
+    if oid is None:
+        return None
+    git.command("fetch", "--no-tags", "origin", f"{ref}:{ref}")
+    require(
+        git.text("rev-parse", ref) == oid
+        and git.text("rev-parse", oid + "^{commit}") == record["commit"],
+        f"Release tag collision: {record['Tag']}",
+    )
+    if record.get("tag_marker") or "Base" in record:
+        marker = record.get("tag_marker", "Release ") + record["Tag"]
+        annotation = git.text("cat-file", "tag", oid)
+        headers, _, message = annotation.partition("\n\n")
+        require(
+            headers.splitlines()[:3]
+            == [f"object {record['commit']}", "type commit", f"tag {record['Tag']}"]
+            and message.partition("\n")[0] == marker,
+            "Release tag annotation differs from its numbering record",
+        )
+    verify_remote_tag(git, record["Tag"], oid)
+    return oid
+
+
+def tag_verification(git, oid):
+    annotation = git.text("cat-file", "tag", oid).partition("\n\n")[2]
+    lines = [
+        line.removeprefix("Release-Verification: ")
+        for line in annotation.splitlines()
+        if line.startswith("Release-Verification: ")
+    ]
+    require(len(lines) == 1, "Release tag has no unique verification record")
+    value = json.loads(lines[0])
+    require(isinstance(value, dict), "Invalid release verification record")
+    return value
+
+
+def finalize(git, gh, commit, run_id, *, verification=None, tag_trailers=None):
+    require(SHA.fullmatch(commit), "Verified release SHA must be a full commit SHA")
+    record = record_at(git, commit)
+    require(
+        record and record["Run"] == str(run_id), "Expected this run's release candidate"
+    )
+    plan = publication_at(git, commit)
+    main = git.fetch_main()
+    require(
+        record["Source"] in git.ancestors(main),
+        "Release source is no longer on the first-parent history of main",
+    )
+    if oid := finalized_tag(git, record):
+        if not record.get("tag_marker"):
             require(
-                not remote_collisions(gh, plan),
-                "Authored tag or image already exists; declare an unused revision",
+                commit in git.ancestors(main), "Finalized release is missing from main"
             )
-            tree = git.text("rev-parse", main + "^{tree}").strip()
-            numbers = []
-        else:
-            numbers = [candidate["pr"]["number"]]
-            level, last = candidate["level"], candidate["last"]
-            baseline = candidate["baseline"]
-            if last:
-                base_version = numbered_baseline_version(git, last, policy)
-            else:
-                baseline, base_version = initial_baseline_version(
-                    git, baseline, candidate["introduction"], policy
+        if "Base" in record:
+            saved = tag_verification(git, oid)
+            if verification:
+                require(
+                    saved == verification,
+                    "Verified artifacts differ from the finalized release",
                 )
-            base_revision = (
-                (git.blob(baseline, revision_path, True) or b"r0").decode().strip()
-                if baseline and revision_path
-                else revision
-            )
-            last_source_version = base_version
-            if last and last.get("tag_numbering"):
-                source_policy = policy_at(git, last["Source"])
-                last_source_version = read_version(git, last["Source"], source_policy)
-            explicit = (
-                version
-                if not revision_path and version != last_source_version
-                else None
-            )
-            # The seed revision is not a release record. For projects that
-            # formerly reserved the bare tag, probe r0 first on the initial run
-            # while retaining an explicitly seeded rN and any prior history.
-            zero_seed = policy["version"].get("initial_revision_zero", False)
-            initial = last is None and zero_seed
-            version, revision, plan = choose(
-                policy,
-                base_version,
-                level,
-                explicit,
-                lambda p: remote_collisions(gh, p),
-                base_revision=base_revision,
-                input_version=version,
-                explicit_revision=revision
-                if revision_path and (revision != base_revision or initial)
-                else None,
-                initial=initial,
-            )
-            tree = update_versions(git, main, policy, version, revision)
-        message = (
-            f"chore(release): {plan['release_tag']}\n\nRepo-Template-Release: 1\n"
-            f"Release-Source: {main}\nRelease-Run: {run_id}\n"
-            f"Release-Tag: {plan['release_tag']}\n"
-            f"Release-Version: {version}\nRelease-PRs: {','.join(map(str, numbers))}\n"
+        return oid
+    require("Base" in record, "Historical release tag is missing")
+    require(
+        remote_ref(git, candidate_ref(run_id)) == commit,
+        "Verified SHA differs from the frozen release candidate",
+    )
+    require(
+        main == record["Source"],
+        "main advanced after numbering; start a new release run",
+    )
+    history = records(git, main)
+    baseline = history[0]["commit"] if history else "-"
+    require(
+        baseline == record["Base"],
+        "Release numbering baseline changed after verification",
+    )
+    require(
+        not remote_collisions(gh, plan),
+        "Release or image version collided after verification",
+    )
+    verification = verification or {}
+    require(
+        not plan["images"]
+        or set(verification.get("images", {}))
+        == {image["name"] for image in plan["images"]},
+        "Verified image digests are required before tagging",
+    )
+    tag = record["Tag"]
+    trailers = tag_trailers(plan, record["Version"]) if tag_trailers else ""
+    receipt = canonical(verification).decode().strip()
+    trailers = f"{trailers.rstrip()}\nRelease-Verification: {receipt}\n"
+    marker = record.get("tag_marker")
+    oid = git.tag_object(commit, tag, marker=marker, trailers=trailers)
+    refs = [f"{oid}:refs/tags/{tag}"]
+    options = ["--atomic"]
+    if not marker:
+        options.append(f"--force-with-lease=refs/heads/main:{record['Source']}")
+        refs.append(f"{commit}:refs/heads/main")
+    else:
+        require(
+            remote_ref(git, "refs/heads/main") == record["Source"],
+            "main advanced after numbering; start a new release run",
         )
-        commit = git.commit(tree, main, message)
-        tag_name = plan["release_tag"]
-        refs = []
-        if tag_numbering:
-            if git.fetch_main() != main:
-                continue
-            history = records(git, main)
-            if next(iter(history), None) != candidate["last"]:
-                continue
-        else:
-            refs.append(f"{commit}:refs/heads/main")
-        tag_options = {"trailers": tag_trailers(plan, version)} if tag_trailers else {}
-        if tag_numbering:
-            tag_options["tag_numbering"] = True
-        tag = git.tag_object(commit, tag_name, **tag_options)
-        refs.append(f"{tag}:refs/tags/{tag_name}")
-        try:
-            git.command("push", "--atomic", "origin", *refs)
-        except PreparationError:
-            # A timeout may have followed a successful push. Verify before retrying.
-            current = git.fetch_main()
-            saved = next(
-                (r for r in records(git, current) if r["Run"] == str(run_id)), None
-            )
-            if saved:
-                return prepared(git, saved)
-            require(
-                current != main or remote_collisions(gh, plan),
-                "Atomic release push rejected; check token permissions, "
-                "branch/tag rules and remote state",
-            )
-            continue
-        git.fetch_main()
-        return prepared(git, record_at(git, commit))
-    raise PreparationError("main changed during all three numbering attempts; rerun")
+    try:
+        git.command("push", *options, "origin", *refs)
+    except PreparationError:
+        if remote_ref(git, f"refs/tags/{tag}") != oid:
+            raise
+    require(finalized_tag(git, record) == oid, "Could not confirm the finalized tag")
+    return oid
 
 
 def checkout_numbered(git, commit, run_id):
     require(SHA.fullmatch(commit), "Prepared release SHA must be a full commit SHA")
     record = record_at(git, commit)
     require(record and record["Run"] == run_id, "Expected this run's numbering commit")
+    source = record["Source"] if "Base" in record else numbering_source(record)
     require(
-        numbering_source(record) in git.ancestors("refs/remotes/origin/main"),
+        source in git.ancestors("refs/remotes/origin/main"),
         "Release numbering must come from the first-parent history of origin/main",
     )
+    if "Base" in record:
+        local_candidate = "refs/remotes/origin/" + candidate_ref(run_id).removeprefix(
+            "refs/heads/"
+        )
+        require(
+            git.text("rev-parse", local_candidate) == commit,
+            "Checkout differs from the frozen release candidate",
+        )
     prepared(git, record)
     git.command("checkout", "--detach", commit)
+
+
+def verify_remote_tag(git, tag, oid):
+    ref = f"refs/tags/{tag}"
+    require(
+        git.text("ls-remote", "--refs", "origin", ref) == f"{oid}\t{ref}",
+        "Remote release tag differs from the verified numbering tag",
+    )
 
 
 def checkout_plan(git):
@@ -1932,10 +1992,19 @@ def checkout_plan(git):
     record = record_at(git, commit)
     require(record, "Checkout is not a numbering commit")
     prepared(git, record)
-    return {
+    plan = {
         "publication": publication_at(git, commit),
         "generated_version": record["Version"],
     }
+    if (
+        "Base" not in record
+        and record.get("tag_marker") == NUMBERING_TAG_MARKERS["python_tag_numbering"]
+    ):
+        tag = record["Tag"]
+        oid = git.text("rev-parse", f"refs/tags/{tag}")
+        verify_remote_tag(git, tag, oid)
+        plan["numbering_tag_oid"] = oid
+    return plan
 
 
 DOWNLOADS_START = "<!-- repo-template:downloads:start -->"
@@ -1971,8 +2040,7 @@ def previous_release_tag(git, tag, prerelease, releases):
     }
     if not candidates:
         return None
-    # Tag-numbered Tauri releases are siblings of main, with the source
-    # commit as their parent. All other releases tag the history directly.
+    # A tag-only numbering commit has its source on main as its sole parent.
     history = {
         sha: index for index, sha in enumerate(git.ancestors(f"refs/tags/{tag}"))
     }
@@ -1989,7 +2057,9 @@ def previous_release_tag(git, tag, prerelease, releases):
         if name not in candidates:
             continue
         commit = peeled or oid
-        if commit not in history and subject == TAURI_NUMBERING_TAG + name:
+        if commit not in history and any(
+            subject == marker + name for marker in NUMBERING_TAG_MARKERS.values()
+        ):
             commit = git.text("rev-parse", f"refs/tags/{name}^")
         if (position := history.get(commit)) is not None and position > 0:
             matches.append((-position, candidates[name], name))
@@ -2088,8 +2158,9 @@ def release_notes(git, gh, plan, releases, supplement=""):
 
 
 def draft_release_notes(git, gh, plan, body):
-    if body.startswith(DRAFT_SUPPLEMENT):
-        supplement = body.removeprefix(DRAFT_SUPPLEMENT)
+    marker, separator, after_marker = body.partition("\n")
+    if separator and marker.rstrip("\r") == DRAFT_SUPPLEMENT.rstrip("\n"):
+        supplement = after_marker
     else:
         # Older drafts stored the API-generated text directly. Keep any text
         # after GitHub's changelog and generate the comparison again.
@@ -2110,29 +2181,36 @@ def draft_release_notes(git, gh, plan, body):
         ):
             supplement = body[link.end() :]
         else:
-            supplement = body
+            return release_notes(git, gh, plan, gh.pages("/releases"), body)
     return release_notes(git, gh, plan, gh.pages("/releases"), supplement)
 
 
-def create_release(gh, plan, *, git=None, target_sha=None):
+def create_release(gh, plan, *, git=None, target_sha=None, tag_oid=None):
     require(
         target_sha is None or re.fullmatch(r"[0-9a-f]{40}", target_sha),
         "Invalid GitHub Release target SHA",
     )
+    # GitHub ignores target_commitish when the tag already exists. In that
+    # case the verified annotated tag identifies the Python snapshot.
+    expected_target = None if tag_oid else target_sha
     tag = plan["release_tag"]
     releases = gh.pages("/releases")
     matches = [r for r in releases if r["tag_name"] == tag]
     require(len(matches) <= 1, "Multiple GitHub Releases match the tag")
     if matches:
+        if tag_oid:
+            verify_remote_tag(git, tag, tag_oid)
         require(
-            target_sha is None or matches[0].get("target_commitish") == target_sha,
+            expected_target is None
+            or matches[0].get("target_commitish") == expected_target,
             "Existing GitHub Release target differs from the verified commit",
         )
         return checked_release_id(matches[0], plan)
-    require(
-        gh.repo(f"/git/ref/tags/{parse.quote(tag, safe='')}", missing=True),
-        "Git tag must exist before creating a GitHub Release",
-    )
+    if not tag_oid:
+        require(
+            gh.repo(f"/git/ref/tags/{parse.quote(tag, safe='')}", missing=True),
+            "Git tag must exist before creating a GitHub Release",
+        )
     notes_path = os.environ.get("RELEASE_NOTES_PATH")
     supplement = Path(notes_path).read_text() if notes_path else ""
     draft = os.environ.get("RELEASE_DRAFT") == "true"
@@ -2151,13 +2229,20 @@ def create_release(gh, plan, *, git=None, target_sha=None):
     }
     if target_sha is not None:
         payload["target_commitish"] = target_sha
+    if tag_oid:
+        verify_remote_tag(git, tag, tag_oid)
     release = gh.repo("/releases", method="POST", payload=payload)
+    if tag_oid:
+        verify_remote_tag(git, tag, tag_oid)
     release_id = checked_release_id(release, plan)
     require(
         release["draft"] == draft
         and type(release.get("prerelease")) is bool
         and release["prerelease"] == plan["is_prerelease"]
-        and (target_sha is None or release.get("target_commitish") == target_sha),
+        and (
+            expected_target is None
+            or release.get("target_commitish") == expected_target
+        ),
         "Created GitHub Release metadata differs from publication plan",
     )
     return release_id
@@ -2553,6 +2638,19 @@ def rust_asset_checksum(git, gh, asset):
     return f"{digest.removeprefix('sha256:')}  {asset['name']}\n".encode()
 
 
+def verify_release_uploads(git, gh, files, assets):
+    require(files, "No verified files were recorded")
+    for path, digest in files.items():
+        name = Path(path).name
+        asset = completed_rust_asset(assets, name)
+        require(asset, f"Verified release asset is missing: {name}")
+        expected = f"{digest}  {name}\n".encode()
+        require(
+            rust_asset_checksum(git, gh, asset) == expected,
+            f"Uploaded asset differs from the verified artifact: {name}",
+        )
+
+
 def upload_rust_asset(git, gh, release, assets, path):
     complete = completed_rust_asset(assets, path.name)
     if complete:
@@ -2593,7 +2691,7 @@ def upload_rust_asset(git, gh, release, assets, path):
     return uploaded
 
 
-def rust_asset(git, gh, release, plan, assets):
+def rust_asset(git, gh, release, plan, assets, *, verified=False):
     archives = rust_deliverables(
         git, plan, git.text("rev-parse", "HEAD"), os.environ["RUST_RELEASE_DIR"]
     )
@@ -2608,6 +2706,11 @@ def rust_asset(git, gh, release, plan, assets):
     for archive in archives:
         uploaded = upload_rust_asset(git, gh, release, assets, archive)
         expected = rust_asset_checksum(git, gh, uploaded)
+        if verified:
+            require(
+                expected == archive.with_name(archive.name + ".sha256").read_bytes(),
+                f"Uploaded asset differs from the verified artifact: {archive.name}",
+            )
         with tempfile.TemporaryDirectory() as directory:
             checksum = Path(directory) / (archive.name + ".sha256")
             checksum.write_bytes(expected)
@@ -2618,7 +2721,7 @@ def rust_asset(git, gh, release, plan, assets):
         )
 
 
-def distribution(git, gh, plan):
+def distribution(git, gh, plan, *, verification=None):
     tag = plan["release_tag"]
     matches = [r for r in gh.pages("/releases") if r["tag_name"] == tag]
     retained_id = os.environ.get("RELEASE_ID")
@@ -2642,12 +2745,18 @@ def distribution(git, gh, plan):
     )
     if os.environ.get("BUILD_RUST_BINARY") == "true":
         assets = gh.pages(f"/releases/{release['id']}/assets")
-        rust_asset(git, gh, release, plan, assets)
+        rust_asset(git, gh, release, plan, assets, verified=verification is not None)
     for image in plan["images"]:
+        digest = image_digest(image)
         require(
-            image_digest(image) is not None,
+            digest is not None,
             f"Published image is missing: {image['name']}",
         )
+        if verification is not None:
+            require(
+                digest == verification["images"][image["name"]],
+                f"Published image differs from the verified digest: {image['name']}",
+            )
     release = gh.repo(f"/releases/{release['id']}")
     require(
         checked_release_id(release, plan) == release_id, "GitHub Release ID differs"
@@ -2826,6 +2935,87 @@ def complete_image_owners(git, gh, plan):
         run("bash", helper, "remove", image["tag"], cwd=git.root)
 
 
+def staged_image_tag(run_id, attempt, index):
+    require(
+        str(run_id).isdigit() and str(attempt).isdigit(),
+        "Invalid release run or attempt",
+    )
+    return f"rt-candidate-{run_id}-{attempt}-{index}"
+
+
+def image_repository(image):
+    if image.get("registry") == "ecr":
+        return (
+            f"{image['account']}.dkr.ecr.{image['region']}.amazonaws.com/"
+            f"{image['repository']}"
+        )
+    return image["repository"]
+
+
+def publish_verified_images(git, gh, commit, run_id, images=None):
+    record = record_at(git, commit)
+    require(
+        record and record["Run"] == str(run_id), "Expected this run's release candidate"
+    )
+    plan = publication_at(git, commit)
+    require(plan["images"], "Expected a Docker publication")
+    existing_tag = finalized_tag(git, record)
+    if existing_tag and "Base" in record:
+        images = tag_verification(git, existing_tag)["images"]
+    elif existing_tag:
+        images = {
+            image["name"]: verify_published_image(image) for image in plan["images"]
+        }
+    require(
+        isinstance(images, dict)
+        and set(images) == {image["name"] for image in plan["images"]}
+        and all(
+            re.fullmatch(r"sha256:[0-9a-f]{64}", digest) for digest in images.values()
+        ),
+        "Expected one verified registry digest for each image",
+    )
+    for image in plan["images"]:
+        digest = images[image["name"]]
+        require(
+            image_digest({**image, "tag": digest}) == digest,
+            f"Verified image digest is unavailable: {image['name']}",
+        )
+    verification = {"images": images}
+    if directory := os.environ.get("RELEASE_VERIFIED_DIR"):
+        verification["files"] = verified_files(directory)
+    finalize(git, gh, commit, run_id, verification=verification)
+
+    owner = Path(__file__).with_name("manage-docker-image-owner.sh")
+    published = existing_tag and any(
+        r["tag_name"] == plan["release_tag"] and not r["draft"]
+        for r in gh.pages("/releases")
+    )
+    for image in plan["images"]:
+        tag, digest = image["tag"], images[image["name"]]
+        current = image_digest(image)
+        if current is None:
+            require(not published, f"Published versioned image is missing: {tag}")
+            run("bash", str(owner), "record", tag, cwd=git.root)
+            repository = image_repository(image)
+            run(
+                "docker",
+                "buildx",
+                "imagetools",
+                "create",
+                "--prefer-index=false",
+                "--tag",
+                f"{repository}:{tag}",
+                f"{repository}@{digest}",
+                cwd=git.root,
+            )
+        else:
+            require(current == digest, f"Image digest collision: {tag}")
+            run("bash", str(owner), "verify", tag, cwd=git.root)
+        require(
+            verify_published_image(image) == digest, f"Published image differs: {tag}"
+        )
+
+
 def latest(git, gh, commit):
     if publication_at(git, commit)["is_prerelease"]:
         return False
@@ -2842,7 +3032,7 @@ def latest(git, gh, commit):
             record["Tag"] in releases
             and not publication_at(git, record["commit"])["is_prerelease"]
         ):
-            prepared(git, record)
+            require(finalized_tag(git, record), "Completed release tag is unavailable")
             return record["commit"] == commit
     raise PreparationError("No completed release exists on main")
 
@@ -3175,12 +3365,24 @@ def tauri_retry(gh, receipt, recovery_tag):
     return True
 
 
-def tauri_alert(gh, receipt, state, missing, run):
+def tauri_alert(gh, receipt, run, recovery_tag):
     tag, run_id = receipt["tag"], receipt["run"]
+    creator = parse.quote(RELEASE_ALERT_BOT, safe="")
+    issues = gh.pages(f"/issues?state=all&creator={creator}")
+    # Distribution can recover while the Issue lookup is in progress.
+    releases = tauri_releases(gh)
+    state, missing, published = tauri_release_state(receipt, releases)
+    if state == "complete":
+        print(f"Distribution for Tauri release {tag} is complete.")
+        return
+    if not published and tauri_log_recovery(
+        receipt, state, missing, run, recovery_tag(releases)
+    ):
+        return
+
     fingerprint = hashlib.sha256(canonical([tag, state, sorted(missing)])).hexdigest()
     marker = f"<!-- repo-template:tauri-release-alert:{fingerprint} -->"
-    creator = parse.quote(RELEASE_ALERT_BOT, safe="")
-    for issue in gh.pages(f"/issues?state=all&creator={creator}"):
+    for issue in issues:
         if issue.get("pull_request") is not None:
             continue
         author, body = issue["user"], issue["body"]
@@ -3276,17 +3478,11 @@ def monitor_tauri_release(git, gh, receipt, receipts, main_positions, releases, 
         and tauri_retry(gh, receipt, recovery_tag)
     ):
         return
-    # Re-read after checking for a retry or a concurrent manual recovery.
+    # Recheck the run after checking for a retry or a concurrent manual recovery.
     run = tauri_original_run(gh, receipt)
     if not tauri_release_due(run, age):
         return
-    releases = tauri_releases(gh)
-    state, missing, published = tauri_release_state(receipt, releases)
-    if state == "complete":
-        return
-    if not published and tauri_log_recovery(receipt, state, missing, run, recovery_tag(releases)):
-        return
-    tauri_alert(gh, receipt, state, missing, run)
+    tauri_alert(gh, receipt, run, recovery_tag)
 
 
 def tauri_release_due(run, age):
@@ -3302,8 +3498,15 @@ def main():
             "intent",
             "prepare",
             "checkout-numbered",
+            "finalize",
+            "publish-images",
+            "verify-rust-artifacts",
+            "verify-uploads",
             "plan",
             "latest",
+            "release-tag-state",
+            "image-stage-plan",
+            "image-stage-verify",
             "image-state",
             "image-verify",
             "image-owner-verify",
@@ -3347,8 +3550,6 @@ def main():
         return
     gh = GitHub()
     if args.action == "classification":
-        if policy_at(git, "HEAD")["version"]["scheme"] == "upstream-revision":
-            return
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         if event["pull_request"]["state"] != "open":
             return
@@ -3364,30 +3565,80 @@ def main():
     if args.action == "intent":
         values = intent(git, gh, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
     elif args.action == "prepare":
-        run_id, control_commit = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"]
-        values = prepare(
-            git, gh, run_id, control_commit,
-            tag_trailers=lambda plan, version: tauri_tag_trailers(
-                plan, version, run_id, control_commit,
-                Path(os.environ["GITHUB_EVENT_PATH"]),
-            ),
-        )
+        values = prepare(git, gh, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
     else:
         plan = checkout_plan(git)
         if args.action == "plan":
             Path(os.environ["RELEASE_PLAN_OUTPUT"]).write_bytes(canonical(plan))
             values = {"version": plan["generated_version"]}
+        elif args.action in {"finalize", "publish-images"}:
+            commit = os.environ["RELEASE_SHA"]
+            run_id = os.environ["GITHUB_RUN_ID"]
+            if args.action == "publish-images":
+                images = None
+                if digest := os.environ.get("VERIFIED_IMAGE_DIGEST"):
+                    (image,) = plan["publication"]["images"]
+                    images = {image["name"]: digest}
+                publish_verified_images(git, gh, commit, run_id, images)
+            else:
+                directory = os.environ.get("RELEASE_VERIFIED_DIR")
+                verification = {"files": verified_files(directory)} if directory else {}
+                finalize(
+                    git,
+                    gh,
+                    commit,
+                    run_id,
+                    verification=verification,
+                    tag_trailers=lambda publication, version: tauri_tag_trailers(
+                        publication,
+                        version,
+                        run_id,
+                        os.environ["GITHUB_SHA"],
+                        Path(os.environ["GITHUB_EVENT_PATH"]),
+                    ),
+                )
+            values = {}
+        elif args.action == "verify-rust-artifacts":
+            rust_deliverables(
+                git,
+                plan["publication"],
+                os.environ["RELEASE_SHA"],
+                os.environ["RUST_RELEASE_DIR"],
+            )
+            values = {}
         elif args.action == "create":
+            record = record_at(git, os.environ["RELEASE_SHA"])
+            tag_oid = plan.get("numbering_tag_oid")
+            if "Base" in record:
+                tag_oid = finalized_tag(git, record)
+                require(
+                    tag_oid, "Verified Git tag must exist before creating a release"
+                )
+                tag_verification(git, tag_oid)
             values = {
                 "release_id": create_release(
                     gh,
                     plan["publication"],
                     git=git,
                     target_sha=os.environ["RELEASE_SHA"]
-                    if args.verify_target_sha
+                    if args.verify_target_sha or tag_oid
                     else None,
+                    tag_oid=tag_oid,
                 )
             }
+        elif args.action == "verify-uploads":
+            record = record_at(git, os.environ["RELEASE_SHA"])
+            if "Base" in record:
+                oid = finalized_tag(git, record)
+                require(oid, "Verified Git tag must exist")
+                receipts = tag_verification(git, oid)["files"]
+                release = json.loads(args.draft_response.read_text())
+                require(
+                    release["tag_name"] == record["Tag"],
+                    "Release tag differs from receipt",
+                )
+                verify_release_uploads(git, gh, receipts, release["assets"])
+            values = {}
         elif args.action == "notes":
             publication_plan = plan["publication"]
             if args.draft_response:
@@ -3430,8 +3681,30 @@ def main():
             complete_image_owners(git, gh, plan["publication"])
             values = {}
         elif args.action == "distribution":
-            distribution(git, gh, plan["publication"])
+            record = record_at(git, os.environ["RELEASE_SHA"])
+            receipt = None
+            if "Base" in record:
+                oid = finalized_tag(git, record)
+                require(oid, "Verified Git tag must exist")
+                receipt = tag_verification(git, oid)
+            distribution(git, gh, plan["publication"], verification=receipt)
             values = {}
+        elif args.action == "release-tag-state":
+            record = record_at(git, os.environ["RELEASE_SHA"])
+            values = {"tag_exists": str(finalized_tag(git, record) is not None).lower()}
+        elif args.action in {"image-stage-plan", "image-stage-verify"}:
+            (image,) = plan["publication"]["images"]
+            stage = staged_image_tag(
+                os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"], 0
+            )
+            values = {"stage_tag": stage}
+            if args.action == "image-stage-verify":
+                digest = verify_published_image({**image, "tag": stage})
+                require(
+                    digest == os.environ["BUILT_IMAGE_DIGEST"],
+                    "Registry candidate differs from the image built by this run",
+                )
+                values["digest"] = digest
         elif args.action in {"image-state", "image-verify"}:
             require(
                 len(plan["publication"]["images"]) == 1,

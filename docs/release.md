@@ -8,13 +8,13 @@
 - Docker Hub は DOCKERHUB_TOKEN、ECR は AWS_ROLE_ARN と OIDC の権限を設定する。採番時にも公開先を照会するため、image の照会権限が必要。
 - version source、lockfile、公開タグ・画像は .github/release.json の version と publication に宣言する。専用 App、署名鍵、CI 登録、初回移行 helper は不要。
 
-Tauri の配布ジョブは起動時の main コミットから検証スクリプトを読み込む。その run が予約した採番 SHA・タグ・main の first-parent 履歴を確認してから、採番コミットへ切り替える。配布ワークフローの共有 Actions キャッシュは `cache-mode: none` で読み書きともに無効にする。品質検証とビルドにはリポジトリの読み取り権限を与え、Git 認証情報は checkout 後に残さない。
+Tauri の配布ジョブは起動時の main コミットから検証スクリプトを読み込む。その run の候補 SHA・候補 ref・main の first-parent 履歴を確認してから、採番コミットへ切り替える。配布ワークフローの共有 Actions キャッシュは `cache-mode: none` で読み書きともに無効にする。品質検証とビルドにはリポジトリの読み取り権限を与え、Git 認証情報は checkout 後に残さない。
 
 ## 通常の流れ
 
-PR 品質 CI → squash merge → 方式に応じて最新 main を採番 → 採番 commit とタグの atomic push → 同じ Actions run 内でビルド・検証・公開。
+PR 品質 CI → squash merge → 最新 main から採番して候補 SHA を固定 → 同じ Actions run でビルド・検証 → 競合を再確認 → 検証済み commit と正式タグを atomic push → 検証済み成果物を公開。
 
-公開 workflow 全体は release-main の concurrency group に入り、queue:max、cancel-in-progress:false で直列化する。実行定義・script・設定が待機中に変わった場合は、その変更の新しい run に任せる。開始時点の最新 main の履歴を新しい順に確認し、前回採番以後で最後にマージされた PR 一つを選ぶ。SemVer・Chrome はその PR の分類だけを使い、upstream-revision は分類ラベルを参照せず公開する。main 上の commit と PR のマージイベントの対応で選び、作成日時・PR 番号・run の待機順をマージ順の代用にしない。未マージ PR、別 branch へのマージ、採番 commit は新しい公開の対象 PR にしない。
+公開 workflow 全体は release-main の concurrency group に入り、queue:max、cancel-in-progress:false で直列化する。実行定義・script・設定が待機中に変わった場合は、その変更の新しい run に任せる。開始時点の最新 main の履歴を新しい順に確認し、前回採番以後で最後にマージされた PR 一つを選ぶ。どの方式でも、その PR の分類で公開の可否を判断する。main 上の commit と PR のマージイベントの対応で選び、作成日時・PR 番号・run の待機順をマージ順の代用にしない。未マージ PR、別 branch へのマージ、採番 commit は新しい公開の対象 PR にしない。
 
 公開の可否は [CONTRIBUTING.md](../CONTRIBUTING.md#リリース分類) の方針に従う。マージイベントの証拠が取得できない場合は、古い PR の分類へ戻らず停止する。公開対象は現在の main 全体とする。
 
@@ -24,7 +24,7 @@ PR 品質 CI → squash merge → 方式に応じて最新 main を採番 → �
 
 記録された base は、別 PR や直接 push による main 更新より古いことがあるため、base 以後の総 commit 数だけでは判定しない。base 以前の関連 commit と過去 PR の取り込み方を再検証したり、過去 PR の分類を集計したりしない。一つの commit だけを取り込む rebase と squash はこの証拠では区別できず、一つの main commit として受け入れる。GitHub のマージ方法は squash を選ぶ。
 
-初回は新公開設定を導入した commit の親以後を対象とする。新規 repository の root commit だけでは公開しない。SemVer・Chrome は最初のラベル付き PR のマージ後、設定した初期 version とその分類を使って採番する。upstream-revision は最初の新しい squash-merged PR からラベルなしで採番する。設定導入前の過去 PR を再分類しない。main への通常変更は squash-merged PR で行う。
+初回は新公開設定を導入した commit の親以後を対象とする。最初のラベル付き PR のマージ後、設定した初期 version を基準に方式ごとの規則で採番する。設定導入前の過去 PR や新規 repository の root commit は公開の対象にしない。main への通常変更は squash-merged PR で行う。
 
 旧テンプレートの plain `version` が `v1.2.5` のような値の場合、Copier update の PR で現在の値を厳格な SemVer（`1.2.5`）に直す。SemVer 方式の初回採番だけ、設定導入 commit の親にある text 形式の `version` の先頭の小文字 `v` を一つ除き、残りを厳格に検証して基準にする。ラベルなし導入後の最初の公開でも同じ基準を使う。JSON/TOML、他の path・番号方式、設定導入後の値と採番済み履歴には適用せず、不正値や複数 source の不整合は停止する。過去の version・tag・image・Release は変更しない。
 
@@ -32,13 +32,9 @@ PR 品質 CI → squash merge → 方式に応じて最新 main を採番 → �
 
 SemVer の core を増やす場合、その core の prerelease も明示できる。例えば 0.2.3 から patch は 0.2.4-rc.1、minor は 0.3.0-rc.1、major は 1.0.0-rc.1 を開始できる。既存 prerelease の patch は次の番号以上を必要とし、同じ番号や前の番号への巻き戻しは拒否する。
 
-Chrome 拡張から Tauri へ移行した後の初回採番は、直近の Chrome 採番記録を SemVer に換算し、対象 PR の分類を適用する。Chrome 版 `2.1.1` から major に分類して移行すると `3.0.0` になる。移行 PR では、Tauri の全 version source を換算後の基準値か、分類の更新幅を満たす明示バージョンに揃える。省略された成分はゼロで埋め、第4成分はゼロの場合に除く。第4成分がゼロ以外の場合や旧ソースと記録に不整合がある場合は採番前に停止する。旧タグと採番履歴は保持する。
-
-初回公開設定が Chrome 方式で採番記録がまだない場合は、設定導入時の基準バージョンを同じ規則で換算する。
-
 Git tag、draft を含む Release、設定した image tag の未使用を確認する。衝突は次の番号へ進むが、認証・通信・照会の失敗を未作成と扱わない。latest は衝突対象にしない。version/manifest と既存 lockfile の version 項目だけを更新する。
 
-採番 commit は元の main を親とし、番号、タグ、対象の PR 一つ、元の SHA、run ID を trailer に記録する。main とタグを一度に push する。競合したら最新 main のマージ済み PR を選び直し、最大三回まで再計算する。保護設定や認証の拒否では停止する。
+採番 commit は元の main を親とし、番号、タグ、対象の PR 一つ、元の SHA、run ID、前回採番の基準を trailer に記録する。候補を `refs/heads/automation/release-candidates/<run-id>` に保存し、再実行時も同じ SHA を取得する。候補 ref への push を許可する設定が必要になる。main とタグを一度に push する。確定時に main または採番の基準が変わったり、予定していたタグ・Release・配布用イメージタグが使われたりした場合は停止する。後続の run が最新 main から採番・検証する。保護設定や認証の拒否でも停止する。
 
 後続 job は採番 commit の SHA を checkout する。GITHUB_SHA は元イベントの SHA のままなので、公開対象には使わない。タグ作成による別 workflow の起動を待たず、同じ run の後続 job で完結させる。
 
@@ -58,19 +54,19 @@ Docker Hub の共通 image 照会は、repository-level の権限・可視性確
 
 既存の `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` がある場合は Hub 用 JWT と Registry 用の `repository:<name>:pull` scope token を別々に取得する。PAT は固定 HTTPS の認証先だけへ渡し、各 bearer は対応する API だけへ送る。設定済み認証の失敗から匿名へ fallback せず、HTTP redirect も拒否する。資格情報がない公開 repository は匿名の Registry token で確認できる。Docker / OCI の manifest と index を受け入れ、digest の欠落・不正値は失敗にする。HEAD は image や layer を download しない。
 
-採番時の未使用判定と公開前の `image-state` は単発照会のまま維持する。確認中に image を再 build/push・上書きしない。部分公開後は元 run を再実行し、同じ commit/tag の所有権を検証した既存 image と完成済み native assets を再利用して、不足工程だけを続ける。公開直後の不在は反映遅延の可能性があるが、再試行成功だけで原因を断定しない。
+ビルドしたイメージは `rt-candidate-<run-id>-<attempt>-<index>` に置き、検証済みダイジェストを正式 Git タグの注釈に記録する。固定タグにはそのダイジェストを割り当てる。部分公開後は元 run から同じダイジェストと完成済み native assets を再利用し、不足工程だけを続ける。候補のレジストリ参照と Actions artifact は再実行に必要な間は保持する。公開直後の不在は反映遅延の可能性があるが、再試行成功だけで原因を断定しない。
 
 ## upstream-revision への更新
 
-単一イメージを公開する標準の `Docker Release` でも、`docker_project_version_scheme: upstream-revision` を選ぶと、上流バージョンを変えずに revision だけを自動採番します。既存運用の最初のタグが無サフィックスなら、`docker_project_initial_revision_zero: true` を指定してください。採番済みの履歴がなく、明示的な後続 revision もなければ、初回は `r0`（タグは上流バージョンのまま）から検査します。すでに同じタグがあれば次の未使用 revision を選びます。採番済みの同じ上流バージョンを再公開するときは前の revision から続け、新しい上流バージョンへ更新すると r0 に戻ります。この設定を使わないプロジェクトや、revision をコミットで指定する方式の挙動は変わりません。
+単一イメージを公開する標準の `Docker Release` でも、`docker_project_version_scheme: upstream-revision` を選ぶと、上流バージョンを変えずに revision だけを自動採番します。既存運用の最初のタグが無サフィックスなら、`docker_project_initial_revision_zero: true` を指定してください。採番済みの履歴がなく、明示的な後続 revision もなければ、初回は `r0`（タグは上流バージョンのまま）から検査します。すでに同じタグがあれば次の未使用 revision を選びます。採番済みの同じ上流バージョンを再公開するときは前の revision から続け、新しい上流バージョンへ更新すると r0 に戻ります。
 
 標準の `Docker Release` を既存運用と同じ main push のみに限定するには `docker_release_push_only: true` を指定します。公開前に標準ライブラリのテストを実行する既存プロジェクトは `docker_release_unittest: true` を指定できます。この設定は CI 内で `python3 -B -m unittest discover -s tests -v` を実行し、アプリケーションの Python 設定を有効にしません。
 
-upstream-revision は文書のみ・テストのみを含む、新しい squash-merged PR があれば現在の main 全体を公開する。分類ラベルを要求せず、`publication.release_paths` の差分でも公開を抑止しない。既存の `release_paths` は公開入力の宣言として保持できる。上流 version の採番規則、同じ上流 version の revision 更新、衝突検査、squash 確認と Latest 保護は変わらない。
+upstream-revision でも公開する PR には [分類ラベルと理由](../CONTRIBUTING.md#リリース分類) が必要です。`release_paths` は公開計画の入力を宣言します。
 
 既存の upstream-revision 利用先は、repo-template の変更が main に取り込まれた後、clean な非 main branch で `copier update --trust --defaults --vcs-ref HEAD` を行う。共通 `release.py`、分類 workflow、CONTRIBUTING.md、PR テンプレート、公開手順の差分・競合を確認し、製品の品質 gate を実行する。version.scheme、version source、revision、公開先と tag 形式は製品の既存設定を保持する。共通 script の独自改変や入力一覧の拡張は、この公開方針の移行条件ではない。
 
-n8n-extended のようにラベルなしで未公開の上流更新が main に残っていても、version や revision を元に戻さない。更新 PR の squash merge 後は最新 main 全体を採番するため、その未公開変更を含む。旧 run の再実行は旧 workflow を使うため、この移行の代わりにはならない。採番済みの同一 run の再実行は差分や新しい PR に関係なく元の commit/tag を再利用し、部分公開の不足工程だけを復旧する。
+ラベルなしで取り込んだ上流更新を次のラベル付き PR で公開するときは、version や revision を元に戻さない。既に採番した run の再実行では、元の workflow と commit/tag を使って不足工程を復旧する。
 
 更新 PR の作成と検証、マージ、実公開、既存 run の再実行はそれぞれの作業範囲に従う。テンプレートの未マージ変更を利用先 main へ直接適用しない。
 
@@ -126,9 +122,9 @@ Docker Release（Rust の有無にかかわらず）と Docker project pipeline 
 
 各 archive の隣に `<archive>.sha256` を添付する。形式は SHA-256 の小文字 hexadecimal、空白二つ、archive の実名、改行。既存 Linux の archive 名・default features・実行権限を維持する。Windows は `.exe`、macOS/Linux は executable を archive 直下へ置く。tag の `+build` は実名に保持し、`/` 等はファイル名で percent encode、upload URL ではさらに transport 用 encode を行う。添付ファイルは GitHub の Assets に表示される。
 
-採番 commit にある `.github/release.json` の `publication.rust.targets` から matrix を読み、全 runner が同じ `release_sha` を checkout・採番記録と tag を検証する。既存設定で optional な `Cargo.lock` が無い binary project は、旧品質 gate と同様に `cargo generate-lockfile` で build 前に作る。存在する lock は保持し、library のみなら作らない。各 runner は `cargo build --release --locked --package <package> --bins --target <target>` の Cargo artifact から実行ファイルを集め、archive を別 directory へ展開し、各 executable を `smoke_args`（既定 `["--help"]`）で起動する。起動の timeout は各 30 秒。native OS / CPU と target が一致しなければ失敗する。ARM64 クロスビルド成功を実行確認として扱わない。依存機能の実動作や署名・notarization・一般利用者環境での起動は、この最小 smoke と別の製品検証である。
+採番 commit にある `.github/release.json` の `publication.rust.targets` から matrix を読み、全 runner が同じ `release_sha` を checkout・採番記録と候補 SHA を検証する。既存設定で optional な `Cargo.lock` が無い binary project は、旧品質 gate と同様に `cargo generate-lockfile` で build 前に作る。存在する lock は保持し、library のみなら作らない。各 runner は `cargo build --release --locked --package <package> --bins --target <target>` の Cargo artifact から実行ファイルを集め、archive を別 directory へ展開し、各 executable を `smoke_args`（既定 `["--help"]`）で起動する。起動の timeout は各 30 秒。native OS / CPU と target が一致しなければ失敗する。ARM64 クロスビルド成功を実行確認として扱わない。依存機能の実動作や署名・notarization・一般利用者環境での起動は、この最小 smoke と別の製品検証である。
 
-全 target の build・展開・起動成功後、共通公開 job が manifest の commit/tag/target/package/native smoke、archive 名・内容・checksum と target 間の executable 一致を検証する。不足・不一致では公開しない。全 archive と checksum の upload と照会、Docker の場合は image 照会、Docker image 参照の本文更新が揃った時点で draft を公開する。失敗時には採番 commit/tag と draft を残す。元 run の再実行は完成済み asset を上書きせず、不足分と incomplete asset のみ継続する。再ビルドで圧縮 bytes が変わっても、checksum は保持した GitHub archive の digest（未提供なら実 bytes）から作る。既存の完成済み checksum が archive と違えば停止する。公開済み Release の不足 asset は補完せず停止する。
+全 target の build・展開・起動成功後、共通公開 job が manifest の commit/tag/target/package/native smoke、archive 名・内容・checksum と target 間の executable 一致を検証する。不足・不一致では公開しない。全 archive と checksum の upload と照会、Docker の場合は image 照会、Docker image 参照の本文更新が揃った時点で draft を公開する。検証が失敗したときは正式タグを発行しない。タグ発行後の失敗ではタグと draft を保持する。元 run の再実行は正式タグに記録した検証済み archive を使い、不足分と incomplete asset のみ継続する。既存の完成済み checksum が archive と違えば停止する。公開済み Release の不足 asset は補完せず停止する。
 
 ### 製品固有処理との境界
 
@@ -168,9 +164,9 @@ copier update --trust --defaults --vcs-ref HEAD \
 
 ZIP 名は `<repository>-<version>-<platform>.zip`。選択した ZIP がすべて揃い、整合性検査が成功してから公開する。`tauri_distribution_smoke=true` では、各 native runner が ZIP を別ディレクトリへ展開し、Linux の ELF、Windows の `.exe`、macOS の `.app` の実行ファイルを起動する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。既定ではこの起動検証は無効。WebView の起動完了を検証する場合は [製品スクリプトを指定](native-distribution-configuration.md) する。
 
-採番時に元の run ID、リポジトリ名、対象 platform、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、選択された全 ZIP のアップロード完了を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付きタグから始まり、導入前のタグには遡らない。
+正式タグ発行時に元の run ID、リポジトリ名、対象 platform、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、選択された全 ZIP のアップロード完了を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付き正式タグから始まる。タグ発行前に止まったビルドは元の Actions run で確認する。
 
-実行中または採番不要の run は通知しない。元 run の失敗が確定した時点、または採番から 1 時間後も公開完了を確認できない時点で、タグ、欠けた ZIP、元 run へのリンクをリポジトリの Issue に記録する。同じタグと同じ公開状態・不足 ZIP の組み合わせには Issue を一件だけ作るため、リポジトリで Issues を利用できる必要がある。
+実行中または採番不要の run は通知しない。元 run の失敗が確定した時点、またはタグ発行後 1 時間を過ぎても公開完了を確認できない時点で、タグ、欠けた ZIP、元 run へのリンクをリポジトリの Issue に記録する。同じタグと同じ公開状態・不足 ZIP の組み合わせには Issue を一件だけ作るため、リポジトリで Issues を利用できる必要がある。
 
 安定版が未公開または draft の場合は、同じリポジトリの後続安定版も調べる。main の first-parent 履歴で元の採番ソースを含む新しい版が公開され、元タグの配布対象をすべてカバーし、後続版に必要な ZIP が揃っていれば、旧版の再試行と新規 Issue の作成を省略する。監視ログには旧タグの公開状態、不足 ZIP、元 run の結果と試行回数、復旧先のタグを記録する。既存の Issue は履歴として残る。
 
@@ -184,13 +180,13 @@ GitHub の注釈でホストランナー未割当と確認でき、失敗した�
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 指定した分類の不正・設定・権限不足 | 示された PR ラベル・設定を修正して元 run を再実行                                                                                                                        |
 | squash の検証失敗                  | 取り込み履歴・PR base・API を確認。複数 commit の rebase や merge commit の後は、新しい squash PR で必要な修正を取り込み、方式別公開方針に従い現在の main 全体を公開する |
-| main 更新による競合                | 自動で再計算。三回とも競合したら元 run を再実行                                                                                                                          |
+| main 更新による競合                | 発行前に停止。後続の main push または対応する手動実行で、新しい候補を採番・検証                                                                                          |
 | push 応答が不明                    | remote の採番記録とタグを確認し、既に成功していれば同じ commit を再利用                                                                                                  |
 | build・検証失敗                    | 原因を確認。元 run の再実行は同じ番号・ソース。製品修正は新 PR・新番号                                                                                                   |
 | asset/image の部分公開             | 元 run を再実行し、同じ commit の不足分だけ継続                                                                                                                          |
 | 公開済み状態の不整合               | 上書きせず停止。原因と実際の公開状態を確認                                                                                                                               |
 | 古い run の再実行                  | 公開は復旧できるが、新しい完成済み Release の latest を巻き戻さない                                                                                                      |
 
-採番 commit とタグは build 失敗時も残す。元 run の再実行は run ID に対応する commit を使い、新しい PR がマージされていても再採番しない。前回採番以後に新しいマージ済み PR がない通常 dispatch は新しい release を作らない。過去の公開を復旧するときは元 run を使う。
+正式タグ発行前は候補だけを保存する。元 run を再実行すると同じ候補を検証し、確定時に競合があれば停止する。発行後は正式タグを保持し、同じ SHA と版で不足したアップロードや公開を再開する。再実行できる期間は、Actions の実行履歴と成果物、および必要なイメージのダイジェストがすべて残っている期間に限られる。前回採番以後に新しいマージ済み PR がない通常 dispatch は新しい release を作らない。
 
 Copier update では最新構成へ一度に切り替え、旧採番・公開 workflow と旧 required check を整理する。二重公開を避け、既存 run の停止と実設定の変更は利用 repository の導入作業として行う。旧方式の run を新方式で復旧する互換処理は用意しない。
