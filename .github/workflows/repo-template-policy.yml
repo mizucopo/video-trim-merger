@@ -1,29 +1,81 @@
 name: Repository Template Policy
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, edited]
-
+  workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 
 jobs:
-  repo-template-policy:
-    if: github.event.pull_request.state == 'open' && github.event.pull_request.base.ref == github.event.repository.default_branch
+  resolve-policy-prs:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
-    env:
-      # pull_request_target runs from the default branch; pull_request.base.sha can be stale.
-      POLICY_BASE_SHA: ${{ github.sha }}
-      POLICY_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      POLICY_PR_NUMBER: ${{ github.event.pull_request.number }}
+    timeout-minutes: 3
+    permissions:
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.resolve.outputs.prs }}
     steps:
-      - name: Require immutable PR event inputs
+      - name: Select PRs to check
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POLICY_PR_NUMBER: ${{ github.event.pull_request.number }}
+          POLICY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          POLICY_REPO_ID: ${{ github.repository_id }}
+          POLICY_BASE_BRANCH: ${{ github.ref_name }}
+          POLICY_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ! [[ -n "$POLICY_DEFAULT_BRANCH" && "$POLICY_BASE_BRANCH" == "$POLICY_DEFAULT_BRANCH" &&
+                  "$GITHUB_REF" == "refs/heads/$POLICY_DEFAULT_BRANCH" &&
+                  "$POLICY_REPO_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Run the policy check from the default branch."
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
+            if ! [[ "$POLICY_PR_NUMBER" =~ ^[1-9][0-9]*$ && "$POLICY_PR_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::GitHub did not provide a valid PR number and head commit."
+              exit 1
+            fi
+            prs=$(jq -nc --argjson number "$POLICY_PR_NUMBER" --arg head "$POLICY_PR_HEAD" '[{$number, $head}]')
+            printf 'prs=%s\n' "$prs" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            echo "::error::Unsupported event for the policy check."
+            exit 1
+          fi
+          prs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" --paginate \
+            -f state=open -f "base=$POLICY_BASE_BRANCH" -F per_page=100 |
+            jq -ecs --argjson repo_id "$POLICY_REPO_ID" --arg base "$POLICY_BASE_BRANCH" '
+                if length == 0 or any(.[]; type != "array") then error("Missing or invalid PR list.")
+                else add end
+                | map(select(.head.repo.id == $repo_id and .base.repo.id == $repo_id))
+                | if all(.[]; .state == "open" and .base.ref == $base)
+                    then .
+                  else error("GitHub returned a PR outside the requested open PR list.") end
+                | map({number, head: .head.sha})')
+          if [[ "$prs" == '[]' ]]; then
+            echo "No open PRs to inspect on the default branch." >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'prs=%s\n' "$prs" >> "$GITHUB_OUTPUT"
+          fi
+
+  repo-template-policy:
+    needs: resolve-policy-prs
+    if: needs.resolve-policy-prs.outputs.prs != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request_target' && 12 || 60 }}
+    env:
+      # The resolver requires the default branch for every entry point.
+      POLICY_BASE_SHA: ${{ github.sha }}
+      POLICY_PRS: ${{ needs.resolve-policy-prs.outputs.prs }}
+    steps:
+      - name: Require an immutable base commit
         shell: bash
         run: |
-          if ! [[ "$POLICY_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$POLICY_HEAD_SHA" =~ ^[0-9a-f]{40}$ &&
-                  "$POLICY_PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::GitHub did not provide valid base and PR event inputs."
+          if ! [[ "$POLICY_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GitHub did not provide a valid base commit."
             exit 1
           fi
       - name: Check out trusted base
@@ -32,17 +84,6 @@ jobs:
           ref: ${{ env.POLICY_BASE_SHA }}
           path: trusted-base
           persist-credentials: false
-      - name: Fetch proposed merge objects without checking them out
-        shell: bash
-        env:
-          POLICY_READ_TOKEN: ${{ github.token }}
-        run: |
-          # Scope the read-only authentication header to this one subprocess.
-          authorization=$(printf 'x-access-token:%s' "$POLICY_READ_TOKEN" | base64 | tr -d '\n')
-          env -u POLICY_READ_TOKEN GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $authorization" \
-            git -C trusted-base fetch --no-tags --no-recurse-submodules --depth=2 origin \
-              "+refs/pull/$POLICY_PR_NUMBER/merge:refs/template-policy/candidate"
       - name: Check out canonical template history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,16 +100,78 @@ jobs:
         run: python -m pip install copier==9.17.1
       - name: Check policy on committed files
         shell: bash
+        env:
+          POLICY_READ_TOKEN: ${{ github.token }}
         run: |
-          candidate=$(git -C trusted-base rev-parse --verify 'refs/template-policy/candidate^{commit}')
-          if [[ "$(git -C trusted-base rev-parse HEAD)" != "$POLICY_BASE_SHA" ||
-                "$(git -C trusted-base show -s --format='%P' "$candidate")" != "$POLICY_BASE_SHA $POLICY_HEAD_SHA" ]]; then
-            echo "::error::The proposed merge does not match this event; update or reopen the PR."
+          if [[ "$(git -C trusted-base rev-parse HEAD)" != "$POLICY_BASE_SHA" ]]; then
+            echo "::error::The checked-out policy base does not match the workflow SHA."
             exit 1
           fi
           if ! git -C trusted-base cat-file -e 'HEAD:.github/scripts/check-template-policy.py'; then
             echo "::error::Bootstrap and review the policy on the target base branch before relying on this check."
             exit 1
           fi
-          python -I trusted-base/.github/scripts/check-template-policy.py \
-            --base trusted-base --head trusted-base --head-commit "$candidate" --template canonical-template
+          authorization=$(printf 'x-access-token:%s' "$POLICY_READ_TOKEN" | base64 | tr -d '\n')
+          unset POLICY_READ_TOKEN
+
+          remote_git() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+              GIT_CONFIG_VALUE_0="Authorization: Basic $authorization" \
+              git -C trusted-base -c http.lowSpeedLimit=1 -c http.lowSpeedTime=15 "$@"
+          }
+
+          current_refs() {
+            local refs head_ref="refs/pull/$1/head"
+            refs=$(remote_git ls-remote --refs origin "$GITHUB_REF" "$head_ref") &&
+              grep -Fxq "$POLICY_BASE_SHA"$'\t'"$GITHUB_REF" <<< "$refs" &&
+              grep -Fxq "$2"$'\t'"$head_ref" <<< "$refs"
+          }
+
+          check_pr() {
+            local number=$1 head=$2 delay candidate parents result=0
+            reason="Base or head changed or could not be read."
+            for delay in 0 1 2; do
+              if (( delay )); then sleep "$delay"; fi
+              current_refs "$number" "$head" || return 2
+              # Read Git objects only. Never reuse a previous PR's ref after a failed fetch.
+              if remote_git fetch --no-tags --no-recurse-submodules --depth=2 origin "refs/pull/$number/merge" &&
+                  candidate=$(git -C trusted-base rev-parse --verify 'FETCH_HEAD^{commit}') &&
+                  parents=$(git -C trusted-base show -s --format='%P' "$candidate") &&
+                  [[ "$parents" == "$POLICY_BASE_SHA $head" ]]; then
+                python -I trusted-base/.github/scripts/check-template-policy.py \
+                  --base trusted-base --head trusted-base --head-commit "$candidate" --template canonical-template || result=$?
+                reason="Base or head changed during the check or could not be read."
+                current_refs "$number" "$head" || return 2
+                reason="The policy checker could not complete."
+                return "$result"
+              fi
+            done
+            reason="Merge candidate unavailable or stale after 3 attempts."
+            return 2
+          }
+
+          rows=$(jq -er '.[] | [.number, .head] | @tsv' <<< "$POLICY_PRS")
+          status=0
+          while IFS=$'\t' read -r number head; do
+            if ! [[ "$number" =~ ^[1-9][0-9]*$ && "$head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::GitHub did not provide valid PR inputs."
+              status=1
+              continue
+            fi
+            printf "## PR [#%s](%s/%s/pull/%s) at \`%s\`\n\n" \
+              "$number" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$number" "$head" >> "$GITHUB_STEP_SUMMARY"
+            echo "::group::Check PR #$number at $head"
+            result=0
+            check_pr "$number" "$head" || result=$?
+            case "$result" in
+              0) echo "Passed." >> "$GITHUB_STEP_SUMMARY" ;;
+              3) echo "Policy violation. See the job log for details." >> "$GITHUB_STEP_SUMMARY" ;;
+              *)
+                echo "::error::PR #$number not checked. $reason"
+                echo "Not checked. $reason" >> "$GITHUB_STEP_SUMMARY"
+                ;;
+            esac
+            if (( result )); then status=1; fi
+            echo '::endgroup::'
+          done <<< "$rows"
+          exit "$status"

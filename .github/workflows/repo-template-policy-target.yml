@@ -1,0 +1,19 @@
+name: Repository Template Policy PR
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check-pr:
+    if: >-
+      github.event.pull_request.state == 'open' &&
+      github.repository_id != '' &&
+      github.event.pull_request.head.repo.id == github.repository_id &&
+      github.event.pull_request.base.repo.id == github.repository_id &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    uses: ./.github/workflows/repo-template-policy.yml

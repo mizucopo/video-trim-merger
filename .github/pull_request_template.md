@@ -8,5 +8,5 @@
 
 ## リリース
 
-[CONTRIBUTING.md](../blob/main/CONTRIBUTING.md#リリース分類) を確認してください。SemVer・Chrome は希望する分類と理由、または公開を希望しないことを記載してください。upstream-revision は文書のみでも、新しい squash-merged PR があれば現在の main 全体を公開します。分類理由は不要です。
+[CONTRIBUTING.md](../blob/main/CONTRIBUTING.md#リリース分類) を確認し、希望する分類と理由、または公開を希望しないことを記載してください。
 -->

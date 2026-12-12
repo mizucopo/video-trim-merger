@@ -1,20 +1,19 @@
 # ネイティブ PR 検証
 
-`use_gh_actions_native_pr=true` で既存の Linux 品質ジョブに
-`native-pr-checks` のマトリクスを追加します。PR と手動実行に対応し、
+Linux 品質ジョブに加えて、対象 OS ごとに配布物を自動検証します。PR と手動実行に対応し、
 読み取り権限のみで動作します。Release・タグ・レジストリは更新しません。
 
-対象は `tauri_native_pr_targets` です。Windows x64 / ARM64、macOS ARM64
+対象は `tauri_release_targets` です。Windows x64 / ARM64、macOS ARM64
 が初期値です。Linux x86_64 を追加で選択できます。既存の Linux 品質ジョブも動作します。
 コミット済みの `package-lock.json` と `src-tauri/Cargo.lock` を用意し、
 `npm ci`、frontend build、`cargo clippy --locked` と `cargo test --locked` でネイティブの Rust 回帰を検証します。
-`tauri_native_pr_distribution=true` にすると共通の配布 ZIP を作り、展開済みのアプリを起動してから
-検証用 artifact を保持します。公開対象は `tauri_release_targets` で別に指定します。
+配布 ZIP を作り、展開済みのアプリを起動してから
+検証用 artifact を保持します。公開を有効にした場合も同じ対象を使います。
 
 ## 製品固有の拡張
 
-`use_native_pr_hook=true` を選んだ場合のみ、プロジェクトが所有する
-`scripts/native-pr-hook.sh` を `before` と `after` 引数で各1回実行します。
+プロジェクトに `scripts/native-pr-hook.sh` があると、各対象の検証で
+`before` と `after` を引数に各1回実行します。
 LF 改行を使い、Git for Windows の Bash でも実行できるようにします。共通の runner 準備・
 検査・検証 artifact の処理は workflow に残し、FFmpeg、ライセンス確認、
 診断および追加データなど製品固有の処理を hook に入れます。
@@ -28,7 +27,7 @@ ZIP を検証する PR と hook を有効にした公開では、Linux 共通品
 ## 既存 PR CI から移行
 
 1. 現行の検査・必須チェック名と固有の配布要件を記録します。
-2. 分離ブランチで Copier を更新し、必要なオプションだけ有効にします。
+2. 作業ブランチで Copier を更新し、対象 OS とフックの有無を確認します。
    既存の `rust-quality-checks` / `tauri-quality-checks` ジョブ名は変わりません。
 3. ネイティブ runner の実行結果を確認し、旧ワークフローと同じ検証範囲を
    確認してから重複を削除します。旧ネイティブジョブを必須チェックとして

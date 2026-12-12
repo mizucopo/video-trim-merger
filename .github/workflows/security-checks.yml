@@ -1,0 +1,369 @@
+name: Security Checks
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    name: Rust dependency vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      fingerprint: ${{ steps.audit.outputs.fingerprint }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - name: Install cargo-audit
+        working-directory: ${{ runner.temp }}
+        run: cargo install cargo-audit --version 0.22.2 --locked --root "$RUNNER_TEMP/security-tools"
+      - name: Audit Rust dependencies
+        id: audit
+        env:
+          AUDIT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: >-
+          python3 -I "$GITHUB_WORKSPACE/.github/scripts/run-cargo-audit.py"
+          "$RUNNER_TEMP/security-tools/bin/cargo-audit" src-tauri/Cargo.lock
+
+  notify-rust-audit:
+    name: Notify maintainers of scheduled Rust audit findings
+    needs: cargo-audit
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.cargo-audit.outputs.fingerprint != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    concurrency:
+      group: scheduled-rust-audit-notification
+    steps:
+      - name: Open a notification issue if needed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          AUDIT_ASSIGNEE: ${{ vars.RUST_AUDIT_ASSIGNEE }}
+          AUDIT_FINGERPRINT: ${{ needs.cargo-audit.outputs.fingerprint }}
+        run: |
+          export GH_HOST="${GITHUB_SERVER_URL#https://}"
+          marker="<!-- scheduled-rust-audit:$AUDIT_FINGERPRINT -->"
+          open_issue=$(
+            python3 -I - "$marker" <<'PYTHON'
+          import json
+          import os
+          import re
+          import signal
+          import sys
+          import threading
+          import time
+          from contextlib import contextmanager, nullcontext
+          from http.client import HTTPException
+          from urllib import error, parse, request
+
+
+          class PreparationError(Exception):
+              pass
+
+
+          def require(condition, message):
+              if not condition:
+                  raise PreparationError(message)
+
+
+          def canonical(value):
+              return json.dumps(value).encode()
+
+
+          GITHUB_REQUEST_TIMEOUT = 30
+          GITHUB_READ_ATTEMPTS = 3
+          GITHUB_READ_FAILURE_LIMIT = 12
+          GITHUB_TEMPORARY_STATUSES = {502, 503, 504}
+
+
+          class GitHubTemporaryError(PreparationError):
+              """A gateway failure or network timeout."""
+
+
+          class GitHubReadBudget:
+              def __init__(self):
+                  self.deadline = None
+                  self.failures = 0
+
+              def record_failure(self, started):
+                  if self.deadline is None:
+                      delays = sum(range(1, GITHUB_READ_ATTEMPTS))
+                      self.deadline = (
+                          started + GITHUB_REQUEST_TIMEOUT * GITHUB_READ_ATTEMPTS + delays
+                      )
+                  self.failures += 1
+
+              def timeout_at(self, now):
+                  if self.deadline is None:
+                      return GITHUB_REQUEST_TIMEOUT
+                  return min(GITHUB_REQUEST_TIMEOUT, self.deadline - now)
+
+
+          class GitHubRedirect(request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  old = parse.urlsplit(req.full_url)
+                  new = parse.urlsplit(newurl)
+                  require(
+                      new.scheme == "https"
+                      and new.hostname == old.hostname
+                      and (new.port or 443) == (old.port or 443)
+                      and new.username is None
+                      and new.password is None,
+                      "GitHub API redirect changed the HTTPS origin",
+                  )
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+          def github_open(req, *, timeout):
+              # Keep authentication for same-origin repository renames only.
+              return request.build_opener(GitHubRedirect()).open(req, timeout=timeout)
+
+
+          def github_read_failure(operation, exc, attempt):
+              print(
+                  f"::warning::{operation}: {exc} (attempt {attempt}/{GITHUB_READ_ATTEMPTS})",
+                  file=sys.stderr,
+                  flush=True,
+              )
+
+
+          def github_read_recovered(operation, attempt):
+              print(
+                  f"{operation}: GitHub API responded on attempt "
+                  f"{attempt}/{GITHUB_READ_ATTEMPTS}",
+                  file=sys.stderr,
+                  flush=True,
+              )
+
+
+          def github_read_timeout(_signum, _frame):
+              raise TimeoutError
+
+
+          @contextmanager
+          def github_request_timeout(seconds):
+              # API reads in Actions run on the main thread on Linux. Bound the entire
+              # attempt, including a server that sends data before each socket timeout.
+              if (
+                  not hasattr(signal, "setitimer")
+                  or threading.current_thread() is not threading.main_thread()
+              ):
+                  yield
+                  return
+              previous = signal.signal(signal.SIGALRM, github_read_timeout)
+              try:
+                  signal.setitimer(signal.ITIMER_REAL, seconds)
+                  yield
+              finally:
+                  signal.setitimer(signal.ITIMER_REAL, 0)
+                  signal.signal(signal.SIGALRM, previous)
+
+
+          class GitHubAPI:
+              API_VERSION = "2022-11-28"
+
+              def __init__(self, repository=None):
+                  self.repository = repository or os.environ["GITHUB_REPOSITORY"]
+                  self.root = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+
+              def api(
+                  self,
+                  path,
+                  method="GET",
+                  payload=None,
+                  missing=False,
+                  raw=False,
+                  *,
+                  budget=None,
+              ):
+                  url = (
+                      os.environ.get("GITHUB_GRAPHQL_URL", self.root + path)
+                      if path == "/graphql"
+                      else self.root + path
+                  )
+                  endpoint = parse.urlsplit(url)
+                  require(
+                      endpoint.scheme == "https"
+                      and bool(endpoint.hostname)
+                      and endpoint.username is None
+                      and endpoint.password is None,
+                      "GitHub API endpoint must be an HTTPS URL without credentials",
+                  )
+                  headers = {
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": self.API_VERSION,
+                      "Content-Type": "application/json",
+                  }
+                  data = canonical(payload) if payload is not None else None
+                  req = request.Request(url, headers=headers, data=data, method=method)
+                  if method != "GET":
+                      return self._request(req, path, missing, raw, False, GITHUB_REQUEST_TIMEOUT)
+
+                  paged = budget is not None
+                  budget = budget or GitHubReadBudget()
+                  operation = f"GitHub REST GET {path}"
+                  exhausted = f"{operation}: retry budget exhausted"
+                  for attempt in range(1, GITHUB_READ_ATTEMPTS + 1):
+                      started = time.monotonic()
+                      timeout = budget.timeout_at(started)
+                      require(timeout > 0, exhausted)
+                      try:
+                          value = self._request(req, path, missing, raw, paged, timeout)
+                      except GitHubTemporaryError as exc:
+                          github_read_failure(operation, exc, attempt)
+                          budget.record_failure(started)
+                          if (
+                              attempt == GITHUB_READ_ATTEMPTS
+                              or budget.failures >= GITHUB_READ_FAILURE_LIMIT
+                              or budget.timeout_at(time.monotonic() + attempt) <= 0
+                          ):
+                              raise PreparationError(exhausted) from None
+                          time.sleep(attempt)
+                      else:
+                          if attempt > 1:
+                              github_read_recovered(operation, attempt)
+                          return value
+
+              def _request(self, req, path, missing, raw, paged, timeout):
+                  deadline = (
+                      github_request_timeout(timeout)
+                      if req.method == "GET" or path == "/graphql"
+                      else nullcontext()
+                  )
+                  try:
+                      with deadline, github_open(req, timeout=timeout) as response:
+                          if req.method == "GET":
+                              require(
+                                  response.status == 200,
+                                  f"Unexpected GitHub HTTP {response.status} for {path}",
+                              )
+                          body = response.read()
+                          has_next = paged and bool(
+                              re.search(
+                                  r';\s*rel="next"(?:\s*[,;]|\s*$)',
+                                  response.headers.get("Link", ""),
+                              )
+                          )
+                  except error.HTTPError as exc:
+                      exc.close()
+                      if missing and exc.code == 404:
+                          return None
+                      if exc.code in GITHUB_TEMPORARY_STATUSES:
+                          raise GitHubTemporaryError(f"HTTP {exc.code}") from None
+                      raise PreparationError(
+                          f"GitHub API {req.method} {path}: HTTP {exc.code}; "
+                          "check token and permissions"
+                      ) from None
+                  except error.URLError as exc:
+                      if isinstance(exc.reason, TimeoutError):
+                          raise GitHubTemporaryError("communication timeout") from None
+                      raise PreparationError(
+                          f"GitHub API unavailable: {type(exc.reason).__name__}"
+                      ) from None
+                  except TimeoutError:
+                      raise GitHubTemporaryError("communication timeout") from None
+                  except HTTPException:
+                      raise PreparationError(f"Invalid GitHub HTTP response for {path}") from None
+                  if raw:
+                      return body.decode()
+                  if req.method != "GET":
+                      return json.loads(body) if body else None
+
+                  try:
+                      value = json.loads(body)
+                  except ValueError:
+                      raise PreparationError(f"Invalid GitHub JSON for {path}") from None
+                  require(isinstance(value, (dict, list)), f"Invalid GitHub response for {path}")
+                  return (value, has_next) if paged else value
+
+              def repo(self, path="", **kwargs):
+                  return self.api(f"/repos/{self.repository}{path}", **kwargs)
+
+              def pages(self, path, key=None):
+                  result = []
+                  # Resume the failed page while sharing this listing's recovery budget.
+                  budget = GitHubReadBudget()
+                  separator = "&" if "?" in path else "?"
+                  for page in range(1, 1001):
+                      value, has_next = self.repo(
+                          f"{path}{separator}per_page=100&page={page}", budget=budget
+                      )
+                      if key is not None:
+                          require(isinstance(value, dict), f"Invalid GitHub page for {path}")
+                          value = value.get(key)
+                      require(
+                          isinstance(value, list) and all(isinstance(row, dict) for row in value),
+                          f"Invalid GitHub pagination response for {path}, page {page}",
+                      )
+                      result.extend(value)
+                      if not has_next:
+                          return result
+                  raise PreparationError("GitHub pagination exceeded 1000 pages")
+
+              def read_json(self, path, *, paginate=False, missing=False):
+                  require(
+                      path.startswith("/"), "GitHub API read requires a repository-relative path"
+                  )
+                  if paginate:
+                      return self.pages(path)
+                  value = self.repo(path, missing=missing)
+                  require(
+                      isinstance(value, dict) or (missing and value is None),
+                      f"Invalid GitHub object for {path}",
+                  )
+                  return value
+
+
+
+          try:
+              for issue in GitHubAPI().pages("/issues?state=open"):
+                  if issue.get("pull_request") is not None:
+                      continue
+                  author, body, number = issue["user"], issue["body"], issue["number"]
+                  require(
+                      (
+                          author is None
+                          or isinstance(author, dict)
+                          and isinstance(author.get("type"), str)
+                      )
+                      and (body is None or isinstance(body, str))
+                      and type(number) is int
+                      and number > 0,
+                      "Invalid GitHub Issue in scheduled audit lookup",
+                  )
+                  if author and author["type"] == "Bot" and sys.argv[1] in (body or ""):
+                      print(number)
+          except (PreparationError, KeyError, ValueError, OSError) as exc:
+              print(f"::error::{exc}", file=sys.stderr)
+              raise SystemExit(1) from None
+          PYTHON
+          )
+          if [[ -n "$open_issue" ]]; then
+            exit 0
+          fi
+          assignee=()
+          if [[ -n "$AUDIT_ASSIGNEE" ]]; then
+            assignee=(--assignee="$AUDIT_ASSIGNEE")
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Rust dependency audit blocked on the default branch" \
+            --body "$(printf '%s\nThe scheduled audit found blocking Rust advisories. See the [workflow run](%s) for affected dependencies and advisory IDs.' "$marker" "$run_url")" \
+            "${assignee[@]}"
