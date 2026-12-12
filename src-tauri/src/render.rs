@@ -977,13 +977,13 @@ fn packet_tracks(
     command.args([
         "-show_packets",
         "-show_entries",
-        "packet=stream_index,pts_time,dts_time,duration_time,flags,data_hash",
+        "packet=stream_index,pts_time,dts_time,duration_time,flags,data_hash:stream=index,codec_name,sample_rate,start_time,duration",
     ]);
     if hash {
         command.args(["-show_data_hash", "sha256"]);
     }
     let (streams, invalid) = media::run_packet_probe(
-        command.args(["-of", "compact=p=0:nk=0", "-i"]).arg(path),
+        command.args(["-of", "compact=p=1:nk=0", "-i"]).arg(path),
         operation,
         |stdout| parse_packets(stdout, indexes),
     )?;
@@ -993,18 +993,54 @@ fn packet_tracks(
     Ok(streams)
 }
 
+fn aac_timing(stream: &str) -> Option<(usize, u32, f64)> {
+    let field = |key| stream.split('|').find_map(|part| part.strip_prefix(key));
+    if field("codec_name=")? != "aac" {
+        return None;
+    }
+    let index = field("index=")?.parse().ok()?;
+    let rate = field("sample_rate=")?.parse().ok()?;
+    let start = field("start_time=")?.parse::<f64>().ok()?;
+    let duration = field("duration=")?.parse::<f64>().ok()?;
+    (rate > 0 && duration > 0.0).then_some((index, rate, start + duration))
+}
+
 fn parse_packets(
     reader: impl BufRead,
     indexes: &[Option<usize>],
 ) -> io::Result<(Vec<Vec<Packet>>, bool)> {
-    let mut streams = vec![Vec::new(); indexes.len()];
+    let track_for = |index| {
+        indexes
+            .iter()
+            .position(|&candidate| candidate == Some(index))
+    };
+    let mut streams = vec![Vec::<Packet>::new(); indexes.len()];
     let mut last_dts = vec![None; indexes.len()];
+    let mut last_padding = vec![0_u32; indexes.len()];
     let mut invalid = false;
     for line in reader.lines() {
         let line = line?;
+        // ffprobe prints stream summaries after the packets. FFmpeg 9.1 can
+        // include AAC padding in the last duration, while 8.1 already trims it.
+        if let Some(stream) = line.strip_prefix("stream|") {
+            if let Some((index, rate, end)) = aac_timing(stream)
+                && let Some(track) = track_for(index)
+                && last_padding[track] > 0
+                && let Some(last) = streams[track].last_mut()
+                && !last.discard
+                && end > last.pts
+            {
+                let excess = (last.pts + last.length - end) * f64::from(rate);
+                if excess.round() == f64::from(last_padding[track]) {
+                    last.length = end - last.pts;
+                }
+            }
+            continue;
+        }
         let mut index = None;
         let (mut pts, mut dts, mut length) = (None, None, None);
         let (mut hash, mut flags, mut skip_samples) = ("", "", 0);
+        let mut discard_padding = 0;
         for (name, value) in line.split('|').filter_map(|field| field.split_once('=')) {
             match name {
                 "stream_index" => index = value.parse::<usize>().ok(),
@@ -1016,14 +1052,13 @@ fn parse_packets(
                 "side_datum/skip_samples:skip_samples" | "skip_samples" => {
                     skip_samples = value.parse().unwrap_or(0)
                 }
+                "side_datum/skip_samples:discard_padding" | "discard_padding" => {
+                    discard_padding = value.parse().unwrap_or(0)
+                }
                 _ => {}
             }
         }
-        let Some(track) = index.and_then(|index| {
-            indexes
-                .iter()
-                .position(|&candidate| candidate == Some(index))
-        }) else {
+        let Some(track) = index.and_then(track_for) else {
             continue;
         };
         let (Some(pts), Some(dts), Some(length)) = (pts, dts, length) else {
@@ -1039,6 +1074,7 @@ fn parse_packets(
             invalid = true;
         }
         last_dts[track] = Some(dts);
+        last_padding[track] = discard_padding;
         streams[track].push(Packet {
             pts,
             length,
@@ -1126,6 +1162,41 @@ mod tests {
     use super::*;
     use crate::destination::Destination;
     use crate::operation::CANCELLED;
+
+    #[test]
+    fn counts_aac_padding_once_per_track_across_ffmpeg_versions() {
+        // ffprobe 9.1 reports padding for both full and already shortened AAC packets.
+        let probe = b"packet|stream_index=2|pts_time=1.984000|dts_time=1.984000|duration_time=0.021333|side_datum/skip_samples:discard_padding=256\n\
+                      packet|stream_index=1|pts_time=1.984000|dts_time=1.984000|duration_time=0.016000|side_datum/skip_samples:discard_padding=256\n\
+                      packet|stream_index=3|pts_time=2.927256|dts_time=2.927256|duration_time=0.023220|discard_padding=462\n\
+                      stream|index=1|codec_name=aac|sample_rate=48000|start_time=0.000000|duration=2.000000\n\
+                      stream|index=2|codec_name=aac|sample_rate=48000|start_time=0.000000|duration=2.000000\n\
+                      stream|index=3|codec_name=aac|sample_rate=44100|start_time=1.000000|duration=1.940000\n";
+        let (tracks, invalid) = parse_packets(&probe[..], &[Some(3), Some(1), Some(2)]).unwrap();
+        assert!(!invalid);
+        for (track, end) in tracks.iter().zip([2.94, 2.0, 2.0]) {
+            assert!((track[0].pts + track[0].length - end).abs() < 0.000_001);
+        }
+    }
+
+    #[test]
+    fn preserves_audio_overruns_without_matching_final_aac_padding() {
+        for (codec, padding) in [
+            ("aac", ""),
+            ("aac", "|discard_padding=128"),
+            ("alac", "|discard_padding=256"),
+        ] {
+            let probe = format!(
+                "packet|stream_index=1|pts_time=1.962667|dts_time=1.962667|duration_time=0.021333|discard_padding=256\n\
+                 packet|stream_index=1|pts_time=1.984000|dts_time=1.984000|duration_time=0.021333{padding}\n\
+                 stream|index=1|codec_name={codec}|sample_rate=48000|start_time=0.000000|duration=2.000000\n"
+            );
+            let (tracks, invalid) = parse_packets(probe.as_bytes(), &[Some(1)]).unwrap();
+            assert!(!invalid);
+            assert_eq!(tracks[0][0].length, 0.021333);
+            assert_eq!(tracks[0][1].length, 0.021333);
+        }
+    }
 
     #[test]
     fn reads_increasing_elapsed_microseconds_from_ffmpeg() {
