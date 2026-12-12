@@ -313,6 +313,7 @@ jobs:
   quality:
     env:
       RELEASE_SHA: ${{ needs.preflight.outputs.release_sha }}
+      NATIVE_PR_TARGET: x86_64-unknown-linux-gnu
     needs: preflight
     if: needs.preflight.outputs.needs_build == 'true'
     permissions:
@@ -352,6 +353,12 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libxdo-dev
+      - name: Run project preflight
+        if: hashFiles('scripts/native-release-hook.sh') != ''
+        timeout-minutes: 5
+        shell: bash
+        run: bash scripts/native-release-hook.sh before
+
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
@@ -430,6 +437,12 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libxdo-dev xvfb xauth
+      - name: Run project preflight
+        if: hashFiles('scripts/native-release-hook.sh') != ''
+        timeout-minutes: 5
+        shell: bash
+        run: bash scripts/native-release-hook.sh before
+
       - name: Install dependencies
         shell: bash
         run: |
@@ -438,6 +451,12 @@ jobs:
           else
             npm install
           fi
+
+      - name: Run project native verification
+        if: hashFiles('scripts/native-release-hook.sh') != ''
+        timeout-minutes: 20
+        shell: bash
+        run: bash scripts/native-release-hook.sh after
 
       - name: Build Windows application
         if: runner.os == 'Windows'
@@ -561,6 +580,7 @@ jobs:
 
       - name: Smoke test Windows distribution ZIP
         if: runner.os == 'Windows'
+        id: windows-extracted
         shell: pwsh
         timeout-minutes: 5
         env:
@@ -574,8 +594,21 @@ jobs:
           try {
             if ($process.WaitForExit(5000)) { throw "Extracted Windows application exited during startup (exit $($process.ExitCode))." }
           } finally {
-            if (-not $process.HasExited) { Stop-Process -InputObject $process -Force }
+            if (-not $process.HasExited) {
+              Stop-Process -InputObject $process -Force
+              $process.WaitForExit()
+            }
           }
+          "path=$($applications[0].FullName)" >> $env:GITHUB_OUTPUT
+
+      - name: Run Windows GUI smoke script
+        if: runner.os == 'Windows' && hashFiles('tests/gui-smoke.sh') != ''
+        shell: bash
+        timeout-minutes: 5
+        env:
+          ZIP_PATH: ${{ steps.windows-zip.outputs.path }}
+          EXECUTABLE: ${{ steps.windows-extracted.outputs.path }}
+        run: bash tests/gui-smoke.sh "$RUST_TARGET" "$EXECUTABLE" "$ZIP_PATH"
 
       - name: Smoke test macOS distribution ZIP
         if: runner.os == 'macOS'
@@ -594,13 +627,19 @@ jobs:
             exit 1
           fi
           executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${applications[0]}/Contents/Info.plist")"
-          "${applications[0]}/Contents/MacOS/$executable" &
-          app_pid=$!
-          trap 'kill -KILL "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
-          sleep 5
-          if ! kill -0 "$app_pid" 2>/dev/null; then
-            echo "::error::Extracted macOS application exited during startup."
-            exit 1
+          application="${applications[0]}/Contents/MacOS/$executable"
+          (
+            "$application" &
+            app_pid=$!
+            trap 'kill -KILL "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+            sleep 5
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              echo "::error::Extracted macOS application exited during startup."
+              exit 1
+            fi
+          )
+          if [[ -f tests/gui-smoke.sh ]]; then
+            bash tests/gui-smoke.sh "$RUST_TARGET" "$application" "$ZIP_PATH"
           fi
 
       - name: Smoke test Linux distribution ZIP
@@ -624,8 +663,8 @@ jobs:
             echo "::error::Expected exactly one extracted Linux application."
             exit 1
           fi
-          cd "$destination"
           dbus-run-session -- xvfb-run -a bash -e -s -- "${applications[0]}" <<'BASH'
+          cd "$(dirname "$1")"
           "$1" &
           app_pid=$!
           trap 'kill -KILL "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
@@ -635,6 +674,9 @@ jobs:
             exit 1
           fi
           BASH
+          if [[ -f tests/gui-smoke.sh ]]; then
+            dbus-run-session -- xvfb-run -a bash tests/gui-smoke.sh "$RUST_TARGET" "${applications[0]}" "$ZIP_PATH"
+          fi
       - name: Upload distribution ZIP
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

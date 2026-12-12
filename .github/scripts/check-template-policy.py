@@ -21,6 +21,8 @@ WORKFLOW = ".github/workflows/repo-template-policy.yml"
 PR_WORKFLOW = ".github/workflows/repo-template-policy-target.yml"
 CHECKER = ".github/scripts/check-template-policy.py"
 DEPENDABOT = ".github/dependabot.yml"
+COMPOSE_FILES = {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
+COMPOSE_MARKER = "repo_template_compose_detected"
 WORKFLOW_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9][A-Za-z0-9_.-]*\.ya?ml\Z")
 MISSING = object()
 TS_ROOT = "tsconfig.json"
@@ -376,12 +378,20 @@ def check(base_path, head_path, canonical, head_commit=None):
         )
         # Compare the existing answers at the new revision to distinguish a
         # template retirement from a removal caused by changed answers.
-        if old_sha == new_sha:
+        baseline = old_values
+        # Reproduce a verified layout change without accepting other answer edits.
+        # Dropping the marker alone must never disable Compose monitoring.
+        if old_values.get(COMPOSE_MARKER) is True and new_values.get(COMPOSE_MARKER) is not True:
+            if not COMPOSE_FILES.isdisjoint(head.files):
+                raise PolicyViolation(f"{DEPENDABOT}: inconsistent Compose detection")
+            baseline = old_values.copy()
+            del baseline[COMPOSE_MARKER]
+        if old_sha == new_sha and baseline == old_values:
             updated_base = old
-        elif old_values == new_values:
+        elif baseline == new_values:
             updated_base = new
         else:
-            updated_base = render(canonical, new_sha, old_values, root / "updated-base")
+            updated_base = render(canonical, new_sha, baseline, root / "updated-base")
         failures = differences(base, head, old, new, updated_base, rules)
     if failures:
         raise PolicyViolation("unapproved local changes; update repo-template first:\n- " +
