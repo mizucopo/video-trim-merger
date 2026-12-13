@@ -2,6 +2,7 @@
 """Check changed Copier-managed settings against a canonical template render."""
 
 import argparse
+import base64
 import json
 import re
 import shutil
@@ -23,7 +24,6 @@ CHECKER = ".github/scripts/check-template-policy.py"
 DEPENDABOT = ".github/dependabot.yml"
 COMPOSE_FILES = {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
 COMPOSE_MARKER = "repo_template_compose_detected"
-UPDATER_MARKER = "repo_template_tauri_updater_detected"
 TAURI_CONFIG = "src-tauri/tauri.conf.json"
 WORKFLOW_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9][A-Za-z0-9_.-]*\.ya?ml\Z")
 MISSING = object()
@@ -175,30 +175,32 @@ def answers(tree):
 
 
 def verify_updater(tree, values):
-    # A clean-room render has no app files. Check its layout hint against
-    # the real configuration, without copying the key into Copier answers.
-    enabled = False
-    if values.get("use_tauri") is True:
-        config = parsed(TAURI_CONFIG, tree.read(TAURI_CONFIG))
-        plugins = config.get("plugins", {})
-        if not isinstance(plugins, dict):
-            raise PolicyViolation(f"{TAURI_CONFIG}: invalid plugins")
+    if values.get("use_tauri") is not True:
+        return
+    config = parsed(TAURI_CONFIG, tree.read(TAURI_CONFIG))
+    plugins = config.get("plugins", {})
+    if not isinstance(plugins, dict):
+        raise PolicyViolation(f"{TAURI_CONFIG}: invalid plugins")
+    if values.get("release_type") != "tauri":
         if "updater" in plugins:
-            updater = plugins["updater"]
-            key = updater.get("pubkey") if isinstance(updater, dict) else None
-            if not isinstance(key, str) or not re.fullmatch(
-                r"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBr[A-Za-z0-9+/]+={0,2}", key
-            ):
-                raise PolicyViolation(f"{TAURI_CONFIG}: invalid plugins.updater.pubkey")
-            if updater.get("endpoints") != [] or updater.get("requireSignedVersion") is not True:
-                raise PolicyViolation(f"{TAURI_CONFIG}: expected empty updater endpoints and requireSignedVersion=true")
-            bundle = config.get("bundle") or {}
-            mac_files = (bundle.get("macOS") or {}).get("files") or {}
-            if any(dest.removeprefix("./").startswith("Resources/licenses/") for dest in mac_files):
-                raise PolicyViolation(f"{TAURI_CONFIG}: move macOS licenses to bundle.resources for AppImage")
-            enabled = True
-    if values.get(UPDATER_MARKER, False) is not enabled or (enabled and values.get("release_type") != "tauri"):
-        raise PolicyViolation(f"{TAURI_CONFIG}: inconsistent Updater detection; run copier update")
+            raise PolicyViolation(f"{TAURI_CONFIG}: Updater requires Tauri distribution")
+        return
+    updater = plugins.get("updater")
+    key = updater.get("pubkey") if isinstance(updater, dict) else None
+    try:
+        lines = base64.b64decode(key, validate=True).splitlines() if isinstance(key, str) else []
+        packet = base64.b64decode(lines[1], validate=True) if len(lines) == 2 else b""
+    except ValueError as error:
+        raise PolicyViolation(f"{TAURI_CONFIG}: invalid plugins.updater.pubkey") from error
+    if not (len(packet) == 42 and packet.startswith(b"Ed")
+            and lines[0].startswith(b"untrusted comment: minisign public key")):
+        raise PolicyViolation(f"{TAURI_CONFIG}: invalid plugins.updater.pubkey")
+    if updater.get("endpoints") != [] or updater.get("requireSignedVersion") is not True:
+        raise PolicyViolation(f"{TAURI_CONFIG}: expected empty updater endpoints and requireSignedVersion=true")
+    bundle = config.get("bundle") or {}
+    mac_files = (bundle.get("macOS") or {}).get("files") or {}
+    if any(dest.removeprefix("./").startswith("Resources/licenses/") for dest in mac_files):
+        raise PolicyViolation(f"{TAURI_CONFIG}: move macOS licenses to bundle.resources for AppImage")
 
 
 def sha_at(repo, name):
@@ -423,9 +425,6 @@ def check(base_path, head_path, canonical, head_commit=None):
                 raise PolicyViolation(f"{DEPENDABOT}: inconsistent Compose detection")
             baseline = old_values.copy()
             del baseline[COMPOSE_MARKER]
-        if old_values.get(UPDATER_MARKER) is True and new_values.get(UPDATER_MARKER) is not True:
-            baseline = baseline.copy()
-            del baseline[UPDATER_MARKER]
         if old_sha == new_sha and baseline == old_values:
             updated_base = old
         elif baseline == new_values:

@@ -6,7 +6,7 @@
 - 手動公開では main branch を指定する。main 以外の branch・tag を指定すると、checkout・認証設定・採番の前に失敗し、main を指定する案内を表示する。
 - 標準 GITHUB_TOKEN に contents:write と pull-requests:read を許す。main とタグへの直接 push を許す repository 設定を使う。force push は不要。PR 必須等の設定で拒否される場合は設定を確認し、workflow 側で保護を回避しない。
 - Docker Hub は DOCKERHUB_TOKEN、ECR は AWS_ROLE_ARN と OIDC の権限を設定する。採番時にも公開先を照会するため、image の照会権限が必要。
-- version source、lockfile、公開タグ・画像は .github/release.json の version と publication に宣言する。専用 App、署名鍵、CI 登録、初回移行 helper は不要。
+- version source、lockfile、公開タグ・画像は .github/release.json の version と publication に宣言する。アプリ内更新には [Updater 署名鍵](tauri-updater.md) が必要。
 
 Tauri の配布ジョブは起動時の main コミットから検証スクリプトを読み込む。その run の候補 SHA・候補 ref・main の first-parent 履歴を確認してから、採番コミットへ切り替える。配布ワークフローの共有 Actions キャッシュは `cache-mode: none` で読み書きともに無効にする。品質検証とビルドにはリポジトリの読み取り権限を与え、Git 認証情報は checkout 後に残さない。
 
@@ -150,9 +150,9 @@ PR で全対象のアーカイブを展開し、起動を確認する。
 
 Linux x86_64、Windows x64・ARM64、macOS ARM64 の4環境でビルドと起動検証を行う。採番コミットは `main` に反映する。旧方式でタグに保存済みの採番記録は次回の採番に使うため保持する。
 
-ZIP 名は `<repository>-<version>-<platform>.zip`。Updater を有効にした場合は同じ接頭辞の `linux-x86_64.AppImage` を直接配布する。各 native runner が ZIP から展開したアプリまたは AppImage を起動し、4環境の配布物の検証がすべて成功してから公開する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。WebView の起動完了を検証する場合は [製品スクリプト](native-distribution-configuration.md) を `tests/gui-smoke.sh` に配置する。
+ZIP 名は `<repository>-<version>-<platform>.zip`。Linux では同じ接頭辞の `linux-x86_64.AppImage` を直接配布する。各 native runner が ZIP から展開したアプリまたは AppImage を起動し、4環境の配布物の検証がすべて成功してから公開する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。WebView の起動完了を検証する場合は [製品スクリプト](native-distribution-configuration.md) を `tests/gui-smoke.sh` に配置する。
 
-正式タグ発行時に元の run ID、リポジトリ名、対象 platform、Linux の配布形式、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、各配布物のアップロード完了（AppImage の安定版は `.sig` と `latest.json` も含む）を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付き正式タグから始まる。タグ発行前に止まったビルドは元の Actions run で確認する。
+正式タグ発行時に元の run ID、リポジトリ名、対象 platform、Linux の配布形式、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、各配布物のアップロード完了（新しい安定版は macOS の更新アーカイブ、両 OS の `.sig` と `latest.json` も含む）を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付き正式タグから始まる。タグ発行前に止まったビルドは元の Actions run で確認する。
 
 実行中または採番不要の run は通知しない。元 run の失敗が確定した時点、またはタグ発行後 1 時間を過ぎても公開完了を確認できない時点で、タグ、欠けた配布物、元 run へのリンクをリポジトリの Issue に記録する。同じタグと同じ公開状態・不足する配布物の組み合わせには Issue を一件だけ作るため、リポジトリで Issues を利用できる必要がある。
 

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod appimage;
 mod destination;
 mod edit;
 mod media;
@@ -6,6 +8,9 @@ mod operation;
 mod post_export;
 mod render;
 mod save_dialog;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod update_commands;
+pub mod update_policy;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -22,6 +27,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, WebviewWindow, async_runtime::spawn_blocking, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 use tempfile::TempDir;
+use update_policy::UpdateGate;
 
 #[derive(Default)]
 struct AppState {
@@ -219,7 +225,9 @@ async fn task<T: Send + 'static>(
     app: AppHandle,
     run: impl FnOnce(&AppHandle, &mut AppState) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+    let work = app.state::<UpdateGate>().begin_work()?;
     spawn_blocking(move || {
+        let _work = work;
         let state = app.state::<Mutex<AppState>>();
         let mut state = state.lock().map_err(|error| error.to_string())?;
         run(&app, &mut state)
@@ -476,16 +484,20 @@ struct GpuStatus {
 }
 
 #[tauri::command]
-async fn gpu_status() -> Result<GpuStatus, String> {
-    spawn_blocking(|| match Video::available_encoder() {
-        Ok(name) => GpuStatus {
-            available: true,
-            message: name.into(),
-        },
-        Err(reason) => GpuStatus {
-            available: false,
-            message: reason,
-        },
+async fn gpu_status(app: AppHandle) -> Result<GpuStatus, String> {
+    let work = app.state::<UpdateGate>().begin_work()?;
+    spawn_blocking(move || {
+        let _work = work;
+        match Video::available_encoder() {
+            Ok(name) => GpuStatus {
+                available: true,
+                message: name.into(),
+            },
+            Err(reason) => GpuStatus {
+                available: false,
+                message: reason,
+            },
+        }
     })
     .await
     .map_err(|error| error.to_string())
@@ -685,11 +697,23 @@ async fn trash_export_sources(app: AppHandle) -> Result<TrashResult, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default()
+        .manage(UpdateGate::default())
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .manage(Mutex::new(AppState::default()))
         .manage(Operations::default())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::should_offer_update,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::skip_update,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::download_update,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            update_commands::install_update,
             open_folder,
             cancel_operation,
             scan_caps,

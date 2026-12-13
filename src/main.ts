@@ -1,4 +1,5 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { startUpdater } from "./lib/updater.js";
 import {
   addRange,
   formatTime,
@@ -340,6 +341,7 @@ function markExclusionsEdited(id: number): void {
 }
 
 function renderButtons(): void {
+  refreshUpdater();
   const selected = activeId !== null && order.includes(activeId);
   const scanTarget = order.length === 0 ? "動画" : `${order.length}本`;
   const needsExclusion = needsExclusionToSave();
@@ -1437,6 +1439,10 @@ ui.export.addEventListener("click", () => {
   });
 });
 
+const refreshUpdater = startUpdater(
+  () => busy || ui.settings.open || order.length > 0 || exclusions.size > 0,
+);
+ui.settings.addEventListener("close", refreshUpdater);
 void checkGpu();
 renderTransport();
 renderButtons();
