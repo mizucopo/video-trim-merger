@@ -265,3 +265,12 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
     }
     pending.plan.verify().unwrap();
 }
+
+#[test]
+#[ignore = "requires local ffprobe"]
+fn missing_staged_file_is_not_a_timing_mismatch() {
+    let folder = tempfile::tempdir().unwrap();
+    let missing = folder.path().join("verified.mp4");
+    let result = verify_join_clock(&missing, &[1.0], false, (25, 1), None);
+    assert!(matches!(result, Err(RenderError::Stop(_))));
+}

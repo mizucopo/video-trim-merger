@@ -446,8 +446,7 @@ pub(crate) fn copy(
         .clip;
     for edit in plan.adopted_edits() {
         let clip = &edit.clip;
-        let streams =
-            packets(&clip.path, Some(clip), true, operation).map_err(RenderError::verification)?;
+        let streams = packets(&clip.path, Some(clip), true, operation)?;
         for &span in &edit.kept {
             check_cancelled(operation)?;
             let index = entries.len();
@@ -576,7 +575,7 @@ pub(crate) fn copy(
             }
         },
     )?;
-    let actual = packets(&path, None, true, operation).map_err(RenderError::verification)?;
+    let actual = packets(&path, None, true, operation)?;
     for (expected, actual) in expected.iter().zip(&actual) {
         check_cancelled(operation)?;
         if expected.len() != actual.len()
@@ -728,8 +727,7 @@ pub(crate) fn encode(
         .iter()
         .map(|entry| entry.output_range.end)
         .collect::<Vec<_>>();
-    verify_join_clock(&path, &expected, settings.audio, settings.fps, operation)
-        .map_err(RenderError::verification)?;
+    verify_join_clock(&path, &expected, settings.audio, settings.fps, operation)?;
     Ok(Rendered { path, record })
 }
 
@@ -887,7 +885,6 @@ fn run_with_progress(
     media::read_process(
         command.args(["-progress", "pipe:1", "-nostats", "-stats_period", "0.25"]),
         operation,
-        true,
         |stdout| read_progress(stdout, progress),
         |tool, stderr| RenderError::process(tool, stderr, video),
     )
@@ -1015,7 +1012,7 @@ fn packets(
     clip: Option<&Clip>,
     hash: bool,
     operation: Option<&Operation>,
-) -> Result<[Vec<Packet>; 2], String> {
+) -> Result<[Vec<Packet>; 2], RenderError> {
     let indexes = [
         Some(clip.map_or(0, Clip::video_index)),
         clip.map_or(Some(1), Clip::audio_index),
@@ -1029,7 +1026,7 @@ fn packet_tracks(
     indexes: &[Option<usize>],
     hash: bool,
     operation: Option<&Operation>,
-) -> Result<Vec<Vec<Packet>>, String> {
+) -> Result<Vec<Vec<Packet>>, RenderError> {
     check_cancelled(operation)?;
     let mut command = media::ffprobe()?;
     media::input_options(command.args(["-v", "error"]));
@@ -1041,13 +1038,16 @@ fn packet_tracks(
     if hash {
         command.args(["-show_data_hash", "sha256"]);
     }
-    let (streams, invalid) = media::run_packet_probe(
+    let (streams, invalid) = media::read_process(
         command.args(["-of", "compact=p=1:nk=0", "-i"]).arg(path),
         operation,
         |stdout| parse_packets(stdout, indexes),
+        |tool, stderr| RenderError::process(tool, stderr, None),
     )?;
     if invalid {
-        return Err("映像または音声に不連続な時刻のパケットがあります。".into());
+        return Err(RenderError::Invalid(
+            "映像または音声に不連続な時刻のパケットがあります。".into(),
+        ));
     }
     Ok(streams)
 }
@@ -1185,7 +1185,7 @@ fn verify_join_clock(
     audio: bool,
     fps: (u32, u32),
     operation: Option<&Operation>,
-) -> Result<(), String> {
+) -> Result<(), RenderError> {
     let mut streams = packets(path, None, false, operation)?;
     let frame_time = f64::from(fps.1) / f64::from(fps.0);
     for (index, track) in streams.iter_mut().enumerate().take(1 + usize::from(audio)) {
@@ -1198,7 +1198,9 @@ fn verify_join_clock(
                 .windows(2)
                 .any(|pair| (pair[0].pts + pair[0].length - pair[1].pts).abs() > TICK)
         {
-            return Err("出力の映像または音声の時刻が途中で途切れています。".into());
+            return Err(RenderError::Invalid(
+                "出力の映像または音声の時刻が途中で途切れています。".into(),
+            ));
         }
         let tolerance = if index == 0 {
             frame_time
@@ -1211,7 +1213,9 @@ fn verify_join_clock(
                 .saturating_sub(1);
             let packet_end = track[nearest].pts + track[nearest].length;
             if (packet_end - end).abs() > tolerance {
-                return Err("結合境界の映像と音声の時刻が一致しません。".into());
+                return Err(RenderError::Invalid(
+                    "結合境界の映像と音声の時刻が一致しません。".into(),
+                ));
             }
         }
     }

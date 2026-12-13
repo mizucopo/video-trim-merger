@@ -488,48 +488,27 @@ pub(crate) fn run_streaming<T>(
     operation: Option<&Operation>,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
 ) -> Result<T, String> {
-    read_process(command, operation, true, read, command_error)
-}
-
-pub(crate) fn run_packet_probe<T>(
-    command: &mut Command,
-    operation: Option<&Operation>,
-    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
-) -> Result<T, String> {
-    read_process(command, operation, false, read, |_, _| {
-        "パケットを確認できません。".into()
-    })
+    read_process(command, operation, read, command_error)
 }
 
 pub(crate) fn read_process<T, E: From<String>>(
     command: &mut Command,
     operation: Option<&Operation>,
-    capture_stderr: bool,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
     failed: impl FnOnce(&str, &[u8]) -> E,
 ) -> Result<T, E> {
     check_cancelled(operation)?;
     let child = command
         .stdout(Stdio::piped())
-        .stderr(if capture_stderr {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stderr(Stdio::piped())
         .spawn();
     let tool = command_name(command);
-    let mut child = child.map_err(|error| {
-        if capture_stderr {
-            tool_error(tool, &error)
-        } else {
-            error.to_string()
-        }
-    })?;
+    let mut child = child.map_err(|error| tool_error(tool, &error))?;
     let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take();
+    let stderr = child.stderr.take().expect("piped stderr");
 
     let result: Result<_, String> = thread::scope(|scope| {
-        let stderr = stderr.map(|stderr| scope.spawn(|| read_bytes(stderr)));
+        let stderr = scope.spawn(|| read_bytes(stderr));
         let (read_done, read_status) = mpsc::channel();
         // Cancellation must reach the child even while the caller is blocked on stdout.
         let watcher = scope.spawn(move || wait_for_child(child, operation, read_status));
@@ -539,13 +518,10 @@ pub(crate) fn read_process<T, E: From<String>>(
             .join()
             .map_err(|_| "処理結果を取得できませんでした。")?
             .map_err(|error| error.to_string())?;
-        let stderr = match stderr {
-            Some(stderr) => stderr
-                .join()
-                .map_err(|_| "処理結果を取得できませんでした。")?
-                .map_err(|error| error.to_string())?,
-            None => Vec::new(),
-        };
+        let stderr = stderr
+            .join()
+            .map_err(|_| "処理結果を取得できませんでした。")?
+            .map_err(|error| error.to_string())?;
         Ok((status, stderr, data))
     });
     check_cancelled(operation)?;

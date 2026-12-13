@@ -225,8 +225,9 @@ impl<'a> Source<'a> {
         }
         let packets = packet_tracks(&clip.path, &source_indexes(clip), false, operation);
         check_cancelled(operation)?;
-        let packets =
-            packets.map_err(|reason| format!("{} の時刻を確認できません。{reason}", clip.name))?;
+        let packets = packets.map_err(|reason| {
+            format!("{} の時刻を確認できません。{}", clip.name, reason.message())
+        })?;
         let start = clip.video_start();
         let tails = packets[1..]
             .iter()
@@ -503,16 +504,14 @@ impl Partial {
             })?;
             let probe =
                 media::probe_with_operation(&path, operation).map_err(RenderError::verification)?;
-            self.check_streams(&probe)
-                .map_err(RenderError::verification)?;
+            self.check_streams(&probe).map_err(RenderError::Invalid)?;
             if index == 0 {
                 staged_audio_format = probe.streams[1..].to_vec();
             } else {
                 verify_audio_formats(&staged_audio_format, &probe.streams[1..])
                     .map_err(RenderError::Invalid)?;
             }
-            let staged = packet_tracks(&path, &indexes, true, operation)
-                .map_err(RenderError::verification)?;
+            let staged = packet_tracks(&path, &indexes, true, operation)?;
             let source_start = clip.video_start() + part.span.start;
             for (track, ((actual, expected), action)) in staged
                 .iter()
@@ -611,15 +610,13 @@ impl Partial {
                 }
             },
         )?;
-        let actual =
-            packet_tracks(&path, &indexes, true, operation).map_err(RenderError::verification)?;
+        let actual = packet_tracks(&path, &indexes, true, operation)?;
         for (expected, actual) in expected.iter().zip(&actual) {
             check_cancelled(operation)?;
-            verify_packets(expected, actual, 0.0).map_err(RenderError::verification)?;
+            verify_packets(expected, actual, 0.0).map_err(RenderError::Invalid)?;
         }
         let output = verify_output(&path, cursor, self.audio.len(), TICK, &record, operation)?;
-        self.check_streams(&output)
-            .map_err(RenderError::verification)?;
+        self.check_streams(&output).map_err(RenderError::Invalid)?;
         verify_audio_formats(&staged_audio_format, &output.streams[1..])
             .map_err(RenderError::Invalid)?;
         let protected = &edits[0].clip.protected_features();
@@ -942,17 +939,28 @@ pub(super) mod tests {
         .unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(needs_encoding(&plan).is_none());
-        let legacy = tempfile::tempdir().unwrap();
-        let Err(reason) = copy(&plan, legacy.path(), None, |_| {}) else {
-            panic!("the original concat did not detect the clock mismatch");
-        };
         let operation = Operation::default();
-        let method = crate::ExportMethod::after_copy(&plan, reason.message(), &operation).unwrap();
-        assert!(method.approval().is_none());
+        let render = crate::ExportMethod::prepare(&plan, &operation).unwrap();
+        let mut pending = crate::Pending {
+            plan,
+            destination: crate::destination::Destination::confirmed(
+                &input.path().join("output.mp4"),
+                None,
+            )
+            .unwrap(),
+            video: render.select_video(true, &operation).unwrap(),
+            use_gpu: true,
+            render,
+        };
         let staged = tempfile::tempdir().unwrap();
-        let result = method
-            .render(&plan, staged.path(), &Video::Copy, &operation, |_| {})
-            .unwrap();
+        let crate::ExportAttempt::Rendered(result) =
+            pending.render(staged.path(), &operation, |_| {}).unwrap()
+        else {
+            panic!("normalizing the clock must not require conversion approval");
+        };
+        assert!(matches!(pending.render, crate::ExportMethod::Partial(_)));
+        assert!(matches!(pending.video, Video::Copy));
+        assert!(pending.approval().is_none());
         let output = media::probe(&result.path).unwrap();
         assert_eq!(number(&output.format, "duration"), Some(1.28));
         let record: Value = serde_json::from_str(&result.record).unwrap();

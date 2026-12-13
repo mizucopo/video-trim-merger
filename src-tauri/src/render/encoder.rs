@@ -268,8 +268,17 @@ impl RenderError {
         {
             return Self::Hardware(reason);
         }
-        if storage_error(&log) {
+        // A concat with different timescales fails in the muxer too. Let
+        // the existing copy path normalize timestamps without re-encoding.
+        let mux_error = log.contains("error submitting a packet to the muxer")
+            || log.contains("error muxing a packet");
+        let timestamp_error =
+            log.contains("non-monotonic dts") || log.contains("non monotonically increasing dts");
+        if storage_error(&log) || (mux_error && !timestamp_error) {
             return Self::Stop(reason);
+        }
+        if timestamp_error {
+            return Self::Invalid(reason);
         }
         if let Some(Video::Gpu(hw)) = video {
             // An unavailable encoder also reports a generic output-open error.
@@ -317,8 +326,6 @@ fn storage_error(log: &str) -> bool {
         "operation not permitted",
         "error writing",
         "error closing file",
-        "error submitting a packet to the muxer",
-        "error muxing a packet",
     ]
     .iter()
     .any(|text| log.contains(text))
