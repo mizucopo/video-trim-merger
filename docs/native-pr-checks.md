@@ -3,8 +3,8 @@
 Linux 品質ジョブに加えて、対象 OS ごとに配布物を自動検証します。PR と手動実行に対応し、
 読み取り権限のみで動作します。Release・タグ・レジストリは更新しません。
 
-対象は `tauri_release_targets` です。Windows x64 / ARM64、macOS ARM64
-が初期値です。Linux x86_64 を追加で選択できます。既存の Linux 品質ジョブも動作します。
+対象は Linux x86_64、Windows x64 / ARM64、macOS ARM64 の4環境です。
+既存の Linux 品質ジョブも動作します。
 コミット済みの `package-lock.json` と `src-tauri/Cargo.lock` を用意し、
 `npm ci`、frontend build、`cargo clippy --locked` と `cargo test --locked` でネイティブの Rust 回帰を検証します。
 配布物を作り、ZIP から展開したアプリまたは Linux の AppImage を起動してから

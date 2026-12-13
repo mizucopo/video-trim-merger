@@ -38,7 +38,7 @@ Git tag、draft を含む Release、設定した image tag の未使用を確認
 
 後続 job は採番 commit の SHA を checkout する。GITHUB_SHA は元イベントの SHA のままなので、公開対象には使わない。タグ作成による別 workflow の起動を待たず、同じ run の後続 job で完結させる。
 
-全検証・配布物が完成してから Release を公開する。GitHub Latest・Docker latest は最新の完成済み安定版 Release にだけ更新する。汎用 GitHub Release、Docker、Docker project、Tauri の prerelease は Latest の照会・昇格対象外で、初回公開でも Latest を変更しない。過去に通常 Release として公開された prerelease も採番記録から除外する。Tauri の prerelease は Tap 通知の対象外。
+全検証・配布物が完成してから Release を公開する。GitHub Latest・Docker latest は最新の完成済み安定版 Release にだけ更新する。汎用 GitHub Release、Docker、Tauri の prerelease は Latest の照会・昇格対象外で、初回公開でも Latest を変更しない。過去に通常 Release として公開された prerelease も採番記録から除外する。Tauri の prerelease は Tap 通知の対象外。
 
 Release 作成応答の ID を後続の asset 添付・配布案内・draft 公開へ引き継ぐため、作成直後の一覧反映を待たずに完了できる。再実行時は全ページの一覧から既存 Release と重複を確認し、完成済み asset を保持する。
 
@@ -72,13 +72,13 @@ upstream-revision でも公開する PR には [分類ラベルと理由](../CON
 
 ## GitHub Release の表示
 
-共通公開ワークフローは GitHub の自動生成ノートを使う。同じ系列（対象タグの first-parent 履歴、同じ安定版・プレリリース区分）にある直前の公開済み Release を Full Changelog の比較元にする。Tauri のタグ採番では採番 commit の親を系列判定に使う。初回はタグまでの履歴を表示する。GitHub が別系列を自動で比較元に選んだ場合は、同じ自動生成 API でそれ以前の履歴を補い、タグまでの変更をまとめる。ドラフトを公開する直前に比較元を確定する。
+共通公開ワークフローは GitHub の自動生成ノートを使う。同じ系列（対象タグの first-parent 履歴、同じ安定版・プレリリース区分）にある直前の公開済み Release を Full Changelog の比較元にする。以前の Tauri タグ採番では採番 commit の親を系列判定に使う。初回はタグまでの履歴を表示する。GitHub が別系列を自動で比較元に選んだ場合は、同じ自動生成 API でそれ以前の履歴を補い、タグまでの変更をまとめる。ドラフトを公開する直前に比較元を確定する。
 
 変更 PR がない場合も What's Changed と Full Changelog を表示する。Contributors と Assets の表示は GitHub が行う。添付した ZIP、署名、チェックサムは Assets に表示し、Docker image の参照と製品固有の配布情報は本文に記載する。
 
 ## Docker 所有記録の完了後整理
 
-標準 Docker Release と Docker project pipeline は、同じ `cleanup-image-owners` job を使う。`release-main` の直列化を保持し、公開 job（全 image・Rust 配布物・Docker image 参照の更新・draft 公開）と必要な `promote-latest` が成功した後だけ実行する。prerelease と `latest_image: null` は Latest job の skip を許す。失敗・キャンセル・進行中・部分公開では記録を残す。cleanup のみ失敗した場合も公開は維持し、全 job を再実行して再確認する。
+Docker Release は `cleanup-image-owners` job を使う。`release-main` の直列化を保持し、公開 job（全 image・Rust 配布物・Docker image 参照の更新・draft 公開）と必要な `promote-latest` が成功した後だけ実行する。prerelease と `latest_image: null` は Latest job の skip を許す。失敗・キャンセル・進行中・部分公開では記録を残す。cleanup のみ失敗した場合も公開は維持し、全 job を再実行して再確認する。
 
 共通 `release.py image-owner-complete` は採番 trailer の元 run ID と Actions API の最新 attempt・job 結果を照合する（`actions: read` が必要）。公開 Release の tag・ID・分類、全 image の registry digest、同じ run の検証済み Rust manifest・配布物と対応する asset（実行ファイルを作らない library-only 等は archive 不要）、本文の Docker image 参照を再確認する。公開 archive の digest（API 未提供なら実 bytes）から checksum を求め、公開済み `.sha256` の実内容と名前を照合する。不一致・asset の欠落や重複・API/ダウンロード失敗では証拠の保存と所有記録の削除前に停止する。再ビルドによる圧縮 bytes の違いは許し、公開済み archive を上書きしない。最新の完成済み安定版なら GitHub Latest と Docker latest の digest も確認する。古い版は新しい Latest を巻き戻さない。
 
@@ -107,11 +107,11 @@ upstream-revision でも公開する PR には [分類ラベルと理由](../CON
 
 ## 配布案内
 
-汎用 Release・Docker Release・Docker project pipeline は、添付済み asset と公開設定の image を本文の管理ブロックに案内する。既存のリリースノート・手書き本文は保持し、再実行では同じブロックを更新する。Docker Hub はリンクと実際の version tag の PULL コマンドを載せ、ECR は ECR の PULL コマンドを載せる。公開先の照会失敗・未提供 image は公開前に停止する。
+汎用 Release・Docker Release は、添付済み asset と公開設定の image を本文の管理ブロックに案内する。既存のリリースノート・手書き本文は保持し、再実行では同じブロックを更新する。Docker Hub はリンクと実際の version tag の PULL コマンドを載せ、ECR は ECR の PULL コマンドを載せる。公開先の照会失敗・未提供 image は公開前に停止する。
 
-Docker Release（Rust の有無にかかわらず）と Docker project pipeline は新規 Release を draft として作り、最終 image 照会と配布案内の本文更新が成功した時点で公開する。照会・本文更新が失敗した場合は draft のまま元 run を再実行する。
+Docker Release（Rust の有無にかかわらず）は新規 Release を draft として作り、最終 image 照会と配布案内の本文更新が成功した時点で公開する。照会・本文更新が失敗した場合は draft のまま元 run を再実行する。
 
-`use_rust=true` の汎用 Release・Docker Release では、次の4対象すべてに Rust CLI を配布する。`tests/release_smoke.py` があれば、PR と公開の両方で作成済みアーカイブを検証する。root Cargo package の default features で有効な全 executable を同梱し、library のみ・無効な optional CLI のみの場合は配布 archive を作らない。Tauri の bundle 経路とは独立しており、Python のみの project や Docker project pipeline にこの配布 job は生成しない。
+`use_rust=true` の汎用 Release・Docker Release では、次の4対象すべてに Rust CLI を配布する。`tests/release_smoke.py` があれば、PR と公開の両方で作成済みアーカイブを検証する。root Cargo package の default features で有効な全 executable を同梱し、library のみ・無効な optional CLI のみの場合は配布 archive を作らない。Tauri の bundle 経路とは独立しており、Python のみの project にこの配布 job は生成しない。
 
 | Rust target                | Native runner                  | Archive                               |
 | -------------------------- | ------------------------------ | ------------------------------------- |
@@ -148,19 +148,15 @@ PR で全対象のアーカイブを展開し、起動を確認する。
 
 ### Tauri 配布
 
-`tauri_release_targets` が、ビルドする native runner と、検証・公開する配布物を決める。既定は Windows x64・Windows ARM64・macOS ARM64。Linux x86_64 も追加で選べる。たとえば、最初に Apple Silicon 版だけを配布する場合は、clean な専用 branch で次のように適用する。
+Linux x86_64、Windows x64・ARM64、macOS ARM64 の4環境でビルドと起動検証を行う。採番コミットは `main` に反映する。旧方式でタグに保存済みの採番記録は次回の採番に使うため保持する。
 
-```sh
-copier update --trust --defaults --vcs-ref HEAD \
-  -d release_type=tauri \
-  -d 'tauri_release_targets=["aarch64-apple-darwin"]'
-```
+ZIP 名は `<repository>-<version>-<platform>.zip`。Updater を有効にした場合は同じ接頭辞の `linux-x86_64.AppImage` を直接配布する。各 native runner が ZIP から展開したアプリまたは AppImage を起動し、4環境の配布物の検証がすべて成功してから公開する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。WebView の起動完了を検証する場合は [製品スクリプト](native-distribution-configuration.md) を `tests/gui-smoke.sh` に配置する。
 
-ZIP 名は `<repository>-<version>-<platform>.zip`。Linux x86_64 を Updater 対象に含めた場合は同じ接頭辞の `linux-x86_64.AppImage` を直接配布する。各 native runner が ZIP から展開したアプリまたは AppImage を起動し、選択した配布物の検証がすべて成功してから公開する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。WebView の起動完了を検証する場合は [製品スクリプト](native-distribution-configuration.md) を `tests/gui-smoke.sh` に配置する。
+正式タグ発行時に元の run ID、リポジトリ名、対象 platform、Linux の配布形式、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、各配布物のアップロード完了（AppImage の安定版は `.sig` と `latest.json` も含む）を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付き正式タグから始まる。タグ発行前に止まったビルドは元の Actions run で確認する。
 
-正式タグ発行時に元の run ID、リポジトリ名、対象 platform、Linux の配布形式、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、選択された配布物のアップロード完了（AppImage の安定版は `.sig` と `latest.json` も含む）を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付き正式タグから始まる。タグ発行前に止まったビルドは元の Actions run で確認する。
+実行中または採番不要の run は通知しない。元 run の失敗が確定した時点、またはタグ発行後 1 時間を過ぎても公開完了を確認できない時点で、タグ、欠けた配布物、元 run へのリンクをリポジトリの Issue に記録する。同じタグと同じ公開状態・不足する配布物の組み合わせには Issue を一件だけ作るため、リポジトリで Issues を利用できる必要がある。
 
-実行中または採番不要の run は通知しない。元 run の失敗が確定した時点、またはタグ発行後 1 時間を過ぎても公開完了を確認できない時点で、タグ、欠けた配布物、元 run へのリンクをリポジトリの Issue に記録する。同じタグと同じ公開状態・不足する配布物 の組み合わせには Issue を一件だけ作るため、リポジトリで Issues を利用できる必要がある。
+main の履歴で最新の公開済み安定版は、配布物が揃った後も GitHub Latest を確認する。元 run が終了し、Latest が旧版のままか未設定なら、通知直前に再確認して対象タグ、確認した Latest、元 run へのリンクを Issue に記録する。待機中・実行中や後続の安定版が Latest の場合は通知しない。同じ対象タグと Latest の組み合わせには一度だけ通知する。監視は Latest や公開済みの配布物を変更しない。元 run の `promote-latest` を確認し、必要なら失敗ジョブを再実行する。
 
 安定版が未公開または draft の場合は、同じリポジトリの後続安定版も調べる。main の first-parent 履歴で元の採番ソースを含む新しい版が公開され、元タグの配布対象をすべてカバーし、後続版に必要な配布物が揃っていれば、旧版の再試行と新規 Issue の作成を省略する。監視ログには旧タグの公開状態、不足する配布物、元 run の結果と試行回数、復旧先のタグを記録する。既存の Issue は履歴として残る。
 
