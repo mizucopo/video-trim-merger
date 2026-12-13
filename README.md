@@ -53,6 +53,8 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 gstreamer1.0-plugins-good gstrea
 1. 動画の読み込みと書き出しに必要な FFmpeg を Homebrew でインストールします。`brew install ffmpeg` で `ffprobe` と H.264 エンコーダー（`libx264`）も利用できます。
 2. ZIP を展開し、`Video Trim Merger.app` を開きます。
 
+FFmpeg と ffprobe は同じ配布版の組み合わせで使ってください。Homebrew 版 9.1 で作成した MP4 では、AAC 音声の最後のパケットに再生対象外のサンプルが含まれることがあります。ffprobe が示す破棄サンプル数と音声トラックの終端を超えた分が一致するときだけ、その分を除いて同期を判定します。確認できない場合は、再エンコードの承認を求めるか、書き出しを中止します。
+
 配布版はアドホック署名で、Apple の公証を受けていません。macOS が初回起動を止めた場合は、上記の Releases から取得したことを確認し、システム設定の「プライバシーとセキュリティ」で「このまま開く」を選びます。[Apple の起動手順](https://support.apple.com/ja-jp/102445)
 
 ## ソースから起動
@@ -107,5 +109,12 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored
 ```
 
 後者は `libx264` と `libx265` を含む FFmpeg を使い、合成した素材の無劣化結合、4K と 1080p の部分変換、短い音声トラックの補正、映像と音声の同期、HDR と回転情報の保持を検証します。
+
+macOS ARM64 では CI 固定版の 8.1.3-Jellyfin と Homebrew 版 9.1 で追加テストを確認しています。別の組み合わせを試すには、テスト専用の `VIDEO_TRIM_TEST_FFMPEG_DIR` に `ffmpeg` と `ffprobe` が入ったディレクトリを指定します。
+
+```sh
+VIDEO_TRIM_TEST_FFMPEG_DIR="$(dirname "$(command -v ffmpeg)")" \
+  NATIVE_PR_TARGET=aarch64-apple-darwin bash scripts/native-pr-hook.sh after
+```
 
 配布 ZIP には第三者ライセンス文書を同梱しています。配布依存のロックファイルを変更する際は、対象バージョンのライセンスと通知も更新してください。[第三者ライセンス文書](docs/THIRD-PARTY-NOTICES.txt)

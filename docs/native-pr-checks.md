@@ -19,9 +19,9 @@ LF 改行を使い、Git for Windows の Bash でも実行できるようにし�
 診断および追加データなど製品固有の処理を hook に入れます。
 `NATIVE_PR_TARGET`、Rust の `after` では `NATIVE_PR_ARTIFACT_DIR` が参照できます。
 いずれかの hook の失敗も CI を失敗させます。
-Tauri 配布でも hook を使う場合は `tauri_release_native_hook=true` を指定します。各 build runner で `after` が成功してから ZIP を作ります。
+Tauri 配布でも hook を使う場合は `scripts/native-release-hook.sh` を配置します。各 build runner で `after` が成功してから ZIP を作ります。
 ZIP を検証する PR と hook を有効にした公開では、Linux 共通品質ジョブも `before` を呼びます。
-`tauri_distribution_smoke_script` の引数と同梱ファイルの指定は [共通配布設定](native-distribution-configuration.md) を参照してください。
+`tests/gui-smoke.sh` の引数と同梱ファイルの指定は [共通配布設定](native-distribution-configuration.md) を参照してください。
 認証情報、公開、production リソースへの書き込みを hook に含めません。
 
 ## 既存 PR CI から移行
