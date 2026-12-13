@@ -17,7 +17,7 @@ use edit::{ClipEdits, Plan};
 use media::{Clip, Span};
 use operation::{CancelStatus, Operation, Operations};
 use post_export::{SavedExport, TrashResult};
-use render::{Approval, Encode, Partial};
+use render::{Approval, Encode, Partial, RenderError, Video};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, WebviewWindow, async_runtime::spawn_blocking, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -52,6 +52,8 @@ struct Pending {
     plan: Plan,
     destination: Destination,
     render: ExportMethod,
+    use_gpu: bool,
+    video: Video,
 }
 
 enum ExportAttempt {
@@ -60,6 +62,12 @@ enum ExportAttempt {
 }
 
 impl Pending {
+    fn approval(&self) -> Option<Approval> {
+        self.render
+            .approval()
+            .map(|approval| self.video.approval(approval))
+    }
+
     fn render(
         &mut self,
         staging: &Path,
@@ -69,15 +77,45 @@ impl Pending {
         let mut folder = staging.to_owned();
         loop {
             operation.check_cancelled()?;
-            let reason = match self.render.render(&self.plan, &folder, operation, &report) {
-                Ok(rendered) => {
-                    self.plan.verify()?;
-                    operation.begin_finalizing()?;
-                    return Ok(ExportAttempt::Rendered(rendered));
-                }
-                Err(reason) => reason,
+            let gpu = if matches!(self.video, Video::Gpu(_)) {
+                Some(tempfile::tempdir_in(&folder).map_err(|error| error.to_string())?)
+            } else {
+                None
             };
+            let attempt = gpu.as_ref().map_or(folder.as_path(), TempDir::path);
+            let error =
+                match self
+                    .render
+                    .render(&self.plan, attempt, &self.video, operation, &report)
+                {
+                    Ok(rendered) => {
+                        self.plan.verify()?;
+                        if let Some(gpu) = gpu {
+                            // The enclosing staging directory now owns the verified output.
+                            let _ = gpu.keep();
+                        }
+                        operation.begin_finalizing()?;
+                        return Ok(ExportAttempt::Rendered(rendered));
+                    }
+                    Err(error) => error,
+                };
+            if let Some(gpu) = gpu {
+                close_staging(gpu)?;
+            }
             operation.check_cancelled()?;
+            if matches!(error, RenderError::Stop(_)) {
+                return Err(error.message());
+            }
+            if let Video::Gpu(hw) = &self.video
+                && let Some(reason) = hw.fallback_reason(&error)
+            {
+                self.plan.verify()?;
+                self.destination.check()?;
+                self.video = Video::Fallback(reason.clone());
+                report(render::Progress::GpuUnavailable { reason });
+                continue;
+            }
+            let reason = error.message();
             if matches!(self.render, ExportMethod::Encode(_)) {
                 return Err(reason);
             }
@@ -96,7 +134,12 @@ impl Pending {
                     format!("素材ごとの処理を検証できませんでした。{reason}"),
                 )?
             };
-            if let Some(retry) = self.render.approval().cloned() {
+            // If a partial CPU retry also failed, keep GPU disabled through
+            // the new approval instead of probing the failed device again.
+            if !matches!(self.video, Video::Fallback(_)) {
+                self.video = self.render.select_video(self.use_gpu, operation)?;
+            }
+            if let Some(retry) = self.approval() {
                 return Ok(ExportAttempt::Retry(retry));
             }
             // Remuxing to a common clock is covered by the copy-only request.
@@ -144,18 +187,30 @@ impl ExportMethod {
         }
     }
 
+    fn select_video(&self, enabled: bool, operation: &Operation) -> Result<Video, String> {
+        let target = match self {
+            Self::Copy => None,
+            Self::Partial(settings) => settings.target(),
+            Self::Encode(settings) => Some(settings.target()),
+        };
+        Video::select(enabled, target, operation)
+    }
+
     fn render(
         &self,
         plan: &Plan,
         folder: &Path,
+        video: &Video,
         operation: &Operation,
         progress: impl FnMut(render::Progress),
-    ) -> Result<render::Rendered, String> {
+    ) -> Result<render::Rendered, RenderError> {
         let operation = Some(operation);
         match self {
             Self::Copy => render::copy(plan, folder, operation, progress),
-            Self::Partial(settings) => settings.render(plan, folder, operation, progress),
-            Self::Encode(settings) => render::encode(plan, folder, settings, operation, progress),
+            Self::Partial(settings) => settings.render(plan, folder, video, operation, progress),
+            Self::Encode(settings) => {
+                render::encode(plan, folder, settings, video, operation, progress)
+            }
         }
     }
 }
@@ -415,8 +470,32 @@ async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<f64, Strin
 }
 
 #[derive(Serialize)]
+struct GpuStatus {
+    available: bool,
+    message: String,
+}
+
+#[tauri::command]
+async fn gpu_status() -> Result<GpuStatus, String> {
+    spawn_blocking(|| match Video::available_encoder() {
+        Ok(name) => GpuStatus {
+            available: true,
+            message: name.into(),
+        },
+        Err(reason) => GpuStatus {
+            available: false,
+            message: reason,
+        },
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Assessment {
     reencode: Option<Approval>,
+    gpu_unavailable: Option<String>,
 }
 
 #[tauri::command]
@@ -425,6 +504,7 @@ async fn prepare_export(
     window: WebviewWindow,
     operation_id: String,
     clips: Vec<ClipEdits>,
+    use_gpu: bool,
     progress: Channel<render::Progress>,
 ) -> Result<Option<Assessment>, String> {
     task(app, move |app, state| {
@@ -449,15 +529,20 @@ async fn prepare_export(
             plan.verify()?;
             destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
             let render = ExportMethod::prepare(&plan, operation)?;
-            let assessment = Assessment {
-                reencode: render.approval().cloned(),
-            };
-            operation.finish()?;
-            state.pending = Some(Pending {
+            let video = render.select_video(use_gpu, operation)?;
+            let pending = Pending {
                 plan,
                 destination,
                 render,
-            });
+                use_gpu,
+                video,
+            };
+            let assessment = Assessment {
+                reencode: pending.approval(),
+                gpu_unavailable: pending.video.unavailable_reason(),
+            };
+            operation.finish()?;
+            state.pending = Some(pending);
             Ok(Some(assessment))
         })
     })
@@ -465,16 +550,18 @@ async fn prepare_export(
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
+#[serde(untagged, rename_all_fields = "camelCase")]
 enum ExportResult {
     Retry {
         retry: Approval,
+        gpu_unavailable: Option<String>,
     },
     Saved {
         path: PathBuf,
         record: String,
+        gpu_unavailable: Option<String>,
+        video_processing: String,
         sources: Vec<String>,
-        #[serde(rename = "postExportActions")]
         post_export_actions: bool,
     },
 }
@@ -525,8 +612,12 @@ async fn export_video(
             Ok(ExportAttempt::Retry(retry)) => {
                 close_staging(staging)?;
                 operation.finish()?;
+                let gpu_unavailable = pending.video.unavailable_reason();
                 state.pending = Some(pending);
-                return Ok(ExportResult::Retry { retry });
+                return Ok(ExportResult::Retry {
+                    retry,
+                    gpu_unavailable,
+                });
             }
             Err(error) => {
                 close_staging(staging)?;
@@ -539,6 +630,8 @@ async fn export_video(
         let result = ExportResult::Saved {
             path: saved.path.clone(),
             record: rendered.record,
+            video_processing: pending.video.description(),
+            gpu_unavailable: pending.video.unavailable_reason(),
             sources: saved.source_names(),
             post_export_actions: cfg!(target_os = "macos"),
         };
@@ -603,6 +696,7 @@ pub fn run() {
             preview_path,
             thumbnail,
             apply_edits,
+            gpu_status,
             prepare_export,
             export_video,
             open_exported_video,

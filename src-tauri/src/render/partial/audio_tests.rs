@@ -60,7 +60,11 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     assert!(approval.changes[1].contains("末尾を無音"));
 
     let stage = tempfile::tempdir().unwrap();
-    let result = partial.render(&plan, stage.path(), None, |_| {}).unwrap();
+    let video = Video::select(true, partial.target(), &Operation::default()).unwrap();
+    assert!(matches!(video, Video::Copy));
+    let result = partial
+        .render(&plan, stage.path(), &video, None, |_| {})
+        .unwrap();
     let record: Value = serde_json::from_str(&result.record).unwrap();
     assert_eq!(record["mode"], "partialReencode");
     assert_eq!(record["adopted"][0]["source"], "z-short-audio.mp4");
@@ -171,7 +175,11 @@ fn normalizes_incompatible_alac_without_encoding_video() {
             .all(|part| matches!(part.audio[0], Track::Encode { .. }))
     );
     let stage = tempfile::tempdir().unwrap();
-    let result = partial.render(&plan, stage.path(), None, |_| {}).unwrap();
+    let video = Video::select(true, partial.target(), &Operation::default()).unwrap();
+    assert!(matches!(video, Video::Copy));
+    let result = partial
+        .render(&plan, stage.path(), &video, None, |_| {})
+        .unwrap();
 
     let output = media::probe(&result.path).unwrap();
     assert_eq!(output.streams[1]["codec_name"], "aac");

@@ -44,6 +44,8 @@ it("keeps viewing and editing independent on a long clip and previews each adjus
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   invoke.mockImplementation(async (command) => {
     switch (command) {
+      case "gpu_status":
+        return { available: false, message: "未対応です。" };
       case "open_folder":
         return {
           root: "/fixtures",
