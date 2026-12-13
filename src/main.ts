@@ -21,22 +21,25 @@ type ScanProgress = {
   total: number;
 };
 type Reencode = { kind?: "partial" | "full"; reason: string; changes: string[] };
+type GpuStatus = { available: boolean; message: string };
+type GpuReport = { gpuUnavailable?: string | null };
 type ExportMode = "copy" | "partial" | "full";
-type ExportPlan = { reencode: Reencode | null };
-type SavedExport = {
+type ExportPlan = GpuReport & { reencode: Reencode | null };
+type SavedExport = GpuReport & {
   path: string;
   videoProcessing: string;
   record: string;
   sources: string[];
   postExportActions: boolean;
 };
-type ExportResult = SavedExport | { retry: Reencode };
+type ExportResult = SavedExport | (GpuReport & { retry: Reencode });
 type TrashResult = {
   movedIds: number[];
   failures: { name: string; reason: string }[];
 };
 type ExportProgress =
   | { stage: "preparing" | "verify" | "save" }
+  | { stage: "gpu_unavailable"; reason: string }
   | { stage: "concat" | "encode"; processed: number | null; duration: number };
 type Operation = {
   id: string;
@@ -65,6 +68,12 @@ function element<K extends keyof HTMLElementTagNameMap>(
 
 const ui = {
   chooseFolder: element("button", "choose-folder"),
+  openSettings: element("button", "open-settings"),
+  settings: element("dialog", "settings-dialog"),
+  settingsUseGpu: element("input", "settings-use-gpu"),
+  gpuStatus: element("p", "gpu-status"),
+  recheckGpu: element("button", "recheck-gpu"),
+  closeSettings: element("button", "close-settings"),
   folderGuide: element("p", "folder-guide"),
   folderInfo: element("div", "folder-info"),
   folderPath: element("strong", "folder-path"),
@@ -103,6 +112,7 @@ const ui = {
   orderEmpty: element("p", "order-empty"),
   order: element("ol", "order"),
   applyState: element("span", "apply-state"),
+  gpuDetails: element("button", "gpu-details"),
   useGpu: element("input", "use-gpu"),
   export: element("button", "export"),
   exportHint: element("p", "export-hint"),
@@ -245,6 +255,7 @@ async function invokeWithProgress<Result, Update extends ScanProgress | ExportPr
   const progress = new Channel<Update>((value) => {
     // The first update confirms that the backend has registered this invocation.
     if (operation.phase === "starting") operation.phase = "running";
+    if ("stage" in value && value.stage === "gpu_unavailable") disableGpu(value.reason);
     if ("stage" in value && value.stage === "save") showFinalizing(operation);
     else if (operation.phase === "running") update(value);
   });
@@ -341,7 +352,7 @@ function renderButtons(): void {
   ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
-  ui.useGpu.disabled = busy;
+  renderGpuControls();
   ui.export.disabled = busy || order.length === 0 || needsExclusion;
   let exportHint = "";
   if (order.length === 0) exportHint = "結合する動画にチェックを入れてください。";
@@ -1149,7 +1160,8 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
   }[mode];
   status();
   showProgress("書き出しを準備中");
-  return invokeWithProgress<ExportResult, ExportProgress>(
+  let cpuFallback = false;
+  const result = await invokeWithProgress<ExportResult, ExportProgress>(
     "export_video",
     name,
     { partial: mode === "partial", reencode: mode === "full" },
@@ -1158,10 +1170,18 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
         case "preparing":
           showProgress("書き出しを準備中");
           break;
+        case "gpu_unavailable":
+          cpuFallback = true;
+          showProgress("CPUで再処理中", null, update.reason);
+          break;
         case "concat":
         case "encode":
           showProgress(
-            update.stage === "concat" ? "動画を連結中" : "エンコード中",
+            update.stage === "concat"
+              ? "動画を連結中"
+              : cpuFallback
+                ? "CPUで再処理中"
+                : "エンコード中",
             measuredPercent(update.processed, update.duration),
             progressTime(update.processed, update.duration),
           );
@@ -1175,6 +1195,8 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
       }
     },
   );
+  if (result.gpuUnavailable) disableGpu(result.gpuUnavailable);
+  return result;
 }
 
 async function confirmExport(message: string, approve: () => Promise<boolean>): Promise<boolean> {
@@ -1317,18 +1339,74 @@ async function showExportResult(result: SavedExport): Promise<void> {
 }
 
 const gpuPreference = "video-trim-merger.useGpu";
+const gpuOptions = [ui.useGpu, ui.settingsUseGpu];
+let gpuStatus: GpuStatus | null = null;
+let gpuRequested = false;
 try {
-  ui.useGpu.checked = window.localStorage.getItem(gpuPreference) === "true";
+  gpuRequested = window.localStorage.getItem(gpuPreference) === "true";
 } catch {
-  ui.useGpu.checked = false;
+  // Storage may be unavailable. Keep GPU assistance off until explicitly enabled.
 }
-ui.useGpu.addEventListener("change", () => {
+
+function setGpuPreference(requested: boolean): void {
+  if (gpuRequested === requested) return;
+  gpuRequested = requested;
   try {
-    window.localStorage.setItem(gpuPreference, String(ui.useGpu.checked));
+    window.localStorage.setItem(gpuPreference, String(requested));
   } catch {
     status("GPU支援の設定を保存できませんでした。今回の起動中のみ適用します。", true);
   }
-});
+}
+
+function renderGpuControls(): void {
+  for (const option of gpuOptions) {
+    option.checked = !!gpuStatus?.available && gpuRequested;
+    option.disabled = busy || !gpuStatus?.available;
+  }
+  ui.openSettings.disabled = busy;
+  ui.gpuDetails.disabled = busy;
+  ui.recheckGpu.disabled = busy || gpuStatus === null;
+}
+
+function showGpuStatus(next: GpuStatus | null): void {
+  gpuStatus = next;
+  if (next && !next.available) setGpuPreference(false);
+  ui.gpuStatus.textContent = !next
+    ? "GPU支援を確認しています…"
+    : next.available
+      ? `利用できるエンコーダー：${next.message}`
+      : `GPU支援を利用できません。${next.message}`;
+  ui.gpuDetails.hidden = !!next?.available;
+  ui.gpuDetails.textContent = next ? "GPU支援を利用できない理由" : "GPU支援を確認中…";
+  renderGpuControls();
+}
+
+function disableGpu(message: string): void {
+  showGpuStatus({ available: false, message });
+}
+
+async function checkGpu(): Promise<void> {
+  showGpuStatus(null);
+  try {
+    const result = await invoke<GpuStatus>("gpu_status");
+    // A failure during export supersedes a still-pending availability check.
+    if (gpuStatus === null) showGpuStatus(result);
+  } catch (error) {
+    if (gpuStatus === null) disableGpu(`確認に失敗しました。${String(error)}`);
+  }
+}
+
+for (const option of gpuOptions) {
+  option.addEventListener("change", () => {
+    if (!option.disabled) setGpuPreference(option.checked);
+    renderGpuControls();
+  });
+}
+for (const button of [ui.openSettings, ui.gpuDetails]) {
+  button.addEventListener("click", () => ui.settings.showModal());
+}
+ui.closeSettings.addEventListener("click", () => ui.settings.close());
+ui.recheckGpu.addEventListener("click", checkGpu);
 
 ui.export.addEventListener("click", () => {
   if (busy || order.length === 0 || needsExclusionToSave()) return;
@@ -1341,7 +1419,7 @@ ui.export.addEventListener("click", () => {
     const plan = await invokeWithProgress<ExportPlan | null, ExportProgress>(
       "prepare_export",
       "書き出しの準備",
-      { clips: selectedEdits(), useGpu: ui.useGpu.checked },
+      { clips: selectedEdits(), useGpu: gpuRequested && !!gpuStatus?.available },
       () => {
         status();
         showProgress("書き出しを準備中");
@@ -1351,6 +1429,7 @@ ui.export.addEventListener("click", () => {
       status("書き出しを取り消しました。");
       return;
     }
+    if (plan.gpuUnavailable) disableGpu(plan.gpuUnavailable);
     if (plan.reencode && !(await approveReencode(plan.reencode))) return;
     ui.player.pause();
     let mode: ExportMode = plan.reencode ? (plan.reencode.kind ?? "full") : "copy";
@@ -1369,5 +1448,6 @@ ui.export.addEventListener("click", () => {
   });
 });
 
+void checkGpu();
 renderTransport();
 renderButtons();

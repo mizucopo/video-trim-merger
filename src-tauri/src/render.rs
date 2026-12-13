@@ -387,6 +387,9 @@ pub(crate) struct Rendered {
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub(crate) enum Progress {
     Preparing,
+    GpuUnavailable {
+        reason: String,
+    },
     Concat {
         processed: Option<f64>,
         duration: f64,

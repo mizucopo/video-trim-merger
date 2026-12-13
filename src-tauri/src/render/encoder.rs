@@ -90,6 +90,30 @@ pub(crate) struct Target<'a> {
 }
 
 impl Video {
+    pub(crate) fn available_encoder() -> Result<&'static str, String> {
+        media::check_tools()?;
+        // No clip is selected at startup. Check the device with a common
+        // SDR format, then recheck the approved output format at export.
+        let target = Target {
+            width: 1280,
+            height: 720,
+            fps: (30, 1),
+            partial: None,
+        };
+        match Self::select(true, Some(target), &Operation::default())? {
+            Self::Gpu(hw) => Ok(hw.name),
+            Self::Fallback(reason) => Err(reason),
+            _ => unreachable!("an enabled probe always has a video target"),
+        }
+    }
+
+    pub(crate) fn unavailable_reason(&self) -> Option<String> {
+        match self {
+            Self::Fallback(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn select(
         enabled: bool,
         target: Option<Target<'_>>,
@@ -332,13 +356,13 @@ fn storage_error(log: &str) -> bool {
 }
 
 impl Hardware {
-    pub(crate) fn fallback(&self, error: &RenderError) -> Video {
+    pub(crate) fn fallback_reason(&self, error: &RenderError) -> String {
         let reason = match error {
             RenderError::Hardware(_) => "映像のエンコードに失敗しました。",
             RenderError::Invalid(_) => "出力の形式または同期を検証できませんでした。",
             RenderError::Stop(_) => unreachable!("fatal errors cannot be retried"),
         };
-        Video::Fallback(format!("GPU（{}）での{reason}", self.name))
+        format!("GPU（{}）での{reason}", self.name)
     }
 }
 

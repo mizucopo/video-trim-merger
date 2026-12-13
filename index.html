@@ -18,6 +18,7 @@
           <strong id="folder-path" tabindex="0"></strong>
           <small>サブフォルダを含む</small>
         </div>
+        <button id="open-settings" type="button" aria-haspopup="dialog">設定</button>
       </header>
 
       <div class="app-content">
@@ -164,11 +165,12 @@
 
       <footer class="app-footer">
         <span class="apply-state" id="apply-state">除外区間なし</span>
+        <button id="gpu-details" type="button" aria-haspopup="dialog">GPU支援を確認中…</button>
         <label
           class="gpu-option"
           title="書き出し時に映像を再エンコードする場合だけ、利用できるGPUを使います。"
         >
-          <input id="use-gpu" type="checkbox" />
+          <input id="use-gpu" type="checkbox" aria-describedby="gpu-status" disabled />
           GPU支援を使う
         </label>
         <button id="export" class="primary" type="button" disabled>名前を付けて保存…</button>
@@ -189,6 +191,27 @@
         <p id="status" class="status" role="status" aria-live="polite" hidden></p>
       </footer>
     </main>
+
+    <dialog id="settings-dialog" aria-labelledby="settings-heading">
+      <h2 id="settings-heading">設定</h2>
+      <label class="gpu-option">
+        <input
+          id="settings-use-gpu"
+          type="checkbox"
+          aria-describedby="gpu-description gpu-status"
+          disabled
+        />
+        GPU支援を使う
+      </label>
+      <p id="gpu-description">
+        無劣化コピーを優先し、書き出し時に映像の再エンコードが必要な区間だけでGPUを使います。利用できない場合はCPUで処理します。
+      </p>
+      <p id="gpu-status" role="status"></p>
+      <div class="dialog-actions">
+        <button id="recheck-gpu" type="button" disabled>再確認</button>
+        <button id="close-settings" class="primary" type="button" autofocus>閉じる</button>
+      </div>
+    </dialog>
 
     <dialog id="confirm-dialog" aria-labelledby="confirm-heading">
       <form method="dialog">

@@ -112,6 +112,8 @@ fn verified_export(pending: &mut Pending) -> Value {
 #[ignore = "requires local FFmpeg; GPU is optional unless explicitly required"]
 fn gpu_export_preserves_approved_timeline_and_audio() {
     let input = tempfile::tempdir().unwrap();
+    let available = Video::available_encoder();
+    eprintln!("GPU availability: {available:?}");
     let mut pending = trimmed(input.path(), true);
     let approval = pending.approval().unwrap();
     assert!(approval.changes.iter().any(|text| text.contains("CRF 18")));
@@ -120,6 +122,7 @@ fn gpu_export_preserves_approved_timeline_and_audio() {
     verified_export(&mut pending);
     eprintln!("verified: {}", pending.video.description());
     if std::env::var_os("VIDEO_TRIM_TEST_REQUIRE_GPU").is_some() {
+        assert!(available.is_ok());
         assert!(matches!(pending.video, Video::Gpu(_)));
     }
 }
@@ -250,7 +253,18 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
             .any(|text| text.contains("large.mp4"))
     );
     let stage = tempfile::tempdir().unwrap();
-    let result = pending.render(stage.path(), &operation, |_| {}).unwrap();
+    let reported = std::cell::RefCell::new(Vec::new());
+    let result = pending
+        .render(stage.path(), &operation, |event| {
+            if let Progress::GpuUnavailable { reason } = event {
+                reported.borrow_mut().push(reason);
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        reported.into_inner(),
+        [pending.video.unavailable_reason().unwrap()]
+    );
     let ExportAttempt::Rendered(output) = result else {
         panic!("CPU should keep the original partial plan")
     };
