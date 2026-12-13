@@ -58,9 +58,9 @@ Docker Hub の共通 image 照会は、repository-level の権限・可視性確
 
 ## upstream-revision への更新
 
-単一イメージを公開する標準の `Docker Release` でも、`docker_project_version_scheme: upstream-revision` を選ぶと、上流バージョンを変えずに revision だけを自動採番します。既存運用の最初のタグが無サフィックスなら、`docker_project_initial_revision_zero: true` を指定してください。採番済みの履歴がなく、明示的な後続 revision もなければ、初回は `r0`（タグは上流バージョンのまま）から検査します。すでに同じタグがあれば次の未使用 revision を選びます。採番済みの同じ上流バージョンを再公開するときは前の revision から続け、新しい上流バージョンへ更新すると r0 に戻ります。
+単一イメージを公開する標準の `Docker Release` でも、`docker_project_version_scheme: upstream-revision` を選ぶと、上流バージョンを変えずに revision だけを自動採番します。採番済みの履歴がなく、明示的な後続 revision もなければ、初回は `r0`（タグは上流バージョンのまま）から検査します。すでに同じタグがあれば次の未使用 revision を選びます。採番済みの同じ上流バージョンを再公開するときは前の revision から続け、新しい上流バージョンへ更新すると r0 に戻ります。
 
-標準の `Docker Release` を既存運用と同じ main push のみに限定するには `docker_release_push_only: true` を指定します。公開前に標準ライブラリのテストを実行する既存プロジェクトは `docker_release_unittest: true` を指定できます。この設定は CI 内で `python3 -B -m unittest discover -s tests -v` を実行し、アプリケーションの Python 設定を有効にしません。
+標準の `Docker Release` は main への push または main からの手動実行で開始します。`tests/docker_release_checks.sh` は存在すれば公開前に読み取り専用ジョブで実行します。標準 unittest を使う場合は、このファイルで `python3 -B -m unittest discover -s tests -v` を実行します。
 
 upstream-revision でも公開する PR には [分類ラベルと理由](../CONTRIBUTING.md#リリース分類) が必要です。`release_paths` は公開計画の入力を宣言します。
 
@@ -152,12 +152,11 @@ PR で全対象のアーカイブを展開し、起動を確認する。
 
 ```sh
 copier update --trust --defaults --vcs-ref HEAD \
-  -d use_gh_actions_tauri_build=true \
-  -d 'tauri_release_targets=["aarch64-apple-darwin"]' \
-  -d tauri_distribution_smoke=true
+  -d release_type=tauri \
+  -d 'tauri_release_targets=["aarch64-apple-darwin"]'
 ```
 
-ZIP 名は `<repository>-<version>-<platform>.zip`。選択した ZIP がすべて揃い、整合性検査が成功してから公開する。`tauri_distribution_smoke=true` では、各 native runner が ZIP を別ディレクトリへ展開し、Linux の ELF、Windows の `.exe`、macOS の `.app` の実行ファイルを起動する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。既定ではこの起動検証は無効。WebView の起動完了を検証する場合は [製品スクリプトを指定](native-distribution-configuration.md) する。
+ZIP 名は `<repository>-<version>-<platform>.zip`。選択した ZIP がすべて揃い、整合性検査が成功してから公開する。各 native runner が ZIP を別ディレクトリへ展開し、Linux の ELF、Windows の `.exe`、macOS の `.app` の実行ファイルを起動する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。WebView の起動完了を検証する場合は [製品スクリプト](native-distribution-configuration.md) を `tests/gui-smoke.sh` に配置する。
 
 正式タグ発行時に元の run ID、リポジトリ名、対象 platform、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、選択された全 ZIP のアップロード完了を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付き正式タグから始まる。タグ発行前に止まったビルドは元の Actions run で確認する。
 
