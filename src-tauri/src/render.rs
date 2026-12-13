@@ -11,7 +11,9 @@ use crate::edit::{Edit, Plan, TimelineEntry};
 use crate::media::{self, Clip, Span, number};
 use crate::operation::{Operation, check_cancelled};
 
+mod encoder;
 mod partial;
+pub(crate) use encoder::{RenderError, Target, Video};
 pub(crate) use partial::Partial;
 
 const TICK: f64 = 0.001;
@@ -255,6 +257,15 @@ fn color_options(clip: &Clip) -> Result<ColorConversion, String> {
 }
 
 impl Encode {
+    pub(crate) fn target(&self) -> Target<'_> {
+        Target {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            partial: None,
+        }
+    }
+
     pub(crate) fn new(plan: &Plan, reason: String) -> Result<Self, String> {
         let first = &plan
             .adopted_edits()
@@ -269,7 +280,7 @@ impl Encode {
         let (width, height) = (width.next_multiple_of(2), height.next_multiple_of(2));
         let audio = plan.adopted_edits().any(|edit| edit.clip.audio().is_some());
         let mut changes = vec![
-            format!("映像を H.264 (CRF 18)・{width} × {height}・{}/{} fps・SDR BT.709 8-bit に統一します。再圧縮で細部が変化します。", fps.0, fps.1),
+            format!("映像を H.264・{width} × {height}・{}/{} fps・SDR BT.709 8-bit に統一します。再圧縮で細部が変化します。", fps.0, fps.1),
             "元の表示方向と縦横比に合わせて配置し、収まらない部分は黒帯にします。採用区間の長さは出力フレーム単位に丸めます。".to_string(),
         ];
         if audio {
@@ -410,16 +421,16 @@ pub(crate) fn copy(
     folder: &Path,
     operation: Option<&Operation>,
     mut progress: impl FnMut(Progress),
-) -> Result<Rendered, String> {
+) -> Result<Rendered, RenderError> {
     check_cancelled(operation)?;
     if let Some(edit) = plan
         .adopted_edits()
         .find(|edit| edit.clip.probe.has_spatial_boxes)
     {
-        return Err(format!(
+        return Err(RenderError::Invalid(format!(
             "{} のコンテナ固有の360度・立体映像情報を検証できません。",
             edit.clip.name
-        ));
+        )));
     }
     let mut entries = Vec::new();
     let mut list = String::from("ffconcat version 1.0\n");
@@ -435,7 +446,8 @@ pub(crate) fn copy(
         .clip;
     for edit in plan.adopted_edits() {
         let clip = &edit.clip;
-        let streams = packets(&clip.path, Some(clip), true, operation)?;
+        let streams =
+            packets(&clip.path, Some(clip), true, operation).map_err(RenderError::verification)?;
         for &span in &edit.kept {
             check_cancelled(operation)?;
             let index = entries.len();
@@ -460,10 +472,9 @@ pub(crate) fn copy(
                     .iter()
                     .filter(|packet| packet.pts >= abs_start - TICK && packet.pts < abs_end - TICK)
                     .peekable();
-                let first_packet = selected
-                    .peek()
-                    .copied()
-                    .ok_or("採用区間にパケットがありません。")?;
+                let first_packet = selected.peek().copied().ok_or_else(|| {
+                    RenderError::Invalid("採用区間にパケットがありません。".into())
+                })?;
                 let last_end = selected
                     .clone()
                     .map(|packet| packet.pts + packet.length)
@@ -472,10 +483,10 @@ pub(crate) fn copy(
                     || (last_end - abs_end).abs() > TICK
                     || (track == 0 && !first_packet.key)
                 {
-                    return Err(format!(
+                    return Err(RenderError::Invalid(format!(
                         "{} の境界を映像のキーフレームと音声パケットの両方に合わせてコピーできません。",
                         clip.name
-                    ));
+                    )));
                 }
                 if track == 1 && span.start == 0.0 {
                     for packet in source
@@ -484,10 +495,10 @@ pub(crate) fn copy(
                     {
                         if !packet.discard || (packet.pts + packet.length - abs_start).abs() > TICK
                         {
-                            return Err(format!(
+                            return Err(RenderError::Invalid(format!(
                                 "{} の先行音声を安全にコピーできません。",
                                 clip.name
-                            ));
+                            )));
                         }
                         if index == 0 {
                             start_offset = start_offset.min(packet.pts - abs_start);
@@ -565,7 +576,7 @@ pub(crate) fn copy(
             }
         },
     )?;
-    let actual = packets(&path, None, true, operation)?;
+    let actual = packets(&path, None, true, operation).map_err(RenderError::verification)?;
     for (expected, actual) in expected.iter().zip(&actual) {
         check_cancelled(operation)?;
         if expected.len() != actual.len()
@@ -578,10 +589,10 @@ pub(crate) fn copy(
                     || (left.length - right.length).abs() > TICK
             })
         {
-            return Err(
+            return Err(RenderError::Invalid(
                 "コピーしたパケットの内容、時刻、または音声の同期が元の採用区間と一致しません。"
                     .into(),
-            );
+            ));
         }
     }
     let output = verify_output(
@@ -607,9 +618,9 @@ pub(crate) fn copy(
             .audio()
             .is_some_and(|audio| !equal_stream(audio, &output.streams[1], AUDIO_FIELDS))
     {
-        return Err(
+        return Err(RenderError::Invalid(
             "コピー後に色・向き・追加情報を含むトラック設定の一致を確認できません。".into(),
-        );
+        ));
     }
     Ok(Rendered { path, record })
 }
@@ -618,13 +629,16 @@ pub(crate) fn encode(
     plan: &Plan,
     folder: &Path,
     settings: &Encode,
+    video: &Video,
     operation: Option<&Operation>,
     mut progress: impl FnMut(Progress),
-) -> Result<Rendered, String> {
+) -> Result<Rendered, RenderError> {
     check_cancelled(operation)?;
     let timeline = settings.encode_timeline(plan)?;
     let mut list = String::from("ffconcat version 1.0\n");
     let mut index = 0;
+    let mut configuration = None;
+    let mut total_frames = 0_u64;
     let mut report = |processed: Option<f64>| {
         progress(Progress::Encode {
             processed: processed.map(|time| time.min(plan.duration)),
@@ -636,13 +650,14 @@ pub(crate) fn encode(
         for _ in &edit.kept {
             check_cancelled(operation)?;
             let (entry, frames) = &timeline[index];
+            total_frames += frames;
             let name = format!("part-{index}.mov");
-            encode_part(
+            let output = encode_part(
                 &edit.clip,
-                entry,
-                *frames,
+                &timeline[index],
                 &folder.join(&name),
                 settings,
+                video,
                 operation,
                 |elapsed| {
                     report(Some(
@@ -650,6 +665,9 @@ pub(crate) fn encode(
                     ));
                 },
             )?;
+            if matches!(video, Video::Gpu(_)) {
+                verify_gpu_video(&output, settings, *frames, &mut configuration)?;
+            }
             report(Some(entry.output_range.end));
             list.push_str(&format!(
                 "file {name}\nduration {:.6}\n",
@@ -667,7 +685,11 @@ pub(crate) fn encode(
         .ok_or("採用する区間がありません。")?
         .output_range
         .end;
-    let record = plan.record("reencode", &entries, &settings.approval.changes)?;
+    let record = plan.record(
+        "reencode",
+        &entries,
+        &video.settings(&settings.approval.changes),
+    )?;
     let bindings = folder.join("encoded.ffconcat");
     fs::write(&bindings, list).map_err(|error| error.to_string())?;
     let mut command = output_command()?;
@@ -697,23 +719,67 @@ pub(crate) fn encode(
         &record,
         operation,
     )?;
-    let video = &output.streams[0];
-    if video["width"] != settings.width
-        || video["height"] != settings.height
-        || video["color_space"] != "bt709"
-        || video["color_transfer"] != "bt709"
-        || video["color_primaries"] != "bt709"
-        || video["color_range"] != "tv"
-        || rotation(video)? != 0
-    {
-        return Err("承認された映像設定と書き出し結果が一致しません。".into());
+    if matches!(video, Video::Gpu(_)) {
+        verify_gpu_video(&output, settings, total_frames, &mut configuration)?;
+    } else {
+        verify_picture(&output.streams[0], settings)?;
     }
     let expected = entries
         .iter()
         .map(|entry| entry.output_range.end)
         .collect::<Vec<_>>();
-    verify_join_clock(&path, &expected, settings.audio, settings.fps, operation)?;
+    verify_join_clock(&path, &expected, settings.audio, settings.fps, operation)
+        .map_err(RenderError::verification)?;
     Ok(Rendered { path, record })
+}
+
+fn verify_picture(stream: &Value, settings: &Encode) -> Result<(), RenderError> {
+    if stream["width"] != settings.width
+        || stream["height"] != settings.height
+        || stream["color_space"] != "bt709"
+        || stream["color_transfer"] != "bt709"
+        || stream["color_primaries"] != "bt709"
+        || stream["color_range"] != "tv"
+        || rotation(stream).map_err(RenderError::Invalid)? != 0
+    {
+        return Err(RenderError::Invalid(
+            "承認された映像設定と書き出し結果が一致しません。".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_gpu_video(
+    output: &media::Probe,
+    settings: &Encode,
+    frames: u64,
+    configuration: &mut Option<Value>,
+) -> Result<(), RenderError> {
+    let invalid =
+        || RenderError::Invalid("GPU の映像形式・色・向きまたは結合設定を確認できません。".into());
+    let stream = output.streams.first().ok_or_else(invalid)?;
+    verify_picture(stream, settings)?;
+    let fps = stream["avg_frame_rate"]
+        .as_str()
+        .and_then(|value| ratio(value, '/'));
+    if stream["codec_name"] != "h264"
+        || stream["pix_fmt"] != "yuv420p"
+        || stream["field_order"] != "progressive"
+        || stream["sample_aspect_ratio"] != "1:1"
+        || number(stream, "nb_frames") != Some(frames as f64)
+        || fps.is_none_or(|(num, den)| {
+            u64::from(num) * u64::from(settings.fps.1) != u64::from(den) * u64::from(settings.fps.0)
+        })
+        || !output.protected_features(stream).is_empty()
+        || !stream["extradata_hash"].is_string()
+        || configuration
+            .as_ref()
+            .is_some_and(|first| !equal_stream(first, stream, VIDEO_FIELDS))
+    {
+        return Err(invalid());
+    }
+    configuration.get_or_insert_with(|| stream.clone());
+    Ok(())
 }
 
 fn round_to_samples(seconds: f64) -> u64 {
@@ -722,13 +788,14 @@ fn round_to_samples(seconds: f64) -> u64 {
 
 fn encode_part(
     clip: &Clip,
-    entry: &TimelineEntry<'_>,
-    frames: u64,
+    section: &(TimelineEntry<'_>, u64),
     path: &Path,
     settings: &Encode,
+    encoding: &Video,
     operation: Option<&Operation>,
     progress: impl FnMut(f64),
-) -> Result<(), String> {
+) -> Result<media::Probe, RenderError> {
+    let (entry, frames) = section;
     let span = entry.source_range;
     let samples =
         round_to_samples(entry.output_range.end) - round_to_samples(entry.output_range.start);
@@ -743,10 +810,11 @@ fn encode_part(
     let fps = format!("{}/{}", settings.fps.0, settings.fps.1);
     let color = color_options(clip)?.filters(w, h);
     let video = format!(
-        "[0:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2[v]",
+        "[0:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
         clip.video_index(),
         settings.width,
         settings.height,
+        encoding.upload(),
     );
     let mut filter = video;
     if settings.audio {
@@ -761,6 +829,7 @@ fn encode_part(
         }
     }
     let mut command = output_command()?;
+    encoding.device(&mut command);
     command.args(["-copyts"]);
     if span.start >= 3.0 && abs_start >= 3.0 {
         command.args([
@@ -775,24 +844,9 @@ fn encode_part(
     if settings.audio {
         command.args(["-map", "[a]", "-c:a", "pcm_s16le"]);
     }
+    encoding.configure(&mut command, None);
     command
         .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-colorspace",
-            "bt709",
-            "-color_range",
-            "tv",
             "-video_track_timescale",
             &settings.fps.0.to_string(),
             "-map_metadata",
@@ -803,17 +857,19 @@ fn encode_part(
             "mov",
         ])
         .arg(path);
-    run_with_progress(&mut command, operation, progress)?;
-    let output = media::probe_with_operation(path, operation)?;
-    let actual = media::number(&output.streams[0], "nb_frames")
-        .ok_or("採用区間の出力フレーム数を確認できません。")?;
-    if actual != frames as f64 {
-        return Err(format!(
+    run_with_progress(&mut command, operation, Some(encoding), progress)?;
+    let output = media::probe_with_operation(path, operation).map_err(RenderError::verification)?;
+    let actual = output
+        .streams
+        .first()
+        .and_then(|stream| number(stream, "nb_frames"));
+    if actual != Some(*frames as f64) {
+        return Err(RenderError::Invalid(format!(
             "{} の採用区間を指定の長さで処理できません。",
             clip.name
-        ));
+        )));
     }
-    Ok(())
+    Ok(output)
 }
 
 fn output_command() -> Result<Command, String> {
@@ -825,12 +881,15 @@ fn output_command() -> Result<Command, String> {
 fn run_with_progress(
     command: &mut Command,
     operation: Option<&Operation>,
+    video: Option<&Video>,
     progress: impl FnMut(f64),
-) -> Result<(), String> {
-    media::run_streaming(
+) -> Result<(), RenderError> {
+    media::read_process(
         command.args(["-progress", "pipe:1", "-nostats", "-stats_period", "0.25"]),
         operation,
+        true,
         |stdout| read_progress(stdout, progress),
+        |tool, stderr| RenderError::process(tool, stderr, video),
     )
 }
 
@@ -882,7 +941,7 @@ fn finish(
     operation: Option<&Operation>,
     progress: &mut impl FnMut(Progress),
     configure: impl FnOnce(&mut Command),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, RenderError> {
     check_cancelled(operation)?;
     let Mux {
         folder,
@@ -922,7 +981,7 @@ fn finish(
         processed: None,
         duration,
     });
-    run_with_progress(&mut command, operation, |elapsed| {
+    run_with_progress(&mut command, operation, None, |elapsed| {
         progress(Progress::Concat {
             processed: Some(elapsed.min(duration)),
             duration,
@@ -1094,8 +1153,8 @@ fn verify_output(
     tolerance: f64,
     record: &str,
     operation: Option<&Operation>,
-) -> Result<media::Probe, String> {
-    let output = media::probe_with_operation(path, operation)?;
+) -> Result<media::Probe, RenderError> {
+    let output = media::probe_with_operation(path, operation).map_err(RenderError::verification)?;
     if output.streams.len() != 1 + audio_tracks
         || number(&output.format, "duration")
             .is_none_or(|actual| (actual - duration).abs() > tolerance)
@@ -1106,7 +1165,9 @@ fn verify_output(
         })
         || edit_record(&output.format) != serde_json::from_str::<Value>(record).ok()
     {
-        return Err("書き出しの長さ・音声同期・編集記録を確認できません。".into());
+        return Err(RenderError::Invalid(
+            "書き出しの長さ・音声同期・編集記録を確認できません。".into(),
+        ));
     }
     let mut decode = media::ffmpeg()?;
     media::input_options(decode.args(["-v", "error", "-xerror", "-nostdin"]));
@@ -1114,7 +1175,7 @@ fn verify_output(
         .arg("-i")
         .arg(path)
         .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"]);
-    media::run_with_operation(&mut decode, operation)?;
+    media::run_with_operation(&mut decode, operation).map_err(RenderError::verification)?;
     Ok(output)
 }
 
@@ -1211,7 +1272,7 @@ mod tests {
         assert_eq!(elapsed, [0.25, 1.5]);
     }
 
-    fn fixture(path: &Path, video_filter: &str, size: &str, date: &str) {
+    pub(super) fn fixture(path: &Path, video_filter: &str, size: &str, date: &str) {
         media::run(
             output_command()
                 .unwrap()
@@ -1393,8 +1454,10 @@ mod tests {
         destination
             .verify_overwrite(&clips, &plan, Some(&operation))
             .unwrap();
+        let video = method.select_video(true, &operation).unwrap();
+        assert!(matches!(video, Video::Copy));
         let rendered = method
-            .render(&plan, stage.path(), &operation, |_| {})
+            .render(&plan, stage.path(), &video, &operation, |_| {})
             .unwrap();
         let saved = SavedExport::install(destination, &rendered.path, stage, &plan).unwrap();
         assert_eq!(saved.path, path);
@@ -1460,7 +1523,10 @@ mod tests {
                 operation.cancel();
             }
         });
-        assert_eq!(cancelled.err().as_deref(), Some(CANCELLED));
+        assert_eq!(
+            cancelled.err().map(RenderError::message).as_deref(),
+            Some(CANCELLED)
+        );
         cancelled_stage.close().unwrap();
 
         let stage = tempfile::tempdir().unwrap();
@@ -1579,7 +1645,7 @@ mod tests {
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
         let settings = Encode::new(&plan, "変換テスト".into()).unwrap();
         let stage = tempfile::tempdir().unwrap();
-        let output = encode(&plan, stage.path(), &settings, None, |_| {}).unwrap();
+        let output = encode(&plan, stage.path(), &settings, &Video::Cpu, None, |_| {}).unwrap();
         let pixels = media::run(output_command().unwrap().arg("-i").arg(output.path).args([
             "-frames:v",
             "1",
@@ -1633,6 +1699,7 @@ mod tests {
             &plan,
             cancelled_stage.path(),
             &settings,
+            &Video::Cpu,
             Some(&operation),
             |update| {
                 if matches!(
@@ -1646,7 +1713,10 @@ mod tests {
                 }
             },
         );
-        assert_eq!(cancelled.err().as_deref(), Some(CANCELLED));
+        assert_eq!(
+            cancelled.err().map(RenderError::message).as_deref(),
+            Some(CANCELLED)
+        );
         cancelled_stage.close().unwrap();
 
         let stage = tempfile::tempdir().unwrap();
@@ -1655,6 +1725,7 @@ mod tests {
             &plan,
             stage.path(),
             &settings,
+            &Video::Cpu,
             Some(&Operation::default()),
             |event| {
                 updates.push(event);

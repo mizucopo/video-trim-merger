@@ -1,0 +1,339 @@
+use super::*;
+
+// The encoder's input format can differ from the decoded H.264 pixel format.
+// No device is used for decoding, scaling, trimming or audio.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hardware {
+    name: &'static str,
+    quality: &'static str,
+    device: &'static [&'static str],
+    options: &'static [&'static str],
+}
+
+const VIDEOTOOLBOX: Hardware = Hardware {
+    name: "h264_videotoolbox",
+    quality: "品質 80",
+    device: &[],
+    options: &["-allow_sw", "0", "-q:v", "80", "-pix_fmt", "yuv420p"],
+};
+const NVENC: Hardware = Hardware {
+    name: "h264_nvenc",
+    quality: "CQ 18",
+    device: &[],
+    options: &[
+        "-preset", "p5", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-pix_fmt", "yuv420p",
+    ],
+};
+const QSV: Hardware = Hardware {
+    name: "h264_qsv",
+    quality: "ICQ 18",
+    device: &["-init_hw_device", "qsv=encoder:hw"],
+    options: &["-global_quality:v", "18", "-pix_fmt", "nv12"],
+};
+const AMF: Hardware = Hardware {
+    name: "h264_amf",
+    quality: "QP 18",
+    device: &[],
+    options: &[
+        "-rc", "cqp", "-qp_i", "18", "-qp_p", "18", "-qp_b", "18", "-pix_fmt", "nv12",
+    ],
+};
+const MEDIA_FOUNDATION: Hardware = Hardware {
+    name: "h264_mf",
+    quality: "品質 90",
+    device: &[],
+    options: &[
+        "-hw_encoding",
+        "1",
+        "-rate_control",
+        "quality",
+        "-quality",
+        "90",
+        "-pix_fmt",
+        "nv12",
+    ],
+};
+const VAAPI: Hardware = Hardware {
+    name: "h264_vaapi",
+    quality: "QP 18",
+    device: &[
+        "-init_hw_device",
+        "vaapi=encoder:/dev/dri/renderD128",
+        "-filter_hw_device",
+        "encoder",
+    ],
+    options: &["-rc_mode", "CQP", "-qp", "18"],
+};
+
+fn candidates(os: &str) -> &'static [Hardware] {
+    match os {
+        "macos" => &[VIDEOTOOLBOX],
+        "windows" => &[NVENC, QSV, AMF, MEDIA_FOUNDATION],
+        "linux" => &[NVENC, QSV, VAAPI],
+        _ => &[],
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Video {
+    Copy,
+    Cpu,
+    Gpu(Hardware),
+    Fallback(String),
+}
+
+pub(crate) struct Target<'a> {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) fps: (u32, u32),
+    pub(super) partial: Option<&'a Value>,
+}
+
+impl Video {
+    pub(crate) fn select(
+        enabled: bool,
+        target: Option<Target<'_>>,
+        operation: &Operation,
+    ) -> Result<Self, String> {
+        let Some(target) = target else {
+            return Ok(Self::Copy);
+        };
+        if !enabled {
+            return Ok(Self::Cpu);
+        }
+        if target
+            .partial
+            .is_some_and(|stream| !stream["extradata_hash"].is_string())
+        {
+            return Ok(Self::Fallback(
+                "コピーする映像との互換性を確認できません。".into(),
+            ));
+        }
+        // Exercise the installed FFmpeg, driver and requested settings. An
+        // encoder listed by -encoders may have no usable hardware at runtime.
+        let mut unavailable = Vec::new();
+        for &candidate in candidates(std::env::consts::OS) {
+            operation.check_cancelled()?;
+            let video = Self::Gpu(candidate);
+            let mut command = output_command()?;
+            video.device(&mut command);
+            let input = format!(
+                "color=size={}x{}:rate={}/{}",
+                target.width, target.height, target.fps.0, target.fps.1
+            );
+            command.args(["-f", "lavfi", "-i", &input, "-frames:v", "3", "-an"]);
+            if let Some(upload) = video.upload().strip_prefix(',') {
+                command.args(["-vf", upload]);
+            }
+            video.configure(&mut command, target.partial);
+            let result = media::run_with_operation(
+                command.args(["-abort_on", "empty_output", "-f", "null", "-"]),
+                Some(operation),
+            );
+            operation.check_cancelled()?;
+            if result.is_ok() {
+                return Ok(video);
+            }
+            unavailable.push(candidate.name);
+        }
+        Ok(Self::Fallback(format!(
+            "FFmpeg でこの映像設定に対応するハードウェアエンコーダー（{}）を利用できませんでした。",
+            unavailable.join("、")
+        )))
+    }
+
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::Copy => "映像は無劣化でコピーしました。".into(),
+            Self::Cpu => "映像を CPU（libx264、CRF 18）で再エンコードしました。".into(),
+            Self::Gpu(hw) => format!(
+                "映像を GPU（{}、{}）で再エンコードしました。",
+                hw.name, hw.quality
+            ),
+            Self::Fallback(reason) => {
+                format!("映像の再エンコードは CPU（libx264、CRF 18）に切り替えました。{reason}")
+            }
+        }
+    }
+
+    pub(crate) fn approval(&self, original: &Approval) -> Approval {
+        let mut approval = original.clone();
+        let detail = match self {
+            Self::Copy => return approval,
+            Self::Cpu => "映像の再エンコードには CPU（libx264、CRF 18）を使います。".into(),
+            Self::Fallback(reason) => {
+                format!("{reason} 映像には CPU（libx264、CRF 18）を使います。")
+            }
+            Self::Gpu(hw) => format!(
+                "映像には GPU（{}、{}）を使います。処理や検証に失敗した場合は同じ区間を CPU（libx264、CRF 18）で再処理します。方式によって画質や容量が変わります。",
+                hw.name, hw.quality
+            ),
+        };
+        approval.changes.push(detail);
+        approval
+    }
+
+    pub(super) fn settings(&self, original: &[String]) -> Vec<String> {
+        let mut settings = original.to_vec();
+        if !matches!(self, Self::Copy) {
+            settings.push(self.description());
+        }
+        settings
+    }
+
+    pub(super) fn device(&self, command: &mut Command) {
+        if let Self::Gpu(hw) = self {
+            command.args(hw.device);
+        }
+    }
+
+    pub(super) fn upload(&self) -> &'static str {
+        match self {
+            Self::Gpu(hw) if hw.name == VAAPI.name => ",format=nv12,hwupload",
+            _ => "",
+        }
+    }
+
+    pub(super) fn configure(&self, command: &mut Command, partial: Option<&Value>) {
+        match self {
+            Self::Gpu(hw) => {
+                command.args(["-c:v", hw.name]).args(hw.options);
+            }
+            Self::Cpu | Self::Fallback(_) => {
+                command.args([
+                    "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+                ]);
+            }
+            Self::Copy => unreachable!("copy-only plans have no video encoder"),
+        }
+        if let Some(target) = partial {
+            partial::configure_target(command, target);
+        } else {
+            command.args([
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
+                "-color_range",
+                "tv",
+            ]);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum RenderError {
+    Stop(String),
+    Invalid(String),
+    Hardware(String),
+}
+
+// Unclassified errors (including process launch, file I/O and cancellation)
+// must not start another render. Only opt in at a verification boundary.
+impl From<String> for RenderError {
+    fn from(reason: String) -> Self {
+        Self::Stop(reason)
+    }
+}
+
+impl From<&str> for RenderError {
+    fn from(reason: &str) -> Self {
+        Self::Stop(reason.into())
+    }
+}
+
+impl RenderError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Invalid(reason) | Self::Stop(reason) | Self::Hardware(reason) => reason,
+        }
+    }
+
+    pub(super) fn process(tool: &str, stderr: &[u8], video: Option<&Video>) -> Self {
+        // Classify before truncating diagnostics for display. A video encoder
+        // can emit follow-on errors after the muxer stops accepting packets.
+        let log = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+        let reason = media::command_error(tool, stderr);
+        // Driver setup can fail before the input or output is opened.
+        if let Some(Video::Gpu(hw)) = video
+            && (!hw.device.is_empty() && log.contains("init_hw_device")
+                || hw.options.as_chunks::<2>().0.iter().any(|pair| {
+                    log.contains(&format!(
+                        "unrecognized option '{}'",
+                        pair[0].trim_start_matches('-')
+                    ))
+                }))
+        {
+            return Self::Hardware(reason);
+        }
+        if storage_error(&log) {
+            return Self::Stop(reason);
+        }
+        if let Some(Video::Gpu(hw)) = video {
+            // An unavailable encoder also reports a generic output-open error.
+            if log.contains(&format!("unknown encoder '{}'", hw.name)) {
+                return Self::Hardware(reason);
+            }
+            if !log.contains("error opening output file ")
+                && log.lines().any(|line| {
+                    line.starts_with(&format!("[{} @", hw.name))
+                        || line.contains(&format!("[enc:{}", hw.name))
+                        || line.contains("hwupload") && hw.name == VAAPI.name
+                })
+            {
+                return Self::Hardware(reason);
+            }
+            return Self::Stop(reason);
+        }
+        if log.contains("error opening output file ") {
+            return Self::Stop(reason);
+        }
+        Self::Invalid(reason)
+    }
+
+    pub(super) fn verification(reason: String) -> Self {
+        if storage_error(&reason.to_ascii_lowercase()) {
+            Self::Stop(reason)
+        } else {
+            Self::Invalid(reason)
+        }
+    }
+}
+
+fn storage_error(log: &str) -> bool {
+    [
+        "no space left",
+        "disk full",
+        "disk quota",
+        "permission denied",
+        "access is denied",
+        "read-only file system",
+        "file too large",
+        "input/output error",
+        "no such file",
+        "file exists",
+        "operation not permitted",
+        "error writing",
+        "error closing file",
+        "error submitting a packet to the muxer",
+        "error muxing a packet",
+    ]
+    .iter()
+    .any(|text| log.contains(text))
+}
+
+impl Hardware {
+    pub(crate) fn fallback(&self, error: &RenderError) -> Video {
+        let reason = match error {
+            RenderError::Hardware(_) => "映像のエンコードに失敗しました。",
+            RenderError::Invalid(_) => "出力の形式または同期を検証できませんでした。",
+            RenderError::Stop(_) => unreachable!("fatal errors cannot be retried"),
+        };
+        Video::Fallback(format!("GPU（{}）での{reason}", self.name))
+    }
+}
+
+#[cfg(test)]
+mod tests;

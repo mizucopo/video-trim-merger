@@ -164,6 +164,13 @@
 
       <footer class="app-footer">
         <span class="apply-state" id="apply-state">除外区間なし</span>
+        <label
+          class="gpu-option"
+          title="書き出し時に映像を再エンコードする場合だけ、利用できるGPUを使います。"
+        >
+          <input id="use-gpu" type="checkbox" />
+          GPU支援を使う
+        </label>
         <button id="export" class="primary" type="button" disabled>名前を付けて保存…</button>
         <p id="export-hint" class="status" hidden></p>
         <div id="task-progress" class="task-progress" hidden>
@@ -213,6 +220,7 @@
     <dialog id="result-dialog" aria-labelledby="result-heading">
       <h2 id="result-heading">書き出し完了</h2>
       <p id="result-path" class="path"></p>
+      <p id="result-video-processing"></p>
       <details>
         <summary>編集記録</summary>
         <pre id="record"></pre>

@@ -25,6 +25,7 @@ type ExportMode = "copy" | "partial" | "full";
 type ExportPlan = { reencode: Reencode | null };
 type SavedExport = {
   path: string;
+  videoProcessing: string;
   record: string;
   sources: string[];
   postExportActions: boolean;
@@ -102,6 +103,7 @@ const ui = {
   orderEmpty: element("p", "order-empty"),
   order: element("ol", "order"),
   applyState: element("span", "apply-state"),
+  useGpu: element("input", "use-gpu"),
   export: element("button", "export"),
   exportHint: element("p", "export-hint"),
   status: element("p", "status"),
@@ -121,6 +123,7 @@ const ui = {
   cancelOperation: element("button", "cancel-operation"),
   result: element("dialog", "result-dialog"),
   resultPath: element("p", "result-path"),
+  resultVideoProcessing: element("p", "result-video-processing"),
   record: element("pre", "record"),
   resultSources: element("div", "result-sources"),
   resultTrashPrompt: element("p", "result-trash-prompt"),
@@ -338,6 +341,7 @@ function renderButtons(): void {
   ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
+  ui.useGpu.disabled = busy;
   ui.export.disabled = busy || order.length === 0 || needsExclusion;
   let exportHint = "";
   if (order.length === 0) exportHint = "結合する動画にチェックを入れてください。";
@@ -1214,6 +1218,7 @@ function resultError(message = ""): void {
 
 async function showExportResult(result: SavedExport): Promise<void> {
   ui.resultPath.textContent = result.path;
+  ui.resultVideoProcessing.textContent = result.videoProcessing;
   ui.record.textContent = formatRecord(result.record);
   ui.resultCount.textContent = `対象の元動画：${result.sources.length}件`;
   fillList(ui.resultFiles, result.sources);
@@ -1311,6 +1316,20 @@ async function showExportResult(result: SavedExport): Promise<void> {
   await invoke("dismiss_export_result");
 }
 
+const gpuPreference = "video-trim-merger.useGpu";
+try {
+  ui.useGpu.checked = window.localStorage.getItem(gpuPreference) === "true";
+} catch {
+  ui.useGpu.checked = false;
+}
+ui.useGpu.addEventListener("change", () => {
+  try {
+    window.localStorage.setItem(gpuPreference, String(ui.useGpu.checked));
+  } catch {
+    status("GPU支援の設定を保存できませんでした。今回の起動中のみ適用します。", true);
+  }
+});
+
 ui.export.addEventListener("click", () => {
   if (busy || order.length === 0 || needsExclusionToSave()) return;
   if (hasUnappliedExclusions()) {
@@ -1322,7 +1341,7 @@ ui.export.addEventListener("click", () => {
     const plan = await invokeWithProgress<ExportPlan | null, ExportProgress>(
       "prepare_export",
       "書き出しの準備",
-      { clips: selectedEdits() },
+      { clips: selectedEdits(), useGpu: ui.useGpu.checked },
       () => {
         status();
         showProgress("書き出しを準備中");

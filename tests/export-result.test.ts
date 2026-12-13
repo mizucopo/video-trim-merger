@@ -18,6 +18,7 @@ const page = readFileSync("index.html", "utf8");
 const root = "/fixtures";
 const result = {
   path: `${root}/merged.mp4`,
+  videoProcessing: "映像は無劣化コピーしました。",
   record: "{}",
   sources: ["first.mp4", "subfolder/second.mp4"],
   postExportActions: true,
@@ -44,9 +45,10 @@ function dialog(id: string): HTMLDialogElement {
   return find<HTMLDialogElement>(`#${id}-dialog`);
 }
 
-function expectPreparation(clips: ClipEdits[] = untrimmedClips): void {
+function expectPreparation(clips: ClipEdits[] = untrimmedClips, useGpu = false): void {
   expect(invoke).toHaveBeenCalledWith("prepare_export", {
     clips,
+    useGpu,
     operationId: expect.any(String),
     progress: expect.anything(),
   });
@@ -72,6 +74,7 @@ async function expectKept(): Promise<void> {
 beforeEach(async () => {
   vi.resetModules();
   invoke.mockReset();
+  window.localStorage.clear();
   document.body.innerHTML = new DOMParser().parseFromString(page, "text/html").body.innerHTML;
   vi.stubGlobal(
     "IntersectionObserver",
@@ -229,6 +232,7 @@ describe("saving with exclusion edits", () => {
         "prepare_export",
         {
           clips: [...untrimmedClips].reverse(),
+          useGpu: false,
           operationId: expect.any(String),
           progress: expect.anything(),
         },
@@ -244,6 +248,7 @@ describe("saving with exclusion edits", () => {
       ],
     ]);
     expect(find("#result-path").textContent).toBe(result.path);
+    expect(find("#result-video-processing").textContent).toBe(result.videoProcessing);
     click("#keep-sources");
     await expectKept();
   });
@@ -349,6 +354,40 @@ it("updates the scan button as videos are deselected", () => {
   expect(find<HTMLButtonElement>("#export").disabled).toBe(true);
   expect(find("#export-hint").hidden).toBe(false);
   expect(find("#export-hint").textContent).toBe("結合する動画にチェックを入れてください。");
+});
+
+describe("GPU assistance", () => {
+  it("defaults to off and restores both choices when the app starts again", async () => {
+    const option = () => find<HTMLInputElement>("#use-gpu");
+    expect(option().checked).toBe(false);
+    for (const checked of [true, false]) {
+      option().click();
+      vi.resetModules();
+      document.body.innerHTML = new DOMParser().parseFromString(page, "text/html").body.innerHTML;
+      await import("../src/main");
+      expect(option().checked).toBe(checked);
+    }
+  });
+
+  it("keeps approval and reports the actual encoder and reason after a fallback", async () => {
+    const videoProcessing = "GPUの初期化に失敗したため、CPU（libx264）で処理しました。";
+    responses.set("prepare_export", () => ({ reencode: retry }));
+    responses.set("export_video", () => ({ ...result, videoProcessing }));
+    const option = find<HTMLInputElement>("#use-gpu");
+    option.click();
+    click("#export");
+    expectPreparation(untrimmedClips, true);
+    expect(option.disabled).toBe(true);
+    await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+    expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
+    dialog("confirm").close("confirm");
+    await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+    expect(find("#result-video-processing").textContent).toBe(videoProcessing);
+    click("#keep-sources");
+    await expectKept();
+    expect(option.disabled).toBe(false);
+    expect(option.checked).toBe(true);
+  });
 });
 
 describe("save destination", () => {

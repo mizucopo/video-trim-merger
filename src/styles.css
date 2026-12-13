@@ -606,6 +606,18 @@ video {
   color: var(--accent-hover);
   background: var(--selected);
 }
+.gpu-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.gpu-option:has(:disabled) {
+  color: var(--muted);
+  cursor: default;
+}
 .task-progress {
   display: grid;
   flex: 1 0 100%;
@@ -683,6 +695,7 @@ dialog p {
   line-height: 1.5;
 }
 .path,
+#result-video-processing,
 pre {
   overflow-wrap: anywhere;
 }

@@ -488,7 +488,7 @@ pub(crate) fn run_streaming<T>(
     operation: Option<&Operation>,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
 ) -> Result<T, String> {
-    read_process(command, operation, true, read)
+    read_process(command, operation, true, read, command_error)
 }
 
 pub(crate) fn run_packet_probe<T>(
@@ -496,15 +496,18 @@ pub(crate) fn run_packet_probe<T>(
     operation: Option<&Operation>,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
 ) -> Result<T, String> {
-    read_process(command, operation, false, read)
+    read_process(command, operation, false, read, |_, _| {
+        "パケットを確認できません。".into()
+    })
 }
 
-fn read_process<T>(
+pub(crate) fn read_process<T, E: From<String>>(
     command: &mut Command,
     operation: Option<&Operation>,
     capture_stderr: bool,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
-) -> Result<T, String> {
+    failed: impl FnOnce(&str, &[u8]) -> E,
+) -> Result<T, E> {
     check_cancelled(operation)?;
     let child = command
         .stdout(Stdio::piped())
@@ -525,7 +528,7 @@ fn read_process<T>(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take();
 
-    let result = thread::scope(|scope| {
+    let result: Result<_, String> = thread::scope(|scope| {
         let stderr = stderr.map(|stderr| scope.spawn(|| read_bytes(stderr)));
         let (read_done, read_status) = mpsc::channel();
         // Cancellation must reach the child even while the caller is blocked on stdout.
@@ -543,17 +546,14 @@ fn read_process<T>(
                 .map_err(|error| error.to_string())?,
             None => Vec::new(),
         };
-        if !status.success() {
-            return Err(if capture_stderr {
-                command_error(tool, &stderr)
-            } else {
-                "パケットを確認できません。".into()
-            });
-        }
-        data.map_err(|error| error.to_string())
+        Ok((status, stderr, data))
     });
     check_cancelled(operation)?;
-    result
+    let (status, stderr, data) = result?;
+    if !status.success() {
+        return Err(failed(tool, &stderr));
+    }
+    Ok(data.map_err(|error| error.to_string())?)
 }
 
 fn wait_for_child(
