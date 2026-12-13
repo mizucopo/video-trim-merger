@@ -108,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GITHUB_EVENT_PATH:-}" ]; then
-            echo "::error::GITHUB_EVENT_PATH is required to name Tauri distribution ZIPs."
+            echo "::error::GITHUB_EVENT_PATH is required to name Tauri distribution assets."
             exit 1
           fi
           if ! release_repository="$(
@@ -121,7 +121,7 @@ jobs:
             echo "::error::Could not read a valid push event repository.full_name."
             exit 1
           fi
-          # Preserve the original ZIP names when the same push is rerun after a rename.
+          # Preserve the original asset names when the same push is rerun after a rename.
           repository_name="${release_repository#*/}"
           echo "zip_prefix=$repository_name-$VERSION" >> "$GITHUB_OUTPUT"
           is_prerelease="$(jq -er '.publication.is_prerelease | select(type == "boolean") | tostring' "$RELEASE_PLAN_OUTPUT")"
@@ -132,9 +132,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.release_tag }}
-          RELEASE_ASSET_NAMES: "${{ steps.metadata.outputs.zip_prefix }}-linux-x86_64.zip|${{ steps.metadata.outputs.zip_prefix }}-windows-x64.zip|${{ steps.metadata.outputs.zip_prefix }}-windows-arm64.zip|${{ steps.metadata.outputs.zip_prefix }}-macos-arm64.zip"
+          RELEASE_ASSET_NAMES: "${{ steps.metadata.outputs.zip_prefix }}-linux-x86_64.AppImage|${{ steps.metadata.outputs.zip_prefix }}-windows-x64.zip|${{ steps.metadata.outputs.zip_prefix }}-windows-arm64.zip|${{ steps.metadata.outputs.zip_prefix }}-macos-arm64.zip"
+          ZIP_PREFIX: ${{ steps.metadata.outputs.zip_prefix }}
+          IS_PRERELEASE: ${{ steps.metadata.outputs.is_prerelease }}
           INSPECT_DRAFT_RELEASES: "true"
         run: |
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            RELEASE_ASSET_NAMES+="|$ZIP_PREFIX-linux-x86_64.AppImage.sig|$ZIP_PREFIX-darwin-aarch64.app.tar.gz|$ZIP_PREFIX-darwin-aarch64.app.tar.gz.sig|latest.json"
+          fi
           set -euo pipefail
 
           git fetch --force --tags
@@ -290,7 +295,7 @@ jobs:
       - name: Reject incomplete immutable release
         if: steps.release-state.outputs.release_exists == 'true' && steps.release-state.outputs.release_is_draft != 'true' && steps.release-state.outputs.release_asset_exists != 'true'
         run: |
-          echo "::error::GitHub Release is missing one or more Tauri distribution ZIP assets."
+          echo "::error::GitHub Release is missing one or more Tauri distribution assets."
           exit 1
 
       - name: Decide whether to build
@@ -384,21 +389,26 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            updater: true
           - platform: windows-x64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
+            updater: false
           - platform: windows-arm64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
+            updater: false
           - platform: macos-arm64
             runner: macos-latest
             target: aarch64-apple-darwin
+            updater: true
     env:
       RELEASE_SHA: ${{ needs.preflight.outputs.release_sha }}
       RUST_TARGET: ${{ matrix.target }}
       NATIVE_PR_TARGET: ${{ matrix.target }}
       ARTIFACT_PLATFORM: ${{ matrix.platform }}
       ZIP_PREFIX: ${{ needs.preflight.outputs.zip_prefix }}
+      VERSION: ${{ needs.preflight.outputs.version }}
     steps:
       - name: Checkout main event commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -463,17 +473,44 @@ jobs:
         shell: bash
         run: npm run tauri -- build --target "$RUST_TARGET" --no-bundle
 
-      - name: Build Linux application
-        if: runner.os == 'Linux'
+      - name: Build Linux AppImage
+        if: runner.os == 'Linux' && needs.preflight.outputs.is_prerelease == 'true'
         shell: bash
-        run: npm run tauri -- build --target "$RUST_TARGET" --no-bundle
+        run: npm run tauri -- build --target "$RUST_TARGET" --bundles appimage
+
+      - name: Build signed Linux updater bundle
+        if: runner.os == 'Linux' && matrix.updater && needs.preflight.outputs.is_prerelease == 'false'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${TAURI_SIGNING_PRIVATE_KEY:?Tauri updater signing key is required}"
+          config="$RUNNER_TEMP/tauri-updater-config.json"
+          python -I .github/scripts/tauri-updater.py config "$config"
+          npm run tauri -- build --target "$RUST_TARGET" --bundles appimage --config "$config"
 
       - name: Build macOS application
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !(matrix.updater && needs.preflight.outputs.is_prerelease == 'false')
         shell: bash
         env:
           APPLE_SIGNING_IDENTITY: "-"
         run: npm run tauri -- build --target "$RUST_TARGET" --bundles app
+
+      - name: Build signed macOS updater bundle
+        if: runner.os == 'macOS' && matrix.updater && needs.preflight.outputs.is_prerelease == 'false'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: "-"
+        run: |
+          set -euo pipefail
+          : "${TAURI_SIGNING_PRIVATE_KEY:?Tauri updater signing key is required}"
+          config="$RUNNER_TEMP/tauri-updater-config.json"
+          python -I .github/scripts/tauri-updater.py config "$config"
+          npm run tauri -- build --target "$RUST_TARGET" --bundles app --config "$config"
 
       - name: Create Windows distribution ZIP
         if: runner.os == 'Windows'
@@ -520,45 +557,6 @@ jobs:
           ditto -c -k --keepParent "${applications[0]}" \
             "$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip"
           echo "path=$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip" >> "$GITHUB_OUTPUT"
-
-      - name: Create Linux distribution ZIP
-        if: runner.os == 'Linux'
-        id: linux-zip
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo_target_dir="$(
-            cd src-tauri
-            cargo metadata --no-deps --format-version 1 |
-              node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).target_directory'
-          )"
-          release_dir="$cargo_target_dir/$RUST_TARGET/release"
-          applications=()
-          for candidate in "$release_dir"/*; do
-            if [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]]; then
-              applications+=("$candidate")
-            fi
-          done
-          if [ "${#applications[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one executable in $release_dir."
-            exit 1
-          fi
-          executable="${applications[0]}"
-          header="$(LC_ALL=C readelf --file-header "$executable")"
-          if ! grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64$' <<< "$header"; then
-            echo "::error::Expected an x86_64 ELF executable."
-            exit 1
-          fi
-          staging="$(mktemp -d "$RUNNER_TEMP/tauri-stage.XXXXXX")"
-          trap 'rm -rf "$staging"' EXIT
-          install -m 755 "$executable" "$staging/"
-          python3 -I .github/scripts/tauri-licenses.py stage "$staging"
-          artifact_dir="$RUNNER_TEMP/tauri-artifacts"
-          mkdir -p "$artifact_dir"
-          zip_path="$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip"
-          zip -q -j "$zip_path" "$staging"/*
-          unzip -tq "$zip_path"
-          echo "path=$zip_path" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test Windows distribution ZIP
         if: runner.os == 'Windows'
@@ -627,46 +625,67 @@ jobs:
             bash tests/gui-smoke.sh "$RUST_TARGET" "$application" "$ZIP_PATH"
           fi
 
-      - name: Smoke test Linux distribution ZIP
+      - name: Stage updater assets
+        if: runner.os == 'Linux' || (matrix.updater && needs.preflight.outputs.is_prerelease == 'false')
+        id: updater-assets
+        shell: bash
+        env:
+          STAGE: ${{ needs.preflight.outputs.is_prerelease == 'true' && 'stage-unsigned-appimage' || 'stage' }}
+        run: python -I .github/scripts/tauri-updater.py "$STAGE" "$RUNNER_TEMP/tauri-updater-assets"
+
+      - name: Smoke test Linux AppImage
         if: runner.os == 'Linux'
         shell: bash
         timeout-minutes: 5
         env:
-          ZIP_PATH: ${{ steps.linux-zip.outputs.path }}
+          PACKAGE: ${{ steps.updater-assets.outputs.package }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
           WEBKIT_DISABLE_DMABUF_RENDERER: "1"
         run: |
           set -euo pipefail
-          destination="$(mktemp -d "$RUNNER_TEMP/tauri-smoke.XXXXXX")"
-          unzip -q "$ZIP_PATH" -d "$destination"
-          python3 -I .github/scripts/tauri-licenses.py verify "$destination"
-          applications=()
-          for candidate in "$destination"/*; do
-            if [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]]; then
-              applications+=("$candidate")
-            fi
-          done
-          if [ "${#applications[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one extracted Linux application."
-            exit 1
-          fi
-          dbus-run-session -- xvfb-run -a bash -e -s -- "${applications[0]}" <<'BASH'
-          cd "$(dirname "$1")"
-          "$1" &
+          header="$(LC_ALL=C readelf --file-header "$PACKAGE")"
+          grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64$' <<< "$header"
+          python3 -I .github/scripts/tauri-licenses.py appimage "$PACKAGE"
+          dbus-run-session -- xvfb-run -a bash -e -s -- "$PACKAGE" <<'BASH'
+          setsid "$1" &
           app_pid=$!
-          trap 'kill -KILL "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+          trap 'kill -- "-$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
           sleep 5
           if ! kill -0 "$app_pid" 2>/dev/null; then
-            echo "::error::Extracted Linux application exited during startup."
+            echo "::error::Linux AppImage exited during startup."
             exit 1
           fi
           BASH
           if [[ -f tests/gui-smoke.sh ]]; then
-            dbus-run-session -- xvfb-run -a bash tests/gui-smoke.sh "$RUST_TARGET" "${applications[0]}" "$ZIP_PATH"
+            dbus-run-session -- xvfb-run -a bash tests/gui-smoke.sh "$RUST_TARGET" "$PACKAGE" "$PACKAGE"
           fi
-      - name: Upload distribution ZIP
+
+      - name: Upload updater package
+        if: runner.os == 'Linux' || (matrix.updater && needs.preflight.outputs.is_prerelease == 'false')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ steps.windows-zip.outputs.path || steps.macos-zip.outputs.path || steps.linux-zip.outputs.path }}
+          name: ${{ steps.updater-assets.outputs.package_name }}
+          path: ${{ steps.updater-assets.outputs.package }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Upload updater signature
+        if: matrix.updater && needs.preflight.outputs.is_prerelease == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.updater-assets.outputs.signature_name }}
+          path: ${{ steps.updater-assets.outputs.signature }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Upload distribution ZIP
+        if: runner.os != 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ZIP_PREFIX }}-${{ matrix.platform }}.zip
+          path: ${{ steps.windows-zip.outputs.path || steps.macos-zip.outputs.path }}
           archive: false
           overwrite: true
           if-no-files-found: error
@@ -702,27 +721,32 @@ jobs:
           printf 'RELEASE_PLAN_OUTPUT=%s\n' "$RELEASE_PLAN_OUTPUT" >> "$GITHUB_ENV"
           python3 -I .github/scripts/release.py plan
 
-      - name: Download distribution ZIPs
+      - name: Install Minisign for updater verification
+        if: needs.preflight.outputs.is_prerelease == 'false'
+        run: sudo apt-get update && sudo apt-get install -y minisign
+
+      - name: Download distribution assets
         if: needs.preflight.outputs.needs_artifacts == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ needs.preflight.outputs.zip_prefix }}-*.zip
+          pattern: ${{ needs.preflight.outputs.zip_prefix }}-*
           path: ${{ runner.temp }}/release-assets
           merge-multiple: true
           skip-decompress: true
 
-      - name: Verify distribution ZIPs
+      - name: Verify distribution assets
         if: needs.preflight.outputs.needs_artifacts == 'true'
         env:
           ZIP_PREFIX: ${{ needs.preflight.outputs.zip_prefix }}
         run: |
           set -euo pipefail
           artifact_dir="$RUNNER_TEMP/release-assets"
-          if [ "$(find "$artifact_dir" -maxdepth 1 -type f | wc -l)" -ne 4 ]; then
+          if [ "$(find "$artifact_dir" -maxdepth 1 -type f -name '*.zip' | wc -l)" -ne 3 ]; then
             echo "::error::Unexpected number of distribution ZIPs."
             exit 1
           fi
-          for platform in linux-x86_64 windows-x64 windows-arm64 macos-arm64; do
+          test -s "$artifact_dir/$ZIP_PREFIX-linux-x86_64.AppImage"
+          for platform in windows-x64 windows-arm64 macos-arm64; do
             zip_path="$artifact_dir/$ZIP_PREFIX-$platform.zip"
             if [ ! -s "$zip_path" ]; then
               echo "::error::Missing distribution ZIP: $zip_path"
@@ -731,6 +755,11 @@ jobs:
             unzip -tq "$zip_path"
           done
 
+      - name: Verify signed updater artifacts
+        if: needs.preflight.outputs.needs_artifacts == 'true' && needs.preflight.outputs.is_prerelease == 'false'
+        env:
+          ZIP_PREFIX: ${{ needs.preflight.outputs.zip_prefix }}
+        run: python -I .github/scripts/tauri-updater.py verify-local "$RUNNER_TEMP/release-assets"
       - name: Finalize verified Git tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -745,7 +774,10 @@ jobs:
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           INSPECT_DRAFT_RELEASES: "true"
         run: |
-          RELEASE_ASSET_NAMES="$ZIP_PREFIX-linux-x86_64.zip|$ZIP_PREFIX-windows-x64.zip|$ZIP_PREFIX-windows-arm64.zip|$ZIP_PREFIX-macos-arm64.zip"
+          RELEASE_ASSET_NAMES="$ZIP_PREFIX-linux-x86_64.AppImage|$ZIP_PREFIX-windows-x64.zip|$ZIP_PREFIX-windows-arm64.zip|$ZIP_PREFIX-macos-arm64.zip"
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            RELEASE_ASSET_NAMES+="|$ZIP_PREFIX-linux-x86_64.AppImage.sig|$ZIP_PREFIX-darwin-aarch64.app.tar.gz|$ZIP_PREFIX-darwin-aarch64.app.tar.gz.sig|latest.json"
+          fi
           inspect_release_state() {
             set -euo pipefail
 
@@ -914,6 +946,15 @@ jobs:
                    (.size | type == "number" and . > 0))))' \
               "$RELEASE_RESPONSE" > /dev/null
           }
+          reject_unselected_distribution_assets() {
+            local unselected_names="$ZIP_PREFIX-linux-x86_64.zip"
+            if ! jq -e --arg names "$unselected_names" \
+              '.assets as $assets | all($names | split("|")[]; . as $name | all($assets[]; .name != $name))' \
+              "$RELEASE_RESPONSE" > /dev/null; then
+              echo "::error::Draft GitHub Release contains a ZIP for an unselected Tauri target."
+              exit 1
+            fi
+          }
           inspect_release_state
 
           if [ "$release_exists" != "true" ]; then
@@ -945,16 +986,26 @@ jobs:
 
           if [ "$release_is_draft" != "true" ]; then
             if [ "$release_asset_exists" != "true" ]; then
-              echo "::error::GitHub Release is missing one or more Tauri distribution ZIP assets."
+              echo "::error::GitHub Release is missing one or more Tauri distribution assets."
               exit 1
             fi
             python3 -I .github/scripts/release.py verify-uploads --draft-response "$RELEASE_RESPONSE"
             exit 0
           fi
 
+          reject_unselected_distribution_assets
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            python -I .github/scripts/tauri-updater.py draft "$RELEASE_RESPONSE"
+          fi
           artifact_dir="$RUNNER_TEMP/release-assets"
-          for platform in linux-x86_64 windows-x64 windows-arm64 macos-arm64; do
-            asset_name="$ZIP_PREFIX-$platform.zip"
+          for file in linux-x86_64.AppImage windows-x64.zip windows-arm64.zip macos-arm64.zip; do
+            asset_name="$ZIP_PREFIX-$file"
+            content_type=application/zip
+            if [[ "$file" == *.AppImage ]]; then
+              # Stable AppImages were uploaded with their signature by the updater.
+              if [ "$IS_PRERELEASE" = "false" ]; then continue; fi
+              content_type=application/octet-stream
+            fi
             if [ "$(jq -r --arg name "$asset_name" \
               'any(.assets[]; .name == $name and .state == "uploaded" and
                 (.size | type == "number" and . > 0))' \
@@ -971,11 +1022,16 @@ jobs:
               done
               asset_query="$(jq -rn --arg name "$asset_name" '$name | @uri')"
               gh api --method POST "$upload_url?name=$asset_query" \
-                -H 'Content-Type: application/zip' --input "$artifact_dir/$asset_name"
+                -H "Content-Type: $content_type" --input "$artifact_dir/$asset_name"
             fi
           done
 
           github_release_read --path "/releases/$release_id" > "$RELEASE_RESPONSE"
+          reject_unselected_distribution_assets
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            python -I .github/scripts/tauri-updater.py verify-draft "$RELEASE_RESPONSE"
+            github_release_read --path "/releases/$release_id" > "$RELEASE_RESPONSE"
+          fi
           if ! verify_release_assets true; then
             echo "::error::Draft GitHub Release $TAG is not ready for publication."
             exit 1
@@ -991,7 +1047,7 @@ jobs:
 
           github_release_read --path "/releases/$release_id" > "$RELEASE_RESPONSE"
           if ! verify_release_assets false; then
-            echo "::error::GitHub Release $TAG is not published with all required Tauri ZIPs."
+            echo "::error::GitHub Release $TAG is not published with all required Tauri assets."
             exit 1
           fi
 
@@ -999,7 +1055,7 @@ jobs:
     env:
       RELEASE_SHA: ${{ needs.preflight.outputs.release_sha }}
     outputs:
-      promoted: ${{ steps.latest-state.outputs.promote_latest }}
+      promoted: ${{ steps.promote-updater.outputs.promoted }}
     permissions:
       contents: write
     needs: [preflight, publish]
@@ -1035,12 +1091,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/release.py latest
 
-      - name: Mark GitHub Release as latest
+      - name: Install Minisign for updater verification
+        if: steps.latest-state.outputs.promote_latest == 'true'
+        run: sudo apt-get update && sudo apt-get install -y minisign
+
+      - name: Verify published updater and mark GitHub Release as latest
+        id: promote-updater
         if: steps.latest-state.outputs.promote_latest == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.latest-state.outputs.release_tag }}
-        run: gh release edit "$TAG" --latest
+          ZIP_PREFIX: ${{ needs.preflight.outputs.zip_prefix }}
+        run: |
+          set -euo pipefail
+          python -I .github/scripts/tauri-updater.py promote "$TAG" >> "$GITHUB_OUTPUT"
 
   notify-homebrew:
     needs: [preflight, promote-latest]
