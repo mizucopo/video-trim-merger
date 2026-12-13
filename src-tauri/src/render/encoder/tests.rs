@@ -288,3 +288,55 @@ fn missing_staged_file_is_not_a_timing_mismatch() {
     let result = verify_join_clock(&missing, &[1.0], false, (25, 1), None);
     assert!(matches!(result, Err(RenderError::Stop(_))));
 }
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
+    let input = tempfile::tempdir().unwrap();
+    for (name, size) in [("large.mp4", "640x360"), ("small.mp4", "320x180")] {
+        fixture(&input.path().join(name), "", size, "2025-11-19T12:00:00Z");
+    }
+    let (mut clips, warnings) = media::discover(input.path()).unwrap();
+    // Simulate a language tag present at inspection but missing from the remuxed audio.
+    for clip in &mut clips {
+        clip.probe.streams[1]["tags"]["language"] = "jpn".into();
+    }
+    let id = |name| clips.iter().find(|clip| clip.name == name).unwrap().id;
+    let edits = serde_json::from_value(serde_json::json!([
+        { "id": id("large.mp4"), "exclusions": [] },
+        { "id": id("small.mp4"), "exclusions": [] },
+    ]))
+    .unwrap();
+    let plan = Plan::for_export(&clips, edits, &warnings).unwrap();
+    let operation = Operation::default();
+    let render = ExportMethod::prepare(&plan, &operation).unwrap();
+    let mut pending = Pending {
+        plan,
+        destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
+        render,
+        use_gpu: true,
+        video: Video::Gpu(NVENC),
+    };
+    let approval = pending.approval().unwrap();
+    assert_eq!(approval.kind, "partial");
+    assert!(
+        approval
+            .changes
+            .iter()
+            .any(|line| line.contains("small.mp4 の映像"))
+    );
+    assert!(
+        !approval
+            .changes
+            .iter()
+            .any(|line| line.contains("large.mp4 の映像"))
+    );
+    let stage = tempfile::tempdir().unwrap();
+    let result = pending
+        .render(stage.path(), &operation, |event| {
+            assert!(!matches!(event, Progress::GpuUnavailable { .. }));
+        })
+        .unwrap();
+    assert!(matches!(result, ExportAttempt::Retry(_)));
+    assert!(matches!(pending.render, ExportMethod::Encode(_)));
+}

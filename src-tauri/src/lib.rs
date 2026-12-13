@@ -106,10 +106,11 @@ impl Pending {
             if matches!(error, RenderError::Stop(_)) {
                 return Err(error.message());
             }
-            if let Video::Gpu(hw) = &self.video {
+            if let Video::Gpu(hw) = &self.video
+                && let Some(reason) = hw.fallback_reason(&error)
+            {
                 self.plan.verify()?;
                 self.destination.check()?;
-                let reason = hw.fallback_reason(&error);
                 self.video = Video::Fallback(reason.clone());
                 report(render::Progress::GpuUnavailable { reason });
                 continue;

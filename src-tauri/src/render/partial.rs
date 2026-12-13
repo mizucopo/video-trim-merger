@@ -482,12 +482,18 @@ impl Partial {
             let clip = &edits[part.source].clip;
             if previous_source != Some(part.source) {
                 let tracks = source_indexes(clip);
-                source_packets = packet_tracks(&clip.path, &tracks, true, operation)?;
+                source_packets = packet_tracks(&clip.path, &tracks, true, operation)
+                    .map_err(RenderError::independent_of_encoder)?;
                 previous_source = Some(part.source);
             }
             let duration = part.span.length();
             let name = format!("part-{index}.mp4");
             let path = folder.join(&name);
+            // A partial plan can mix encoded and copied parts in either order.
+            let part_error = |error: RenderError| match part.video {
+                Track::Copy(_) => error.independent_of_encoder(),
+                Track::Encode { .. } => error,
+            };
             self.stage(clip, part, &path, video, operation, |elapsed| {
                 let update = if self.approval.is_some() {
                     Progress::Encode {
@@ -501,17 +507,19 @@ impl Partial {
                     }
                 };
                 progress(update);
-            })?;
-            let probe =
-                media::probe_with_operation(&path, operation).map_err(RenderError::verification)?;
-            self.check_streams(&probe).map_err(RenderError::Invalid)?;
+            })
+            .map_err(part_error)?;
+            let probe = media::probe_with_operation(&path, operation)
+                .map_err(RenderError::verification)
+                .map_err(part_error)?;
+            self.check_streams(&probe).map_err(part_error)?;
             if index == 0 {
                 staged_audio_format = probe.streams[1..].to_vec();
             } else {
                 verify_audio_formats(&staged_audio_format, &probe.streams[1..])
-                    .map_err(RenderError::Invalid)?;
+                    .map_err(RenderError::Incompatible)?;
             }
-            let staged = packet_tracks(&path, &indexes, true, operation)?;
+            let staged = packet_tracks(&path, &indexes, true, operation).map_err(part_error)?;
             let source_start = clip.video_start() + part.span.start;
             for (track, ((actual, expected), action)) in staged
                 .iter()
@@ -525,17 +533,22 @@ impl Partial {
                     end: duration,
                 };
                 if copy_range(actual, complete, track == 0) != Some(0..actual.len()) {
-                    return Err(RenderError::Invalid(format!(
+                    let reason = format!(
                         "{} の採用区間で映像と音声の時刻を揃えられません。",
                         clip.name
-                    )));
+                    );
+                    return Err(if track == 0 && matches!(action, Track::Encode { .. }) {
+                        RenderError::Invalid(reason)
+                    } else {
+                        RenderError::Incompatible(reason)
+                    });
                 }
                 if let Track::Copy(range) = action {
                     let original = source_packets[track]
                         .get(range.clone())
                         .ok_or("コピー元の採用パケットを確認できません。")?;
                     verify_packets(original, actual, -source_start)
-                        .map_err(RenderError::Invalid)?;
+                        .map_err(RenderError::Incompatible)?;
                 }
                 let mut kept = actual.as_slice();
                 if track > 0 && actual.first().is_some_and(|packet| packet.discard) {
@@ -611,14 +624,20 @@ impl Partial {
             },
         )?;
         let actual = packet_tracks(&path, &indexes, true, operation)?;
-        for (expected, actual) in expected.iter().zip(&actual) {
+        for (track, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
             check_cancelled(operation)?;
-            verify_packets(expected, actual, 0.0).map_err(RenderError::Invalid)?;
+            verify_packets(expected, actual, 0.0).map_err(|reason| {
+                if track == 0 {
+                    RenderError::Invalid(reason)
+                } else {
+                    RenderError::Incompatible(reason)
+                }
+            })?;
         }
         let output = verify_output(&path, cursor, self.audio.len(), TICK, &record, operation)?;
-        self.check_streams(&output).map_err(RenderError::Invalid)?;
+        self.check_streams(&output)?;
         verify_audio_formats(&staged_audio_format, &output.streams[1..])
-            .map_err(RenderError::Invalid)?;
+            .map_err(RenderError::Incompatible)?;
         let protected = &edits[0].clip.protected_features();
         if output.has_spatial_boxes || output.protected_features(&output.streams[0]) != *protected {
             return Err(RenderError::Invalid(
@@ -758,16 +777,23 @@ impl Partial {
         }
     }
 
-    fn check_streams(&self, probe: &media::Probe) -> Result<(), String> {
+    fn check_streams(&self, probe: &media::Probe) -> Result<(), RenderError> {
         if probe.streams.len() != 1 + self.audio.len()
             || !equal_stream(&self.video, &probe.streams[0], VIDEO_FIELDS)
-            || self
-                .audio
-                .iter()
-                .zip(&probe.streams[1..])
-                .any(|(target, actual)| !target.matches(actual))
         {
-            return Err("変換後の映像または音声の設定がコピーする素材と一致しません。".into());
+            return Err(RenderError::Invalid(
+                "変換後の映像設定またはトラック数がコピーする素材と一致しません。".into(),
+            ));
+        }
+        if self
+            .audio
+            .iter()
+            .zip(&probe.streams[1..])
+            .any(|(target, actual)| !target.matches(actual))
+        {
+            return Err(RenderError::Incompatible(
+                "変換後の音声設定がコピーする素材と一致しません。".into(),
+            ));
         }
         Ok(())
     }

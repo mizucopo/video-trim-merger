@@ -1394,7 +1394,10 @@ ui.settingsUseGpu.addEventListener("change", () => {
 });
 ui.openSettings.addEventListener("click", () => ui.settings.showModal());
 ui.closeSettings.addEventListener("click", () => ui.settings.close());
-ui.recheckGpu.addEventListener("click", checkGpu);
+let gpuCheck = checkGpu();
+ui.recheckGpu.addEventListener("click", () => {
+  gpuCheck = checkGpu();
+});
 
 ui.export.addEventListener("click", () => {
   if (busy || order.length === 0 || needsExclusionToSave()) return;
@@ -1404,6 +1407,7 @@ ui.export.addEventListener("click", () => {
     return;
   }
   void run("保存の準備をしています…", async () => {
+    if (gpuRequested && gpuStatus === null) await gpuCheck;
     const plan = await invokeWithProgress<ExportPlan | null, ExportProgress>(
       "prepare_export",
       "書き出しの準備",
@@ -1436,6 +1440,5 @@ ui.export.addEventListener("click", () => {
   });
 });
 
-void checkGpu();
 renderTransport();
 renderButtons();

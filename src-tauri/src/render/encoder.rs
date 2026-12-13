@@ -250,6 +250,8 @@ impl Video {
 #[derive(Debug)]
 pub(crate) enum RenderError {
     Stop(String),
+    // A copy or audio mismatch cannot be repaired by changing the video encoder.
+    Incompatible(String),
     Invalid(String),
     Hardware(String),
 }
@@ -271,7 +273,17 @@ impl From<&str> for RenderError {
 impl RenderError {
     pub(crate) fn message(self) -> String {
         match self {
-            Self::Invalid(reason) | Self::Stop(reason) | Self::Hardware(reason) => reason,
+            Self::Invalid(reason)
+            | Self::Incompatible(reason)
+            | Self::Stop(reason)
+            | Self::Hardware(reason) => reason,
+        }
+    }
+
+    pub(super) fn independent_of_encoder(self) -> Self {
+        match self {
+            Self::Invalid(reason) => Self::Incompatible(reason),
+            other => other,
         }
     }
 
@@ -356,13 +368,13 @@ fn storage_error(log: &str) -> bool {
 }
 
 impl Hardware {
-    pub(crate) fn fallback_reason(&self, error: &RenderError) -> String {
+    pub(crate) fn fallback_reason(&self, error: &RenderError) -> Option<String> {
         let reason = match error {
             RenderError::Hardware(_) => "映像のエンコードに失敗しました。",
             RenderError::Invalid(_) => "出力の形式または同期を検証できませんでした。",
-            RenderError::Stop(_) => unreachable!("fatal errors cannot be retried"),
+            RenderError::Stop(_) | RenderError::Incompatible(_) => return None,
         };
-        format!("GPU（{}）での{reason}", self.name)
+        Some(format!("GPU（{}）での{reason}", self.name))
     }
 }
 

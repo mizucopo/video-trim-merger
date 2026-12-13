@@ -451,6 +451,27 @@ describe("GPU assistance", () => {
     expect(find("#gpu-status").textContent).toContain(gpuAvailable.message);
   });
 
+  it("honors the saved choice when a recheck finishes during save preparation", async () => {
+    let finish!: (value: typeof gpuAvailable) => void;
+    responses.set(
+      "gpu_status",
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    click("#open-settings");
+    click("#settings-use-gpu");
+    click("#recheck-gpu");
+    click("#close-settings");
+    click("#export");
+    finish(gpuAvailable);
+    await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+    expectPreparation(untrimmedClips, true);
+    click("#keep-sources");
+    await expectKept();
+  });
+
   it("keeps GPU assistance enabled after a stream copy", async () => {
     toggleGpu();
     await saveSuccessfully();

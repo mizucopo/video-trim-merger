@@ -130,6 +130,10 @@ input[type="range"] {
 }
 #open-settings {
   margin-inline-start: auto;
+  flex: 0 0 34px;
+  display: grid;
+  place-items: center;
+  padding: 0;
 }
 .folder-info {
   display: grid;
