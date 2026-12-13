@@ -112,8 +112,6 @@ const ui = {
   orderEmpty: element("p", "order-empty"),
   order: element("ol", "order"),
   applyState: element("span", "apply-state"),
-  gpuDetails: element("button", "gpu-details"),
-  useGpu: element("input", "use-gpu"),
   export: element("button", "export"),
   exportHint: element("p", "export-hint"),
   status: element("p", "status"),
@@ -1339,7 +1337,6 @@ async function showExportResult(result: SavedExport): Promise<void> {
 }
 
 const gpuPreference = "video-trim-merger.useGpu";
-const gpuOptions = [ui.useGpu, ui.settingsUseGpu];
 let gpuStatus: GpuStatus | null = null;
 let gpuRequested = false;
 try {
@@ -1359,12 +1356,9 @@ function setGpuPreference(requested: boolean): void {
 }
 
 function renderGpuControls(): void {
-  for (const option of gpuOptions) {
-    option.checked = !!gpuStatus?.available && gpuRequested;
-    option.disabled = busy || !gpuStatus?.available;
-  }
+  ui.settingsUseGpu.checked = !!gpuStatus?.available && gpuRequested;
+  ui.settingsUseGpu.disabled = busy || !gpuStatus?.available;
   ui.openSettings.disabled = busy;
-  ui.gpuDetails.disabled = busy;
   ui.recheckGpu.disabled = busy || gpuStatus === null;
 }
 
@@ -1376,8 +1370,6 @@ function showGpuStatus(next: GpuStatus | null): void {
     : next.available
       ? `利用できるエンコーダー：${next.message}`
       : `GPU支援を利用できません。${next.message}`;
-  ui.gpuDetails.hidden = !!next?.available;
-  ui.gpuDetails.textContent = next ? "GPU支援を利用できない理由" : "GPU支援を確認中…";
   renderGpuControls();
 }
 
@@ -1396,15 +1388,11 @@ async function checkGpu(): Promise<void> {
   }
 }
 
-for (const option of gpuOptions) {
-  option.addEventListener("change", () => {
-    if (!option.disabled) setGpuPreference(option.checked);
-    renderGpuControls();
-  });
-}
-for (const button of [ui.openSettings, ui.gpuDetails]) {
-  button.addEventListener("click", () => ui.settings.showModal());
-}
+ui.settingsUseGpu.addEventListener("change", () => {
+  if (!ui.settingsUseGpu.disabled) setGpuPreference(ui.settingsUseGpu.checked);
+  renderGpuControls();
+});
+ui.openSettings.addEventListener("click", () => ui.settings.showModal());
 ui.closeSettings.addEventListener("click", () => ui.settings.close());
 ui.recheckGpu.addEventListener("click", checkGpu);
 

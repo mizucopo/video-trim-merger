@@ -42,6 +42,13 @@ function click(selector: string): void {
   find<HTMLButtonElement>(selector).click();
 }
 
+function toggleGpu(): void {
+  click("#open-settings");
+  expect(dialog("settings").open).toBe(true);
+  click("#settings-use-gpu");
+  click("#close-settings");
+}
+
 function dialog(id: string): HTMLDialogElement {
   return find<HTMLDialogElement>(`#${id}-dialog`);
 }
@@ -72,21 +79,8 @@ async function expectKept(): Promise<void> {
   expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
 }
 
-beforeEach(async () => {
-  vi.resetModules();
-  invoke.mockReset();
-  window.localStorage.clear();
+function mountPage(): void {
   document.body.innerHTML = new DOMParser().parseFromString(page, "text/html").body.innerHTML;
-  vi.stubGlobal(
-    "IntersectionObserver",
-    class {
-      observe(): void {}
-      unobserve(): void {}
-      disconnect(): void {}
-    },
-  );
-  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
-  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   for (const modal of document.querySelectorAll("dialog")) {
     modal.showModal = () => {
       modal.open = true;
@@ -98,6 +92,23 @@ beforeEach(async () => {
       modal.dispatchEvent(new Event("close"));
     };
   }
+}
+
+beforeEach(async () => {
+  vi.resetModules();
+  invoke.mockReset();
+  window.localStorage.clear();
+  mountPage();
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    },
+  );
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   const clips = [...result.sources, "unselected.mp4"].map((relativePath, id) => ({
     id,
     name: relativePath.split("/").at(-1),
@@ -361,39 +372,38 @@ it("updates the scan button as videos are deselected", () => {
 });
 
 describe("GPU assistance", () => {
-  function expectOptions(checked: boolean, disabled: boolean): void {
-    for (const id of ["#use-gpu", "#settings-use-gpu"]) {
-      const checkbox = find<HTMLInputElement>(id);
-      expect(checkbox.checked).toBe(checked);
-      expect(checkbox.disabled).toBe(disabled);
-    }
+  function expectOption(checked: boolean, disabled: boolean): void {
+    const checkbox = find<HTMLInputElement>("#settings-use-gpu");
+    expect(checkbox.checked).toBe(checked);
+    expect(checkbox.disabled).toBe(disabled);
   }
 
   async function restart(): Promise<void> {
     vi.resetModules();
-    document.body.innerHTML = new DOMParser().parseFromString(page, "text/html").body.innerHTML;
+    mountPage();
     await import("../src/main");
   }
 
   it("defaults to off and restores both choices when the app starts again", async () => {
-    expectOptions(false, false);
+    expect(find(".app-footer").textContent).not.toContain("GPU支援");
+    expectOption(false, false);
     click("#open-settings");
     expect(dialog("settings").open).toBe(true);
     expect(find("#gpu-status").textContent).toContain(gpuAvailable.message);
     click("#settings-use-gpu");
-    expectOptions(true, false);
+    expectOption(true, false);
     click("#close-settings");
     expect(dialog("settings").open).toBe(false);
     await restart();
-    expectOptions(true, false);
-    click("#use-gpu");
-    expectOptions(false, false);
+    expectOption(true, false);
+    toggleGpu();
+    expectOption(false, false);
     await restart();
-    expectOptions(false, false);
+    expectOption(false, false);
   });
 
-  it("keeps both controls off while checking and clears a saved preference when unavailable", async () => {
-    click("#use-gpu");
+  it("keeps the setting off while checking and clears a saved preference when unavailable", async () => {
+    toggleGpu();
     let finish!: (value: typeof gpuAvailable) => void;
     responses.set(
       "gpu_status",
@@ -403,55 +413,57 @@ describe("GPU assistance", () => {
         }),
     );
     await restart();
-    expectOptions(false, true);
+    expectOption(false, true);
     expect(find<HTMLButtonElement>("#recheck-gpu").disabled).toBe(true);
-    click("#use-gpu");
+    click("#open-settings");
     click("#settings-use-gpu");
-    expectOptions(false, true);
+    expectOption(false, true);
     finish({ available: false, message: "対応するエンコーダーがありません。" });
     await vi.waitFor(() =>
       expect(find("#gpu-status").textContent).toContain("対応するエンコーダーがありません"),
     );
-    expectOptions(false, true);
+    click("#settings-use-gpu");
+    expectOption(false, true);
+    click("#close-settings");
     responses.set("gpu_status", () => gpuAvailable);
     await restart();
-    expectOptions(false, false);
+    expectOption(false, false);
   });
 
   it("offers a fresh check after a failed probe without blocking CPU exports", async () => {
-    click("#use-gpu");
     click("#open-settings");
+    click("#settings-use-gpu");
     responses.set("gpu_status", () => Promise.reject("FFmpeg が見つかりません。"));
     click("#recheck-gpu");
-    expectOptions(false, true);
+    expectOption(false, true);
     await vi.waitFor(() => expect(find("#gpu-status").textContent).toContain("FFmpeg"));
     click("#close-settings");
     await saveSuccessfully();
     expectPreparation();
     click("#keep-sources");
     await expectKept();
-    expectOptions(false, true);
-    click("#gpu-details");
+    expectOption(false, true);
+    click("#open-settings");
     expect(dialog("settings").open).toBe(true);
     responses.set("gpu_status", () => gpuAvailable);
     click("#recheck-gpu");
-    await vi.waitFor(() => expectOptions(false, false));
-    expect(find("#gpu-details").hidden).toBe(true);
+    await vi.waitFor(() => expectOption(false, false));
+    expect(find("#gpu-status").textContent).toContain(gpuAvailable.message);
   });
 
   it("keeps GPU assistance enabled after a stream copy", async () => {
-    click("#use-gpu");
+    toggleGpu();
     await saveSuccessfully();
     expectPreparation(untrimmedClips, true);
     click("#keep-sources");
     await expectKept();
-    expectOptions(true, false);
+    expectOption(true, false);
   });
 
   it.each(["prepare_export", "export_video"])(
     "disables GPU on %s before a conversion decision",
     async (command) => {
-      click("#use-gpu");
+      toggleGpu();
       const gpuUnavailable = "GPUを初期化できませんでした。";
       responses.set(command, () =>
         command === "prepare_export"
@@ -460,10 +472,10 @@ describe("GPU assistance", () => {
       );
       click("#export");
       await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
-      expectOptions(false, true);
+      expectOption(false, true);
       dialog("confirm").close("cancel");
       await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
-      expectOptions(false, true);
+      expectOption(false, true);
       expect(find("#gpu-status").textContent).toContain(gpuUnavailable);
     },
   );
@@ -476,11 +488,10 @@ describe("GPU assistance", () => {
       videoProcessing,
       gpuUnavailable: "GPUの初期化に失敗しました。",
     }));
-    const option = find<HTMLInputElement>("#use-gpu");
-    option.click();
+    toggleGpu();
     click("#export");
     expectPreparation(untrimmedClips, true);
-    expect(option.disabled).toBe(true);
+    expect(find<HTMLButtonElement>("#open-settings").disabled).toBe(true);
     await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
     expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
     dialog("confirm").close("confirm");
@@ -488,7 +499,7 @@ describe("GPU assistance", () => {
     expect(find("#result-video-processing").textContent).toBe(videoProcessing);
     click("#keep-sources");
     await expectKept();
-    expectOptions(false, true);
+    expectOption(false, true);
     expect(find("#gpu-status").textContent).toContain("GPUの初期化に失敗しました。");
   });
 });
@@ -649,7 +660,7 @@ describe("cancelling a running operation", () => {
     const pending = suspend("export_video");
     responses.set("prepare_export", () => ({ reencode: retry }));
     responses.set("cancel_operation", () => "cancelling");
-    click("#use-gpu");
+    toggleGpu();
     click("#export");
     await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
     dialog("confirm").close("confirm");
@@ -662,8 +673,8 @@ describe("cancelling a running operation", () => {
     click("#cancel-operation");
     pending.fail("operation_cancelled");
     await vi.waitFor(() => expect(find("#status").textContent).toBe("中止しました。"));
-    expect(find<HTMLInputElement>("#use-gpu").disabled).toBe(true);
-    expect(find<HTMLInputElement>("#use-gpu").checked).toBe(false);
+    expect(find<HTMLInputElement>("#settings-use-gpu").disabled).toBe(true);
+    expect(find<HTMLInputElement>("#settings-use-gpu").checked).toBe(false);
   });
 
   it("opens a safely focused confirmation and continues scanning on Esc, close, or Continue", async () => {
