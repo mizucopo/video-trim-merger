@@ -7,7 +7,7 @@ Linux 品質ジョブに加えて、対象 OS ごとに配布物を自動検証�
 が初期値です。Linux x86_64 を追加で選択できます。既存の Linux 品質ジョブも動作します。
 コミット済みの `package-lock.json` と `src-tauri/Cargo.lock` を用意し、
 `npm ci`、frontend build、`cargo clippy --locked` と `cargo test --locked` でネイティブの Rust 回帰を検証します。
-配布 ZIP を作り、展開済みのアプリを起動してから
+配布物を作り、ZIP から展開したアプリまたは Linux の AppImage を起動してから
 検証用 artifact を保持します。公開を有効にした場合も同じ対象を使います。
 
 ## 製品固有の拡張
@@ -19,8 +19,8 @@ LF 改行を使い、Git for Windows の Bash でも実行できるようにし�
 診断および追加データなど製品固有の処理を hook に入れます。
 `NATIVE_PR_TARGET`、Rust の `after` では `NATIVE_PR_ARTIFACT_DIR` が参照できます。
 いずれかの hook の失敗も CI を失敗させます。
-Tauri 配布でも hook を使う場合は `scripts/native-release-hook.sh` を配置します。各 build runner で `after` が成功してから ZIP を作ります。
-ZIP を検証する PR と hook を有効にした公開では、Linux 共通品質ジョブも `before` を呼びます。
+Tauri 配布でも hook を使う場合は `scripts/native-release-hook.sh` を配置します。各 build runner で `after` が成功してから配布物を作ります。
+配布物を検証する PR と hook を有効にした公開では、Linux 共通品質ジョブも `before` を呼びます。
 `tests/gui-smoke.sh` の引数と同梱ファイルの指定は [共通配布設定](native-distribution-configuration.md) を参照してください。
 認証情報、公開、production リソースへの書き込みを hook に含めません。
 
