@@ -128,6 +128,13 @@ input[type="range"] {
 #choose-folder {
   flex-shrink: 0;
 }
+#open-settings {
+  margin-inline-start: auto;
+  flex: 0 0 34px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
 .folder-info {
   display: grid;
   gap: 2px;
@@ -606,6 +613,28 @@ video {
   color: var(--accent-hover);
   background: var(--selected);
 }
+.gpu-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.gpu-option:has(:disabled) {
+  color: var(--muted);
+  cursor: default;
+}
+#gpu-description {
+  line-height: 1.6;
+  color: var(--muted);
+}
+#gpu-status {
+  overflow-wrap: anywhere;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--surface);
+}
 .task-progress {
   display: grid;
   flex: 1 0 100%;
@@ -683,6 +712,7 @@ dialog p {
   line-height: 1.5;
 }
 .path,
+#result-video-processing,
 pre {
   overflow-wrap: anywhere;
 }
