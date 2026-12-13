@@ -37,6 +37,11 @@
   },
   "bundle": {
     "active": true,
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      }
+    },
     "resources": {
       "../docs/THIRD-PARTY-NOTICES.txt": "licenses/THIRD-PARTY-NOTICES.txt"
     },
