@@ -150,7 +150,7 @@ impl Video {
                 command.args(["-vf", upload]);
             }
             video.configure(&mut command, target.partial);
-            let result = media::run_with_operation(
+            let result = media::run_tool_check(
                 command.args(["-abort_on", "empty_output", "-f", "null", "-"]),
                 Some(operation),
             );

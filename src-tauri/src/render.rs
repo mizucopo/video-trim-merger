@@ -888,6 +888,7 @@ fn run_with_progress(
     media::read_process(
         command.args(["-progress", "pipe:1", "-nostats", "-stats_period", "0.25"]),
         operation,
+        None,
         |stdout| read_progress(stdout, progress),
         |tool, stderr| RenderError::process(tool, stderr, video),
     )
@@ -1044,6 +1045,7 @@ fn packet_tracks(
     let (streams, invalid) = media::read_process(
         command.args(["-of", "compact=p=1:nk=0", "-i"]).arg(path),
         operation,
+        None,
         |stdout| parse_packets(stdout, indexes),
         |tool, stderr| RenderError::process(tool, stderr, None),
     )?;

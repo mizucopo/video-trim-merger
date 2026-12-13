@@ -451,7 +451,7 @@ describe("GPU assistance", () => {
     expect(find("#gpu-status").textContent).toContain(gpuAvailable.message);
   });
 
-  it("honors the saved choice when a recheck finishes during save preparation", async () => {
+  it("allows stream copy with the saved choice while a GPU recheck is still pending", async () => {
     let finish!: (value: typeof gpuAvailable) => void;
     responses.set(
       "gpu_status",
@@ -465,9 +465,10 @@ describe("GPU assistance", () => {
     click("#recheck-gpu");
     click("#close-settings");
     click("#export");
-    finish(gpuAvailable);
+    // The backend checks the requested encoder only if this export needs it.
     await vi.waitFor(() => expect(dialog("result").open).toBe(true));
     expectPreparation(untrimmedClips, true);
+    finish(gpuAvailable);
     click("#keep-sources");
     await expectKept();
   });

@@ -416,7 +416,7 @@ pub(crate) fn ffprobe() -> Result<Command, String> {
 
 pub(crate) fn check_tools() -> Result<(), String> {
     for mut command in [ffprobe()?, ffmpeg()?] {
-        run(command.arg("-version"))?;
+        run_tool_check(command.arg("-version"), None)?;
     }
     Ok(())
 }
@@ -488,12 +488,28 @@ pub(crate) fn run_streaming<T>(
     operation: Option<&Operation>,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
 ) -> Result<T, String> {
-    read_process(command, operation, read, command_error)
+    read_process(command, operation, None, read, command_error)
+}
+
+// Only bound version checks and short synthetic probes, never a user export.
+pub(crate) fn run_tool_check(
+    command: &mut Command,
+    operation: Option<&Operation>,
+) -> Result<(), String> {
+    read_process(
+        command,
+        operation,
+        Some(Duration::from_secs(10)),
+        read_bytes,
+        command_error,
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn read_process<T, E: From<String>>(
     command: &mut Command,
     operation: Option<&Operation>,
+    timeout: Option<Duration>,
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
     failed: impl FnOnce(&str, &[u8]) -> E,
 ) -> Result<T, E> {
@@ -511,7 +527,7 @@ pub(crate) fn read_process<T, E: From<String>>(
         let stderr = scope.spawn(|| read_bytes(stderr));
         let (read_done, read_status) = mpsc::channel();
         // Cancellation must reach the child even while the caller is blocked on stdout.
-        let watcher = scope.spawn(move || wait_for_child(child, operation, read_status));
+        let watcher = scope.spawn(move || wait_for_child(child, operation, read_status, timeout));
         let data = read(BufReader::new(stdout));
         let _ = read_done.send(data.is_err());
         let status = watcher
@@ -536,11 +552,21 @@ fn wait_for_child(
     mut child: Child,
     operation: Option<&Operation>,
     read_status: Receiver<bool>,
+    timeout: Option<Duration>,
 ) -> io::Result<ExitStatus> {
+    let started = Instant::now();
     let mut reading = true;
     loop {
         if operation.is_some_and(Operation::is_cancelled) {
             break;
+        }
+        if timeout.is_some_and(|limit| started.elapsed() >= limit) {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FFmpeg の動作確認がタイムアウトしました。",
+            ));
         }
         if reading {
             match read_status.recv_timeout(PROCESS_CANCEL_INTERVAL) {
@@ -548,7 +574,7 @@ fn wait_for_child(
                 Ok(true) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
-        } else if operation.is_none() {
+        } else if operation.is_none() && timeout.is_none() {
             return child.wait();
         } else {
             thread::sleep(PROCESS_CANCEL_INTERVAL);
@@ -1145,6 +1171,17 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), CANCELLED);
         assert!(cancelled_at.unwrap().elapsed() < Duration::from_secs(5));
+
+        let started = Instant::now();
+        let timeout = read_process(
+            &mut command,
+            None,
+            Some(Duration::from_millis(100)),
+            read_bytes,
+            command_error,
+        );
+        assert!(timeout.unwrap_err().contains("タイムアウト"));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
