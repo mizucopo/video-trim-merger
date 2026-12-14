@@ -101,7 +101,7 @@ pub async fn install_update(
         #[cfg(target_os = "macos")]
         {
             let bundle = macos_app_update::install(&app, &download.update, &download.bytes)
-                .map_err(|_| INSTALL_FAILED)?;
+                .map_err(|_| "更新を完了できませんでした。アプリを終了し、管理者に公式リリースの macOS 用 ZIP からの手動更新を依頼してください。")?;
             macos_app_update::schedule_relaunch(&bundle)
                 .map_err(|_| "更新済みです。アプリを終了して手動で開いてください。")?;
             app.exit(0);

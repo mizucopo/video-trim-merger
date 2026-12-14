@@ -1,0 +1,125 @@
+// Executed by the system osascript in its own process group. No user-provided
+// script, executable or shell fragment is run during an authorized replacement.
+ObjC.import("stdio");
+ObjC.import("unistd");
+ObjC.import("sys/stat");
+ObjC.bindFunction("__error", ["int *", []]);
+
+ObjC.bindFunction("getxattr", ["long", ["char *", "char *", "void *", "unsigned long", "unsigned int", "int"]]);
+
+function move(source, destination, error) {
+    return $.NSFileManager.defaultManager.moveItemAtPathToPathError(source, destination, error);
+}
+
+function run(argv) {
+    const [parent, name, parentId, oldId, staged, newId, hash, mode, token, recovery] = argv;
+    const copy = mode === "copy";
+    const fm = $.NSFileManager.defaultManager;
+    const current = "./" + name;
+    const work = "./.tauri-rollback-" + token;
+    const backup = work + "/previous.app";
+    const candidate = copy ? work + "/update.app" : staged;
+
+    function checkDirectory(path, expected) {
+        const attrs = fm.attributesOfItemAtPathError(path, null);
+        if (!attrs || attrs.objectForKey($.NSFileType).js !== $.NSFileTypeDirectory.js ||
+            attrs.objectForKey($.NSFileSystemNumber).stringValue.js + ":" +
+            attrs.objectForKey($.NSFileSystemFileNumber).stringValue.js !== expected) {
+            throw Error("application path changed");
+        }
+    }
+
+    function checkQuarantine(path) {
+        if ($.getxattr(path, "com.apple.quarantine", null, 0, 0, 1 /* XATTR_NOFOLLOW */) <= 0)
+            throw Error("missing quarantine");
+    }
+
+    function checkTarget() {
+        checkDirectory(parent, parentId);
+        checkDirectory(".", parentId);
+        checkDirectory(current, oldId);
+    }
+
+    function verifySignature() {
+        const task = $.NSTask.alloc.init;
+        task.launchPath = "/usr/bin/codesign";
+        task.arguments = ["--verify", "--strict", "--deep",
+            '-R=cdhash H"' + hash + '"', "--", candidate];
+        task.standardOutput = $.NSFileHandle.fileHandleWithNullDevice;
+        task.launch;
+        task.waitUntilExit;
+        if (task.terminationStatus !== 0) throw Error("invalid replacement");
+    }
+
+    // Pin all destination operations to the original directory, including rollback.
+    if ($.chdir(parent) !== 0) throw Error("missing application directory");
+    if (recovery === "recover") {
+        checkDirectory(parent, parentId);
+        checkDirectory(".", parentId);
+        if (fm.fileExistsAtPath(current)) return "failed";
+        checkDirectory(backup, oldId);
+        if (move(backup, current, null)) $.rmdir(work);
+        return "failed";
+    }
+    checkTarget();
+    checkDirectory(staged, newId);
+    checkQuarantine(staged);
+    if ($.mkdir(work, 448 /* 0700 */) !== 0) {
+        const error = $.__error()[0];
+        return error === 1 || error === 13 ? "permission" : "failed";
+    }
+
+    let retired = false;
+    let installed = false;
+    try {
+        if (copy) {
+            // Revalidate a private copy after the interactive authorization delay.
+            // The pinned CodeDirectory seals the executable, Info.plist and resources.
+            if (!fm.copyItemAtPathToPathError(staged, candidate, null)) return "failed";
+            checkDirectory(staged, newId);
+            if (fm.attributesOfItemAtPathError(candidate, null).objectForKey($.NSFileType).js !== $.NSFileTypeDirectory.js)
+                throw Error("invalid application directory");
+        }
+        // Check the pinned signature even on the unprivileged fallback: a directory
+        // can keep its inode while the contents change during process startup.
+        verifySignature();
+        checkQuarantine(candidate);
+        checkTarget();
+        if (copy) {
+            if ($.renamex_np(candidate, current, 2 /* RENAME_SWAP */) === 0) {
+                installed = true;
+                return "installed";
+            }
+            // Darwin ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL only.
+            if (![45, 102, 78, 22].includes($.__error()[0])) return "failed";
+        }
+
+        // This directory is outside the auto-cleaned staging tree. FileManager
+        // refuses an occupied destination, including one created during recovery.
+        checkTarget();
+        const error = Ref();
+        if (!move(current, backup, error)) {
+            return error[0].domain.js === $.NSCocoaErrorDomain.js &&
+                error[0].code === $.NSFileWriteNoPermissionError ? "permission" : "failed";
+        }
+        retired = true;
+        checkDirectory(backup, oldId);
+        checkDirectory(parent, parentId);
+        if (!copy) checkDirectory(staged, newId);
+        checkQuarantine(candidate);
+        installed = move(candidate, current, null);
+        return installed ? "installed" : "failed";
+    } finally {
+        // An exception, interruption or failed move must never garbage collect
+        // the last copy. A hard kill also leaves previous.app on durable storage.
+        if (retired && !installed) {
+            move(backup, current, null);
+        }
+        if (installed) {
+            fm.removeItemAtPathError(work, null);
+        } else {
+            if (copy) fm.removeItemAtPathError(candidate, null);
+            $.rmdir(work); // Only succeeds when there is no backup.
+        }
+    }
+}
