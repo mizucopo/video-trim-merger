@@ -24,6 +24,7 @@ esac
 
 case "${1:?}" in
   before)
+    bash "$(dirname "$0")/native-release-hook.sh" before
     work_root=${RUNNER_TEMP:?}
     if [[ "$platform" == macarm64 ]]; then
       url=https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz
