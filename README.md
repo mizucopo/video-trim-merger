@@ -4,39 +4,33 @@
 
 ## ダウンロードと起動
 
-[GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases) の **Assets** から、お使いの環境に合う ZIP を取得してください。古いリリースには macOS 版のみのものがあります。
+[GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases) の **Assets** から、お使いの環境に合う配布ファイルを取得してください。古いリリースには macOS 版のみのものがあります。
 
-| 対象                              | ZIP                                             |
-| --------------------------------- | ----------------------------------------------- |
-| Linux x86_64                      | `video-trim-merger-<version>-linux-x86_64.zip`  |
-| Windows x64                       | `video-trim-merger-<version>-windows-x64.zip`   |
-| Windows ARM64                     | `video-trim-merger-<version>-windows-arm64.zip` |
-| Apple Silicon（M シリーズ）の Mac | `video-trim-merger-<version>-macos-arm64.zip`   |
+| 対象                              | 配布ファイル                                        |
+| --------------------------------- | --------------------------------------------------- |
+| Linux x86_64                      | `video-trim-merger-<version>-linux-x86_64.AppImage` |
+| Windows x64                       | `video-trim-merger-<version>-windows-x64.zip`       |
+| Windows ARM64                     | `video-trim-merger-<version>-windows-arm64.zip`     |
+| Apple Silicon（M シリーズ）の Mac | `video-trim-merger-<version>-macos-arm64.zip`       |
 
 ### Linux
 
-Linux x86_64 版は Ubuntu 22.04 でビルドしています。デスクトップ環境で、WebKitGTK 4.1、GTK 3、動画プレビュー用の GStreamer プラグインを用意します。Ubuntu 22.04 では次のコマンドでインストールできます。
+Linux x86_64 版は Ubuntu 22.04 でビルドしています。デスクトップ環境で、WebKitGTK 4.1 と GTK 3 を用意します。Ubuntu 22.04 では次のコマンドでインストールできます。
 
 ```sh
-sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 gstreamer1.0-plugins-good gstreamer1.0-libav curl unzip
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
 ```
 
 1. `libx264` を含む FFmpeg と ffprobe をインストールし、`PATH` に追加します。CI では FFmpeg 8.1 系を使用しています。Ubuntu 22.04 標準の FFmpeg 4.4 には一部の書き出し処理で使うオプションがないため、`linux64-gpl` の 8.1 系を利用できます。[FFmpeg Builds の Releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)
-2. アプリの ZIP を `unzip` で展開し、端末で展開先に移動します。動画をプレビューするには、Tauri 2.13 が指定する GStreamer プラグインを展開先に追加します。ダウンロード後に、Tauri が公開している SHA-256 と照合します。
+2. AppImage を書き込み可能なフォルダに `video-trim-merger.AppImage` として保存します。動画プレビュー用の GStreamer プラグインは同梱されています。
+3. 端末で保存先に移動して起動します。
 
    ```sh
-   mkdir -p gstreamer-1.0 &&
-     curl -fL -o gstreamer-1.0/libgsttauriasset.so \
-       https://github.com/tauri-apps/tauri-gstreamer-plugin/releases/download/gst-plugin-tauri-v0.0.2/libgsttauriasset-x86_64.so &&
-     printf '%s  %s\n' 7e94585bd146e20022df4fee574f10967840bae9ded3b5099a13b182cdb0d2f8 \
-       gstreamer-1.0/libgsttauriasset.so | sha256sum -c -
+   chmod +x video-trim-merger.AppImage
+   ./video-trim-merger.AppImage
    ```
 
-3. ハッシュの照合が通ったら、展開先で次のコマンドを実行します。
-
-   ```sh
-   GST_PLUGIN_PATH="$PWD/gstreamer-1.0${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}" ./video-trim-merger
-   ```
+   旧 ZIP 版を使用する場合は、該当するバージョンの README の手順で GStreamer プラグインを用意してください。
 
    保存ダイアログでは新しいファイル名を指定し、ハードリンクをサポートする Linux のファイルシステム（ext4 など）に保存します。
 
@@ -51,11 +45,15 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 gstreamer1.0-plugins-good gstrea
 ### macOS
 
 1. 動画の読み込みと書き出しに必要な FFmpeg を Homebrew でインストールします。`brew install ffmpeg` で `ffprobe` と H.264 エンコーダー（`libx264`）も利用できます。
-2. ZIP を展開し、`Video Trim Merger.app` を開きます。
+2. ZIP を展開し、`Video Trim Merger.app` を「アプリケーション」フォルダに移してから開きます。
 
 FFmpeg と ffprobe は同じ配布版の組み合わせで使ってください。Homebrew 版 9.1 で作成した MP4 では、AAC 音声の最後のパケットに再生対象外のサンプルが含まれることがあります。ffprobe が示す破棄サンプル数と音声トラックの終端を超えた分が一致するときだけ、その分を除いて同期を判定します。確認できない場合は、再エンコードの承認を求めるか、書き出しを中止します。
 
 配布版はアドホック署名で、Apple の公証を受けていません。macOS が初回起動を止めた場合は、上記の Releases から取得したことを確認し、システム設定の「プライバシーとセキュリティ」で「このまま開く」を選びます。[Apple の起動手順](https://support.apple.com/ja-jp/102445)
+
+### アプリ内更新
+
+Linux の AppImage と Apple Silicon の macOS 版では、起動時に新しい安定版を確認します。「更新して再起動」を選ぶと署名を確認して適用します。「あとで」を選ぶと次回起動時に再確認し、「このバージョンはスキップ」を選ぶと次の新版まで通知を止めます。Windows 版とアプリ内更新に未対応の旧版は GitHub Releases から手動で入れ替えてください。
 
 ## ソースから起動
 
@@ -139,4 +137,4 @@ VIDEO_TRIM_TEST_FFMPEG_DIR="$(dirname "$(command -v ffmpeg)")" \
   NATIVE_PR_TARGET=aarch64-apple-darwin bash scripts/native-pr-hook.sh after
 ```
 
-配布 ZIP には第三者ライセンス文書を同梱しています。配布依存のロックファイルを変更する際は、対象バージョンのライセンスと通知も更新してください。[第三者ライセンス文書](docs/THIRD-PARTY-NOTICES.txt)
+各配布ファイルには第三者ライセンス文書を同梱しています。配布依存のロックファイルを変更する際は、対象バージョンのライセンスと通知も更新してください。[第三者ライセンス文書](docs/THIRD-PARTY-NOTICES.txt)
