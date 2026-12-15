@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { startUpdater } from "./lib/updater.js";
 import {
@@ -75,6 +76,7 @@ const ui = {
   gpuStatus: element("p", "gpu-status"),
   recheckGpu: element("button", "recheck-gpu"),
   closeSettings: element("button", "close-settings"),
+  settingsVersion: element("small", "settings-version"),
   folderGuide: element("p", "folder-guide"),
   folderInfo: element("div", "folder-info"),
   folderPath: element("strong", "folder-path"),
@@ -1379,6 +1381,14 @@ function disableGpu(message: string): void {
   showGpuStatus({ available: false, message });
 }
 
+async function showAppVersion(): Promise<void> {
+  try {
+    ui.settingsVersion.textContent = `バージョン ${await getVersion()}`;
+  } catch {
+    ui.settingsVersion.textContent = "バージョンを取得できませんでした";
+  }
+}
+
 async function checkGpu(): Promise<void> {
   showGpuStatus(null);
   try {
@@ -1443,6 +1453,7 @@ const refreshUpdater = startUpdater(
   () => busy || ui.settings.open || order.length > 0 || exclusions.size > 0,
 );
 ui.settings.addEventListener("close", refreshUpdater);
+void showAppVersion();
 void checkGpu();
 renderTransport();
 renderButtons();

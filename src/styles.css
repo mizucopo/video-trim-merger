@@ -635,6 +635,13 @@ video {
   border-radius: 6px;
   background: var(--surface);
 }
+#settings-version {
+  display: block;
+  margin-top: 12px;
+  text-align: right;
+  white-space: nowrap;
+  overflow-x: auto;
+}
 .task-progress {
   display: grid;
   flex: 1 0 100%;

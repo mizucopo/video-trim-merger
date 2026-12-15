@@ -15,7 +15,7 @@
 
 ### Linux
 
-Linux x86_64 版は Ubuntu 22.04 でビルドしています。デスクトップ環境で、WebKitGTK 4.1 と GTK 3 を用意します。Ubuntu 22.04 では次のコマンドでインストールできます。
+Linux x86_64 版は Ubuntu 22.04 でビルドしています。デスクトップ環境で、WebKitGTK 4.1、GTK 3、FUSE 2 を用意します。Ubuntu 22.04 では次のコマンドでインストールできます。
 
 ```sh
 sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
@@ -30,9 +30,9 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
    ./video-trim-merger.AppImage
    ```
 
-   旧 ZIP 版を使用する場合は、該当するバージョンの README の手順で GStreamer プラグインを用意してください。
+動画の保存先には、ハードリンクをサポートする Linux のファイルシステム（ext4 など）を用意し、新しいファイル名を指定してください。
 
-   保存ダイアログでは新しいファイル名を指定し、ハードリンクをサポートする Linux のファイルシステム（ext4 など）に保存します。
+[旧 ZIP 版から AppImage への移行ガイド](docs/linux-zip-migration.md)
 
 ### Windows
 

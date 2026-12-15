@@ -2432,9 +2432,25 @@ Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
 Notice 178: license-mit
 
+windows 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows/0.101.0
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
 windows-collections 0.3.2 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/windows-collections/0.3.2
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
+windows-collections 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-collections/0.101.0
 Source: https://github.com/microsoft/windows-rs
 Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
@@ -2448,9 +2464,25 @@ Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
 Notice 178: license-mit
 
+windows-core 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-core/0.101.0
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
 windows-future 0.3.2 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/windows-future/0.3.2
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
+windows-future 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-future/0.101.0
 Source: https://github.com/microsoft/windows-rs
 Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
@@ -2464,9 +2496,25 @@ Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
 Notice 178: license-mit
 
+windows-implement 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-implement/0.101.0
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
 windows-interface 0.59.3 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/windows-interface/0.59.3
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
+windows-interface 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-interface/0.101.0
 Source: https://github.com/microsoft/windows-rs
 Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
@@ -2480,9 +2528,33 @@ Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
 Notice 178: license-mit
 
+windows-link 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-link/0.101.0
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
 windows-numerics 0.3.1 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/windows-numerics/0.3.1
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
+windows-numerics 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-numerics/0.101.0
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
+windows-reference 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-reference/0.101.0
 Source: https://github.com/microsoft/windows-rs
 Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
@@ -2496,9 +2568,25 @@ Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
 Notice 178: license-mit
 
+windows-result 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-result/0.101.0
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
 windows-strings 0.5.1 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/windows-strings/0.5.1
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
+windows-strings 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-strings/0.101.0
 Source: https://github.com/microsoft/windows-rs
 Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
@@ -2512,9 +2600,33 @@ Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
 Notice 178: license-mit
 
+windows-sys 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-sys/0.101.0
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
 windows-threading 0.2.1 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/windows-threading/0.2.1
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
+windows-threading 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-threading/0.101.0
+Source: https://github.com/microsoft/windows-rs
+Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+Notice 177: license-apache-2.0
+Notice 178: license-mit
+
+windows-time 0.101.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/windows-time/0.101.0
 Source: https://github.com/microsoft/windows-rs
 Targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 Notice 177: license-apache-2.0
