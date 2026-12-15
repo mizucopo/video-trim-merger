@@ -1,8 +1,7 @@
-use std::cell::RefCell;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use tauri::WebviewWindow;
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
@@ -38,6 +37,7 @@ pub(crate) fn select_export_path(
             .unwrap_or(directory)
             .to_owned()
     };
+    let parent = HWND(parent.0);
     show(parent, &HSTRING::from(directory), &HSTRING::from(name))
         .map_err(|error| error.to_string())?
         .transpose()
@@ -62,8 +62,8 @@ fn show(
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
     }
     let _apartment = Apartment;
-    let state = Rc::new(RefCell::new(Selection::default()));
-    let events: IFileDialogEvents = SaveEvents(Rc::clone(&state)).into();
+    let state = Arc::new(Mutex::new(Selection::default()));
+    let events: IFileDialogEvents = SaveEvents(Arc::clone(&state)).into();
     let path = unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -84,7 +84,7 @@ fn show(
         dialog.Unadvise(cookie)?;
         if shown
             .as_ref()
-            .is_err_and(|error| error.code() == HRESULT::from_win32(ERROR_CANCELLED.0))
+            .is_err_and(|error| error.code() == HRESULT::from(ERROR_CANCELLED))
         {
             return Ok(None);
         }
@@ -92,7 +92,8 @@ fn show(
         item_path(&dialog.GetResult()?)?
     };
     let result = state
-        .borrow_mut()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .accepted
         .take()
         .ok_or_else(|| RESELECT_DESTINATION.to_string())
@@ -117,14 +118,14 @@ struct Selection {
 }
 
 #[implement(IFileDialogEvents)]
-struct SaveEvents(Rc<RefCell<Selection>>);
+struct SaveEvents(Arc<Mutex<Selection>>);
 
 impl IFileDialogEvents_Impl for SaveEvents_Impl {
     fn OnFileOk(&self, dialog: Ref<IFileDialog>) -> Result<()> {
         // This event runs when the dialog is about to return its successful result.
         let dialog = dialog.ok()?;
         let path = item_path(&unsafe { dialog.GetResult()? })?;
-        let mut state = self.0.borrow_mut();
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let before = state
             .before_prompt
             .take()
@@ -143,7 +144,10 @@ impl IFileDialogEvents_Impl for SaveEvents_Impl {
             let destination = Destination::inspect_existing(&path);
             (path, destination)
         });
-        self.0.borrow_mut().before_prompt = before;
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_prompt = before;
         // Leave the confirmation and the user's response entirely to Windows.
         Ok(FDEOR_DEFAULT)
     }
@@ -153,17 +157,26 @@ impl IFileDialogEvents_Impl for SaveEvents_Impl {
     }
 
     fn OnFolderChange(&self, _: Ref<IFileDialog>) -> Result<()> {
-        self.0.borrow_mut().before_prompt = None;
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_prompt = None;
         Ok(())
     }
 
     fn OnSelectionChange(&self, _: Ref<IFileDialog>) -> Result<()> {
-        self.0.borrow_mut().before_prompt = None;
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_prompt = None;
         Ok(())
     }
 
     fn OnTypeChange(&self, _: Ref<IFileDialog>) -> Result<()> {
-        self.0.borrow_mut().before_prompt = None;
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_prompt = None;
         Ok(())
     }
 
