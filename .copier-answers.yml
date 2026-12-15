@@ -1,8 +1,7 @@
-_commit: 541132f
+_commit: fdd4934
 _src_path: https://github.com/mizucopo/repo-template.git
 author_email: mizu.copo@gmail.com
 author_name: みず
-dependabot_root_npm_group_exclude_patterns: []
 homebrew_tap_repository: mizucopo/homebrew-tap
 node_version: '24'
 project_description: 選んだ動画の不要区間をカットし、1本に結合するデスクトップGUI
@@ -19,4 +18,3 @@ use_python: false
 use_rust: false
 use_tauri: true
 repo_template_tauri_branding_assets_created: true
-repo_template_tauri_updater_detected: true
