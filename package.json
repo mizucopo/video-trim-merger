@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.13.0",
-    "@types/node": "^24.19.4",
+    "@types/node": "^26.6.6",
     "jsdom": "^31.0.1",
     "oxlint": "^1.95.0",
     "oxlint-tsgolint": "^7.0.2006",

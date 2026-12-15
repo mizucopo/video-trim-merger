@@ -57,7 +57,7 @@ Linux の AppImage と Apple Silicon の macOS 版では、起動時に新しい
 
 ## ソースから起動
 
-macOS では Node.js 24、Rust stable、Xcode Command Line Tools、FFmpeg（`ffprobe` と `libx264` を含む）が必要です。
+macOS では Node.js 26 LTS（[.node-version](.node-version)）、Rust stable、Xcode Command Line Tools、FFmpeg（`ffprobe` と `libx264` を含む）が必要です。
 
 ```sh
 brew install ffmpeg

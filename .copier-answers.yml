@@ -3,7 +3,7 @@ _src_path: https://github.com/mizucopo/repo-template.git
 author_email: mizu.copo@gmail.com
 author_name: みず
 homebrew_tap_repository: mizucopo/homebrew-tap
-node_version: '24'
+node_version: '26'
 project_description: 選んだ動画の不要区間をカットし、1本に結合するデスクトップGUI
 project_name: video-trim-merger
 project_version: 0.1.0
