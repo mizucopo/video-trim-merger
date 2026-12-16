@@ -22,7 +22,7 @@ use edit::{ClipEdits, Plan};
 use media::{Clip, Span};
 use operation::{CancelStatus, Operation, Operations};
 use post_export::{SavedExport, TrashResult};
-use render::{Approval, Encode, Partial, RenderError, Video};
+use render::{Approval, Encode, GpuMode, Partial, RenderError, Video};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, WebviewWindow, async_runtime::spawn_blocking, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -58,7 +58,7 @@ struct Pending {
     plan: Plan,
     destination: Destination,
     render: ExportMethod,
-    use_gpu: bool,
+    gpu_mode: GpuMode,
     video: Video,
 }
 
@@ -143,7 +143,7 @@ impl Pending {
             // If a partial CPU retry also failed, keep GPU disabled through
             // the new approval instead of probing the failed device again.
             if !matches!(self.video, Video::Fallback(_)) {
-                self.video = self.render.select_video(self.use_gpu, operation)?;
+                self.video = self.render.select_video(self.gpu_mode, operation)?;
             }
             if let Some(retry) = self.approval() {
                 return Ok(ExportAttempt::Retry(retry));
@@ -193,13 +193,13 @@ impl ExportMethod {
         }
     }
 
-    fn select_video(&self, enabled: bool, operation: &Operation) -> Result<Video, String> {
+    fn select_video(&self, gpu_mode: GpuMode, operation: &Operation) -> Result<Video, String> {
         let target = match self {
             Self::Copy => None,
             Self::Partial(settings) => settings.target(),
             Self::Encode(settings) => Some(settings.target()),
         };
-        Video::select(enabled, target, operation)
+        Video::select(gpu_mode, target, operation)
     }
 
     fn render(
@@ -516,7 +516,7 @@ async fn prepare_export(
     window: WebviewWindow,
     operation_id: String,
     clips: Vec<ClipEdits>,
-    use_gpu: bool,
+    gpu_mode: GpuMode,
     progress: Channel<render::Progress>,
 ) -> Result<Option<Assessment>, String> {
     task(app, move |app, state| {
@@ -541,12 +541,12 @@ async fn prepare_export(
             plan.verify()?;
             destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
             let render = ExportMethod::prepare(&plan, operation)?;
-            let video = render.select_video(use_gpu, operation)?;
+            let video = render.select_video(gpu_mode, operation)?;
             let pending = Pending {
                 plan,
                 destination,
                 render,
-                use_gpu,
+                gpu_mode,
                 video,
             };
             let assessment = Assessment {

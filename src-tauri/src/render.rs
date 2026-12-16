@@ -13,7 +13,7 @@ use crate::operation::{Operation, check_cancelled};
 
 mod encoder;
 mod partial;
-pub(crate) use encoder::{RenderError, Target, Video};
+pub(crate) use encoder::{GpuMode, RenderError, Target, Video};
 pub(crate) use partial::Partial;
 
 const TICK: f64 = 0.001;
@@ -1463,7 +1463,7 @@ mod tests {
         destination
             .verify_overwrite(&clips, &plan, Some(&operation))
             .unwrap();
-        let video = method.select_video(true, &operation).unwrap();
+        let video = method.select_video(GpuMode::Enabled, &operation).unwrap();
         assert!(matches!(video, Video::Copy));
         let rendered = method
             .render(&plan, stage.path(), &video, &operation, |_| {})

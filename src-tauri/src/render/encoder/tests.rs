@@ -40,13 +40,24 @@ fn only_hardware_failures_are_retried_during_encoding() {
     ));
 }
 
-fn trimmed(folder: &Path, enabled: bool) -> Pending {
-    fixture(
-        &folder.join("first.mp4"),
-        "",
-        "640x360",
-        "2025-11-19T12:00:00Z",
-    );
+fn trimmed(folder: &Path, gpu_mode: GpuMode) -> Pending {
+    let source = tempfile::tempdir().unwrap();
+    let portrait = source.path().join("portrait.mp4");
+    fixture(&portrait, "", "360x640", "2025-11-19T12:00:00Z");
+    media::run(
+        output_command()
+            .unwrap()
+            .args(["-display_rotation", "90", "-i"])
+            .arg(&portrait)
+            .args([
+                "-c",
+                "copy",
+                "-metadata",
+                "creation_time=2025-11-19T12:00:00Z",
+            ])
+            .arg(folder.join("first.mp4")),
+    )
+    .unwrap();
     fixture(
         &folder.join("second.mp4"),
         ",negate",
@@ -54,6 +65,7 @@ fn trimmed(folder: &Path, enabled: bool) -> Pending {
         "2025-11-20T12:00:00Z",
     );
     let (clips, warnings) = media::discover(folder).unwrap();
+    assert_eq!(rotation(clips[0].video()).unwrap(), 90);
     let edits = serde_json::from_value(serde_json::json!([
         { "id": clips[0].id, "exclusions": [{ "start": 0.67, "end": 1.26, "kind": "manual" }] },
         { "id": clips[1].id, "exclusions": [] },
@@ -63,13 +75,13 @@ fn trimmed(folder: &Path, enabled: bool) -> Pending {
     let operation = Operation::default();
     let render = ExportMethod::prepare(&plan, &operation).unwrap();
     assert!(matches!(render, ExportMethod::Encode(_)));
-    let video = render.select_video(enabled, &operation).unwrap();
+    let video = render.select_video(gpu_mode, &operation).unwrap();
     let destination = Destination::confirmed(&folder.join("result.mp4"), None).unwrap();
     Pending {
         plan,
         destination,
         render,
-        use_gpu: enabled,
+        gpu_mode,
         video,
     }
 }
@@ -89,7 +101,16 @@ fn verified_export(pending: &mut Pending) -> Value {
     assert_eq!(record["adopted"][1]["sourceRange"]["start"], 1.26);
     assert_eq!(record["adopted"][2]["source"], "second.mp4");
     assert_eq!(record["adopted"][2]["outputRange"]["end"], 3.4);
-    assert_eq!(number(&probe.streams[0], "nb_frames"), Some(85.0));
+    let video = &probe.streams[0];
+    assert_eq!(number(video, "nb_frames"), Some(85.0));
+    assert_eq!(video["width"], 640);
+    assert_eq!(video["height"], 360);
+    assert_eq!(rotation(video).unwrap(), 0);
+    for field in ["color_space", "color_transfer", "color_primaries"] {
+        assert_eq!(video[field], "bt709");
+    }
+    assert_eq!(video["color_range"], "tv");
+    assert!(probe.protected_features(video).is_empty());
     assert_eq!(probe.streams[1]["codec_name"], "aac");
     assert_eq!(
         record["outputSettings"].as_array().unwrap().last().unwrap(),
@@ -97,7 +118,9 @@ fn verified_export(pending: &mut Pending) -> Value {
     );
     pending.plan.verify().unwrap();
     assert!(!pending.destination.path.exists());
-    if matches!(pending.video, Video::Fallback(_)) {
+    if matches!(pending.video, Video::Gpu(_)) {
+        compare_with_cpu(pending, &output.path);
+    } else if matches!(pending.video, Video::Fallback(_)) {
         assert_eq!(output.path.parent(), Some(stage.path()));
         assert!(
             fs::read_dir(stage.path())
@@ -108,13 +131,62 @@ fn verified_export(pending: &mut Pending) -> Value {
     record
 }
 
+fn compare_with_cpu(pending: &Pending, gpu: &Path) {
+    let stage = tempfile::tempdir().unwrap();
+    let cpu = pending
+        .render
+        .render(
+            &pending.plan,
+            stage.path(),
+            &Video::Cpu,
+            &Operation::default(),
+            |_| {},
+        )
+        .unwrap();
+    let timeline = |path: &Path| {
+        let [mut video, audio] = packets(path, None, true, None).unwrap();
+        // Encoders can reorder B-frames differently; compare presentation order.
+        video.sort_by(|a, b| a.pts.total_cmp(&b.pts));
+        let frames: Vec<_> = video.iter().map(|p| (p.pts, p.length)).collect();
+        assert!(audio.iter().any(|p| p.hash.starts_with("SHA256:")));
+        let samples: Vec<_> = audio
+            .into_iter()
+            .map(|p| (p.pts, p.length, p.skip_samples, p.hash))
+            .collect();
+        (frames, samples)
+    };
+    let baseline = timeline(&cpu.path);
+    assert_eq!(timeline(gpu), baseline);
+
+    // Compare every decoded frame without prescribing a device-specific threshold.
+    let stats = media::run(
+        output_command()
+            .unwrap()
+            .arg("-i")
+            .arg(gpu)
+            .arg("-i")
+            .arg(&cpu.path)
+            .args(["-lavfi", "ssim=stats_file=-", "-an", "-f", "null", "-"]),
+    )
+    .unwrap();
+    let scores: Vec<f64> = String::from_utf8_lossy(&stats)
+        .split_whitespace()
+        .filter_map(|value| value.strip_prefix("All:"))
+        .map(|score| score.parse().unwrap())
+        .collect();
+    assert_eq!(scores.len(), baseline.0.len());
+    let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+    let worst = scores.iter().copied().reduce(f64::min).unwrap();
+    eprintln!("GPU vs CPU SSIM: mean={mean:.6}, min={worst:.6}");
+}
+
 #[test]
 #[ignore = "requires local FFmpeg; GPU is optional unless explicitly required"]
 fn gpu_export_preserves_approved_timeline_and_audio() {
     let input = tempfile::tempdir().unwrap();
     let available = Video::available_encoder();
     eprintln!("GPU availability: {available:?}");
-    let mut pending = trimmed(input.path(), true);
+    let mut pending = trimmed(input.path(), GpuMode::Enabled);
     let approval = pending.approval().unwrap();
     assert!(approval.changes.iter().any(|text| text.contains("CRF 18")));
     assert!(!matches!(pending.video, Video::Copy | Video::Cpu));
@@ -131,10 +203,10 @@ fn gpu_export_preserves_approved_timeline_and_audio() {
 #[ignore = "requires local FFmpeg and libx264"]
 fn retries_unavailable_and_unverified_encoders_with_the_same_cpu_plan() {
     let input = tempfile::tempdir().unwrap();
-    let mut pending = trimmed(input.path(), false);
+    let mut pending = trimmed(input.path(), GpuMode::Off);
     assert!(matches!(pending.video, Video::Cpu));
     let baseline = verified_export(&mut pending);
-    pending.use_gpu = true;
+    pending.gpu_mode = GpuMode::Enabled;
     for hardware in [
         Hardware {
             name: "missing_h264_encoder",
@@ -162,7 +234,7 @@ fn retries_unavailable_and_unverified_encoders_with_the_same_cpu_plan() {
 #[ignore = "requires local FFmpeg and libx264"]
 fn cancellation_or_replaced_destination_stops_before_cpu_retry() {
     let input = tempfile::tempdir().unwrap();
-    let mut pending = trimmed(input.path(), false);
+    let mut pending = trimmed(input.path(), GpuMode::Off);
     pending.video = Video::Gpu(Hardware {
         name: "missing_h264_encoder",
         options: &[],
@@ -223,14 +295,14 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
     let render = ExportMethod::prepare(&plan, &operation).unwrap();
     assert!(matches!(render, ExportMethod::Partial(_)));
     assert!(matches!(
-        render.select_video(false, &operation).unwrap(),
+        render.select_video(GpuMode::Off, &operation).unwrap(),
         Video::Cpu
     ));
     let mut pending = Pending {
         plan,
         destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
         render,
-        use_gpu: true,
+        gpu_mode: GpuMode::Enabled,
         // Different reference frame counts give the two sections incompatible SPS.
         video: Video::Gpu(Hardware {
             name: "libx264",
@@ -314,7 +386,7 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
         plan,
         destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
         render,
-        use_gpu: true,
+        gpu_mode: GpuMode::Enabled,
         video: Video::Gpu(NVENC),
     };
     let approval = pending.approval().unwrap();
@@ -339,4 +411,32 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
         .unwrap();
     assert!(matches!(result, ExportAttempt::Retry(_)));
     assert!(matches!(pending.render, ExportMethod::Encode(_)));
+}
+
+#[test]
+fn pending_or_failed_probes_only_affect_video_conversion() {
+    let operation = Operation::default();
+    for (mode, reason) in [("checking", "確認中"), ("unavailable", "利用できません")] {
+        let mode: GpuMode = serde_json::from_value(Value::from(mode)).unwrap();
+        assert!(matches!(
+            Video::select(mode, None, &operation).unwrap(),
+            Video::Copy
+        ));
+        let target = Target {
+            width: 1920,
+            height: 1080,
+            fps: (30000, 1001),
+            partial: None,
+        };
+        let video = Video::select(mode, Some(target), &operation).unwrap();
+        assert!(matches!(video, Video::Fallback(_)));
+        assert!(video.description().contains(reason));
+        assert!(video.description().contains("libx264"));
+        let approval = video.approval(&Approval {
+            kind: "partial",
+            reason: String::new(),
+            changes: vec![],
+        });
+        assert!(approval.changes[0].contains(reason));
+    }
 }

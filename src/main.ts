@@ -23,6 +23,7 @@ type ScanProgress = {
   total: number;
 };
 type Reencode = { kind?: "partial" | "full"; reason: string; changes: string[] };
+type GpuMode = "enabled" | "off" | "checking" | "unavailable";
 type GpuStatus = { available: boolean; message: string };
 type GpuReport = { gpuUnavailable?: string | null };
 type ExportMode = "copy" | "partial" | "full";
@@ -74,6 +75,7 @@ const ui = {
   settings: element("dialog", "settings-dialog"),
   settingsUseGpu: element("input", "settings-use-gpu"),
   gpuStatus: element("p", "gpu-status"),
+  resetGpu: element("button", "reset-gpu"),
   recheckGpu: element("button", "recheck-gpu"),
   closeSettings: element("button", "close-settings"),
   settingsVersion: element("small", "settings-version"),
@@ -256,7 +258,7 @@ async function invokeWithProgress<Result, Update extends ScanProgress | ExportPr
   const progress = new Channel<Update>((value) => {
     // The first update confirms that the backend has registered this invocation.
     if (operation.phase === "starting") operation.phase = "running";
-    if ("stage" in value && value.stage === "gpu_unavailable") disableGpu(value.reason);
+    if ("stage" in value && value.stage === "gpu_unavailable") reportGpuFallback(value.reason);
     if ("stage" in value && value.stage === "save") showFinalizing(operation);
     else if (operation.phase === "running") update(value);
   });
@@ -1197,7 +1199,7 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
       }
     },
   );
-  if (result.gpuUnavailable) disableGpu(result.gpuUnavailable);
+  if (result.gpuUnavailable) reportGpuFallback(result.gpuUnavailable);
   return result;
 }
 
@@ -1340,45 +1342,59 @@ async function showExportResult(result: SavedExport): Promise<void> {
   await invoke("dismiss_export_result");
 }
 
-const gpuPreference = "video-trim-merger.useGpu";
-let gpuStatus: GpuStatus | null = null;
-let gpuRequested = false;
-try {
-  gpuRequested = window.localStorage.getItem(gpuPreference) === "true";
-} catch {
-  // Storage may be unavailable. Keep GPU assistance off until explicitly enabled.
+const gpuPreferenceKey = "video-trim-merger.useGpu";
+// Only an absent choice follows the probe. Older versions also stored "false"
+// after a failed probe, which cannot be distinguished from a manual opt-out.
+function readGpuPreference(): boolean | null {
+  try {
+    const saved = window.localStorage.getItem(gpuPreferenceKey);
+    return saved === null ? null : saved === "true";
+  } catch {
+    return false;
+  }
 }
 
-function setGpuPreference(requested: boolean): void {
-  if (gpuRequested === requested) return;
-  gpuRequested = requested;
+let gpuPreference = readGpuPreference();
+let gpuStatus: GpuStatus | null = null;
+let lastGpuFallback: string | null = null;
+
+function setGpuPreference(requested: boolean | null): void {
+  gpuPreference = requested;
   try {
-    window.localStorage.setItem(gpuPreference, String(requested));
+    if (requested === null) window.localStorage.removeItem(gpuPreferenceKey);
+    else window.localStorage.setItem(gpuPreferenceKey, String(requested));
   } catch {
     status("GPU支援の設定を保存できませんでした。今回の起動中のみ適用します。", true);
   }
 }
 
+function exportGpuMode(): GpuMode {
+  if (gpuPreference === false) return "off";
+  if (!gpuStatus) return "checking";
+  return gpuStatus.available ? "enabled" : "unavailable";
+}
+
 function renderGpuControls(): void {
-  ui.settingsUseGpu.checked = !!gpuStatus?.available && gpuRequested;
+  const checked = gpuPreference ?? !!gpuStatus?.available;
+  ui.settingsUseGpu.checked = checked;
   ui.settingsUseGpu.disabled = busy || !gpuStatus?.available;
   ui.openSettings.disabled = busy;
   ui.recheckGpu.disabled = busy || gpuStatus === null;
+  ui.resetGpu.disabled = ui.recheckGpu.disabled;
+  const choice = `${gpuPreference === null ? "初期" : "設定は"}${checked ? "オン" : "オフ"}`;
+  const message = !gpuStatus
+    ? "GPU支援を確認しています… 確認中の映像変換にはCPUを使います。"
+    : gpuStatus.available
+      ? `利用可能・${choice}（${gpuStatus.message}）`
+      : `利用不可・${choice}。映像変換にはCPUを使います。${gpuStatus.message}`;
+  ui.gpuStatus.textContent = lastGpuFallback
+    ? `${message} 前回の書き出しでGPUを使えなかった理由：${lastGpuFallback}`
+    : message;
 }
 
-function showGpuStatus(next: GpuStatus | null): void {
-  gpuStatus = next;
-  if (next && !next.available) setGpuPreference(false);
-  ui.gpuStatus.textContent = !next
-    ? "GPU支援を確認しています…"
-    : next.available
-      ? `利用できるエンコーダー：${next.message}`
-      : `GPU支援を利用できません。${next.message}`;
+function reportGpuFallback(reason: string): void {
+  lastGpuFallback = reason;
   renderGpuControls();
-}
-
-function disableGpu(message: string): void {
-  showGpuStatus({ available: false, message });
 }
 
 async function showAppVersion(): Promise<void> {
@@ -1390,16 +1406,21 @@ async function showAppVersion(): Promise<void> {
 }
 
 async function checkGpu(): Promise<void> {
-  showGpuStatus(null);
+  gpuStatus = null;
+  lastGpuFallback = null;
+  renderGpuControls();
   try {
-    const result = await invoke<GpuStatus>("gpu_status");
-    // A failure during export supersedes a still-pending availability check.
-    if (gpuStatus === null) showGpuStatus(result);
+    gpuStatus = await invoke<GpuStatus>("gpu_status");
   } catch (error) {
-    if (gpuStatus === null) disableGpu(`確認に失敗しました。${String(error)}`);
+    gpuStatus = { available: false, message: `確認に失敗しました。${String(error)}` };
   }
+  renderGpuControls();
 }
 
+ui.resetGpu.addEventListener("click", () => {
+  setGpuPreference(null);
+  void checkGpu();
+});
 ui.settingsUseGpu.addEventListener("change", () => {
   if (!ui.settingsUseGpu.disabled) setGpuPreference(ui.settingsUseGpu.checked);
   renderGpuControls();
@@ -1416,11 +1437,12 @@ ui.export.addEventListener("click", () => {
     return;
   }
   void run("保存の準備をしています…", async () => {
+    lastGpuFallback = null;
     const plan = await invokeWithProgress<ExportPlan | null, ExportProgress>(
       "prepare_export",
       "書き出しの準備",
-      // A pending settings probe must not block copy. The export checks its own target.
-      { clips: selectedEdits(), useGpu: gpuRequested },
+      // Keep this decision through retries even if the probe finishes during the save dialog.
+      { clips: selectedEdits(), gpuMode: exportGpuMode() },
       () => {
         status();
         showProgress("書き出しを準備中");
@@ -1430,7 +1452,7 @@ ui.export.addEventListener("click", () => {
       status("書き出しを取り消しました。");
       return;
     }
-    if (plan.gpuUnavailable) disableGpu(plan.gpuUnavailable);
+    if (plan.gpuUnavailable) reportGpuFallback(plan.gpuUnavailable);
     if (plan.reencode && !(await approveReencode(plan.reencode))) return;
     ui.player.pause();
     let mode: ExportMode = plan.reencode ? (plan.reencode.kind ?? "full") : "copy";

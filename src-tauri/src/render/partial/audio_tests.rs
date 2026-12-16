@@ -60,7 +60,7 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     assert!(approval.changes[1].contains("末尾を無音"));
 
     let stage = tempfile::tempdir().unwrap();
-    let video = Video::select(true, partial.target(), &Operation::default()).unwrap();
+    let video = Video::select(GpuMode::Enabled, partial.target(), &Operation::default()).unwrap();
     assert!(matches!(video, Video::Copy));
     let result = partial
         .render(&plan, stage.path(), &video, None, |_| {})
@@ -175,7 +175,7 @@ fn normalizes_incompatible_alac_without_encoding_video() {
             .all(|part| matches!(part.audio[0], Track::Encode { .. }))
     );
     let stage = tempfile::tempdir().unwrap();
-    let video = Video::select(true, partial.target(), &Operation::default()).unwrap();
+    let video = Video::select(GpuMode::Enabled, partial.target(), &Operation::default()).unwrap();
     assert!(matches!(video, Video::Copy));
     let result = partial
         .render(&plan, stage.path(), &video, None, |_| {})

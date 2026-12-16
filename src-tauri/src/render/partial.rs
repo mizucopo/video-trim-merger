@@ -974,8 +974,8 @@ pub(super) mod tests {
                 None,
             )
             .unwrap(),
-            video: render.select_video(true, &operation).unwrap(),
-            use_gpu: true,
+            video: render.select_video(GpuMode::Enabled, &operation).unwrap(),
+            gpu_mode: GpuMode::Enabled,
             render,
         };
         let staged = tempfile::tempdir().unwrap();
