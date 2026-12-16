@@ -12,9 +12,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FDE_OVERWRITE_RESPONSE, FDE_SHAREVIOLATION_RESPONSE, FDEOR_DEFAULT, FDESVR_DEFAULT,
-    FOS_FORCEFILESYSTEM, FOS_NOTESTFILECREATE, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileDialog,
-    IFileDialogEvents, IFileDialogEvents_Impl, IFileSaveDialog, IShellItem,
-    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOTESTFILECREATE, FOS_OVERWRITEPROMPT,
+    FileSaveDialog, IFileDialog, IFileDialogEvents, IFileDialogEvents_Impl, IFileSaveDialog,
+    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::core::{ComObject, HRESULT, HSTRING, Ref, Result, implement, w};
 
@@ -45,6 +45,33 @@ pub(crate) fn select_export_path(
 
 struct Apartment;
 
+impl Apartment {
+    fn initialize() -> Result<Self> {
+        // The caller is a blocking worker. All COM calls and callbacks use its STA.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+        }
+        Ok(Self)
+    }
+
+    fn save_dialog(&self) -> Result<IFileSaveDialog> {
+        unsafe {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            // Creating a Recent Items shortcut can assign an NTFS object ID and
+            // change the target's ChangeTime between our overwrite checks.
+            dialog.SetOptions(
+                dialog.GetOptions()?
+                    | FOS_OVERWRITEPROMPT
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_NOTESTFILECREATE
+                    | FOS_DONTADDTORECENT,
+            )?;
+            Ok(dialog)
+        }
+    }
+}
+
 impl Drop for Apartment {
     fn drop(&mut self) {
         // This guard lives on the thread that successfully initialized COM.
@@ -57,18 +84,10 @@ fn show(
     directory: &HSTRING,
     name: &HSTRING,
 ) -> Result<Option<std::result::Result<Destination, String>>> {
-    // The caller is a blocking worker. All COM calls and callbacks use its STA.
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
-    }
-    let _apartment = Apartment;
+    let apartment = Apartment::initialize()?;
     let events = ComObject::new(SaveEvents(Mutex::default()));
     let path = unsafe {
-        let dialog: IFileSaveDialog =
-            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(
-            dialog.GetOptions()? | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_NOTESTFILECREATE,
-        )?;
+        let dialog = apartment.save_dialog()?;
         dialog.SetTitle(&HSTRING::from(SAVE_PROMPT))?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("MP4"),
@@ -176,5 +195,20 @@ impl IFileDialogEvents_Impl for SaveEvents_Impl {
         _: Ref<IShellItem>,
     ) -> Result<FDE_SHAREVIOLATION_RESPONSE> {
         Ok(FDESVR_DEFAULT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_overwrite_prompt_does_not_register_recent_items() -> Result<()> {
+        let apartment = Apartment::initialize()?;
+        let dialog = apartment.save_dialog()?;
+        let options = unsafe { dialog.GetOptions()? };
+        assert!(options.contains(FOS_OVERWRITEPROMPT));
+        assert!(options.contains(FOS_DONTADDTORECENT));
+        Ok(())
     }
 }
