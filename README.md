@@ -40,7 +40,7 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
 2. `ffmpeg.exe` と `ffprobe.exe` のある `bin` フォルダを、Windows の環境変数設定でユーザーの `Path` に追加します。新しく開いた PowerShell で `ffmpeg -version` と `ffprobe -version` が実行できることを確認します。
 3. アプリの ZIP を展開し、`video-trim-merger.exe` を開きます。WebView2 Runtime が入っていない場合は、[Microsoft の配布ページ](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/#download)から Evergreen Runtime をインストールします。
 
-動画の読み込みと保存には NTFS のフォルダを使用してください。
+動画の読み込みと保存には NTFS のフォルダを使用してください。上書き確認中にファイルの情報が変わるのを防ぐため、保存ダイアログは保存先を Windows の「最近使った項目」に追加しません。
 
 ### macOS
 
