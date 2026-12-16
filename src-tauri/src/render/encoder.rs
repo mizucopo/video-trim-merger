@@ -74,6 +74,16 @@ fn candidates(os: &str) -> &'static [Hardware] {
     }
 }
 
+// Snapshot the decision at the start of a save, including a later copy-to-encode retry.
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum GpuMode {
+    Enabled,
+    Off,
+    Checking,
+    Unavailable,
+}
+
 #[derive(Debug)]
 pub(crate) enum Video {
     Copy,
@@ -100,7 +110,7 @@ impl Video {
             fps: (30, 1),
             partial: None,
         };
-        match Self::select(true, Some(target), &Operation::default())? {
+        match Self::select(GpuMode::Enabled, Some(target), &Operation::default())? {
             Self::Gpu(hw) => Ok(hw.name),
             Self::Fallback(reason) => Err(reason),
             _ => unreachable!("an enabled probe always has a video target"),
@@ -115,15 +125,26 @@ impl Video {
     }
 
     pub(crate) fn select(
-        enabled: bool,
+        gpu_mode: GpuMode,
         target: Option<Target<'_>>,
         operation: &Operation,
     ) -> Result<Self, String> {
         let Some(target) = target else {
             return Ok(Self::Copy);
         };
-        if !enabled {
-            return Ok(Self::Cpu);
+        match gpu_mode {
+            GpuMode::Enabled => {}
+            GpuMode::Off => return Ok(Self::Cpu),
+            GpuMode::Checking => {
+                return Ok(Self::Fallback(
+                    "書き出し開始時に GPU 支援を確認中でした。".into(),
+                ));
+            }
+            GpuMode::Unavailable => {
+                return Ok(Self::Fallback(
+                    "動作確認で GPU 支援を利用できませんでした。".into(),
+                ));
+            }
         }
         if target
             .partial
