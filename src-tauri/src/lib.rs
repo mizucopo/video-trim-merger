@@ -39,6 +39,8 @@ struct AppState {
 struct Source {
     root: PathBuf,
     clips: Vec<Clip>,
+    // Trashing originals can leave gaps. Preview and thumbnail caches use these IDs.
+    next_id: usize,
     warnings: Vec<String>,
     cache: TempDir,
     previews: HashMap<usize, PathBuf>,
@@ -293,6 +295,7 @@ async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
         *state = AppState {
             source: Some(Source {
                 root,
+                next_id: clips.len(),
                 clips,
                 warnings,
                 cache,
@@ -302,6 +305,30 @@ async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
             ..AppState::default()
         };
         Ok(Some(response))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn add_dropped_videos(app: AppHandle, paths: Vec<PathBuf>) -> Result<Vec<Clip>, String> {
+    task(app, move |app, state| {
+        let source = state
+            .source
+            .as_mut()
+            .ok_or("入力フォルダを選択してください。")?;
+        // Tauri grants the dropped paths to the asset scope before dispatching the drop.
+        let scope = app.asset_protocol_scope();
+        let added = media::dropped_clips(
+            &source.root,
+            &source.clips,
+            source.next_id,
+            paths
+                .into_iter()
+                .filter(|path| path.is_absolute() && scope.is_allowed(path)),
+        );
+        source.next_id += added.len();
+        source.clips.extend_from_slice(&added);
+        Ok(added)
     })
     .await
 }
@@ -715,6 +742,7 @@ pub fn run() {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             update_commands::install_update,
             open_folder,
+            add_dropped_videos,
             cancel_operation,
             scan_caps,
             preview_path,

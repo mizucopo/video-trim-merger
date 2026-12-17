@@ -1,5 +1,6 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { startUpdater } from "./lib/updater.js";
 import {
   addRange,
@@ -82,6 +83,8 @@ const ui = {
   folderGuide: element("p", "folder-guide"),
   folderInfo: element("div", "folder-info"),
   folderPath: element("strong", "folder-path"),
+  libraryBody: element("div", "library-body"),
+  dropHint: element("p", "drop-hint"),
   libraryEmpty: element("p", "library-empty"),
   clips: element("ul", "clips"),
   scan: element("button", "scan-caps"),
@@ -157,7 +160,7 @@ let order: number[] = [];
 let manuallyOrdered = false;
 let activeId: number | null = null;
 let activeRange = -1;
-let draggedClip: number | null = null;
+let draggingFiles = false;
 let draggedRange: DraggedRange | null = null;
 const exclusions = new Map<number, Exclusion[]>();
 const unappliedExclusions = new Set<number>();
@@ -314,6 +317,7 @@ ui.cancelOperation.addEventListener("click", async () => {
 
 function setBusy(value: boolean): void {
   busy = value;
+  if (busy) ui.dropHint.hidden = true;
   renderButtons();
   if (!busy) void queueThumbnail();
 }
@@ -480,7 +484,11 @@ function renderLibrary(): void {
     ? "このフォルダに対応する動画はありません。"
     : "フォルダを選択すると、ここに動画が表示されます。";
   clearThumbnails(ui.clips);
-  for (const clip of clips.values()) {
+  appendRows(clips.values());
+}
+
+function appendRows(videos: Iterable<Clip>): void {
+  for (const clip of videos) {
     const row = document.createElement("li");
     row.className = "clip-row";
     row.classList.toggle("current", clip.id === activeId);
@@ -518,12 +526,128 @@ function renderLibrary(): void {
   }
 }
 
+function handleFileDrag(event: DragDropEvent): void {
+  if (event.type === "leave") {
+    draggingFiles = false;
+    ui.dropHint.hidden = true;
+    return;
+  }
+  if (event.type === "enter") draggingFiles = event.paths.length > 0;
+  // Wry passes WebView2 client pixels, but WKWebView points and GTK logical coordinates.
+  const scale = navigator.platform.startsWith("Win") ? window.devicePixelRatio : 1;
+  const { x, y } = event.position;
+  const inside =
+    folder !== null &&
+    !busy &&
+    !document.querySelector("dialog[open]") &&
+    ui.libraryBody.contains(document.elementFromPoint(x / scale, y / scale));
+  ui.dropHint.hidden = event.type === "drop" || !draggingFiles || !inside;
+  if (event.type !== "drop") return;
+  draggingFiles = false;
+  const { paths } = event;
+  if (!inside || paths.length === 0) return;
+  void run("動画を追加しています…", async () => {
+    const added = await invoke<Clip[]>("add_dropped_videos", { paths });
+    for (const clip of added) clips.set(clip.id, clip);
+    appendRows(added);
+    ui.libraryEmpty.hidden = clips.size > 0;
+    if (activeId === null && added[0]) selectClip(added[0].id);
+    status(
+      added.length ? `動画を${added.length}本追加しました。` : "追加できる新しい動画はありません。",
+    );
+  });
+}
+
+async function listenForFiles(): Promise<void> {
+  await getCurrentWebview().onDragDropEvent(({ payload }) => handleFileDrag(payload));
+}
+
+if ("__TAURI_INTERNALS__" in window) {
+  void listenForFiles().catch(() => status("動画のドロップを有効にできませんでした。", true));
+}
+
 function reorder(from: number, to: number): void {
   if (busy || from === to) return;
   order = moveClip(order, from, to);
   manuallyOrdered = true;
   renderOrder();
   ui.order.querySelector<HTMLElement>(`[data-clip="${from}"]`)?.focus();
+}
+
+// Native file drops replace HTML drag-and-drop in WebView2. Keep reordering in the page.
+function bindOrderPointer(card: HTMLElement, id: number): void {
+  let moved = false;
+  card.addEventListener("click", () => {
+    if (!busy && !moved) selectClip(id);
+  });
+  card.addEventListener("pointerdown", (start) => {
+    if (busy || start.button !== 0 || !start.isPrimary) return;
+    moved = false;
+    if (order.length < 2) return;
+    card.setPointerCapture(start.pointerId);
+    const listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    let target: HTMLElement | null = null;
+    let scrollTimer: number | undefined;
+    function hit(event: PointerEvent): HTMLElement | null {
+      const item = document
+        .elementFromPoint(event.clientX, event.clientY)
+        ?.closest<HTMLElement>(".order-card");
+      return item && item !== card ? item : null;
+    }
+    function cancel(): void {
+      listeners.abort();
+      window.clearTimeout(scrollTimer);
+      card.classList.remove("dragging");
+      target?.classList.remove("drop-target");
+    }
+    function updateTarget(event: PointerEvent): void {
+      window.clearTimeout(scrollTimer);
+      const { left, right, top, bottom } = ui.order.getBoundingClientRect();
+      if (event.clientY >= top && event.clientY < bottom) {
+        const previous = ui.order.scrollLeft;
+        if (event.clientX < left + 24) ui.order.scrollLeft -= 12;
+        else if (event.clientX > right - 24) ui.order.scrollLeft += 12;
+        if (ui.order.scrollLeft !== previous) {
+          scrollTimer = window.setTimeout(() => updateTarget(event), 24);
+        }
+      }
+      target?.classList.remove("drop-target");
+      target = hit(event);
+      target?.classList.add("drop-target");
+    }
+    card.addEventListener(
+      "pointermove",
+      (event) => {
+        if (event.pointerId !== start.pointerId || busy) return;
+        if (!moved && Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 5)
+          return;
+        moved = true;
+        card.classList.add("dragging");
+        updateTarget(event);
+      },
+      options,
+    );
+    card.addEventListener(
+      "pointerup",
+      (event) => {
+        if (event.pointerId !== start.pointerId) return;
+        cancel();
+        const to = moved ? hit(event) : null;
+        if (to) reorder(id, Number(to.dataset.clip));
+      },
+      options,
+    );
+    card.addEventListener("pointercancel", cancel, options);
+    card.addEventListener("lostpointercapture", cancel, options);
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key === "Escape") cancel();
+      },
+      options,
+    );
+  });
 }
 
 function renderOrder(): void {
@@ -535,16 +659,13 @@ function renderOrder(): void {
     card.className = "order-card";
     card.dataset.clip = String(clip.id);
     card.tabIndex = 0;
-    card.draggable = true;
     card.title = clip.relativePath;
     card.setAttribute("aria-current", clip.id === activeId ? "true" : "false");
     const number = document.createElement("span");
     number.className = "order-number";
     number.textContent = String(index + 1);
     card.append(number, thumbnail(clip), clipDetails(clip, false));
-    card.addEventListener("click", () => {
-      if (!busy) selectClip(clip.id);
-    });
+    bindOrderPointer(card, clip.id);
     card.addEventListener("keydown", (event) => {
       if (busy) return;
       if (event.key === "Enter" || event.key === " ") {
@@ -562,34 +683,6 @@ function renderOrder(): void {
         event.preventDefault();
         reorder(clip.id, target);
       }
-    });
-    card.addEventListener("dragstart", (event) => {
-      if (busy || !event.dataTransfer) {
-        event.preventDefault();
-        return;
-      }
-      draggedClip = clip.id;
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", String(clip.id));
-      card.classList.add("dragging");
-    });
-    card.addEventListener("dragover", (event) => {
-      if (!busy && draggedClip !== null && draggedClip !== clip.id) {
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-        card.classList.add("drop-target");
-      }
-    });
-    card.addEventListener("dragleave", () => card.classList.remove("drop-target"));
-    card.addEventListener("drop", (event) => {
-      event.preventDefault();
-      card.classList.remove("drop-target");
-      if (draggedClip !== null) reorder(draggedClip, clip.id);
-      draggedClip = null;
-    });
-    card.addEventListener("dragend", () => {
-      draggedClip = null;
-      card.classList.remove("dragging");
     });
     ui.order.append(card);
   }

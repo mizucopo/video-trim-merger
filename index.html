@@ -50,11 +50,12 @@
         <div class="workspace">
           <section class="panel library" aria-labelledby="library-heading">
             <header class="panel-heading"><h2 id="library-heading">動画一覧</h2></header>
-            <div class="library-body">
+            <div class="library-body" id="library-body">
               <p class="empty" id="library-empty">
                 フォルダを選択すると、ここに動画が表示されます。
               </p>
               <ul id="clips" class="clip-list" aria-label="動画一覧"></ul>
+              <p id="drop-hint" hidden>ここに動画をドロップして追加</p>
             </div>
             <footer class="library-actions">
               <button id="scan-caps" class="primary" type="button" disabled>

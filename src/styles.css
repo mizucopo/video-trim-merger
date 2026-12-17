@@ -190,7 +190,28 @@ input[type="range"] {
 .library-body {
   flex: 1 1 0;
   min-height: 170px;
+  display: flex;
+  flex-direction: column;
+}
+.clip-list {
   overflow-y: auto;
+}
+#drop-hint {
+  flex: 1 0 72px;
+  display: grid;
+  place-items: center;
+  margin: 10px 10px 0;
+  padding: 8px;
+  border: 2px dashed #2475ed;
+  border-radius: 8px;
+  background: #deeeff;
+  color: #103b89;
+  font-weight: 700;
+  text-align: center;
+  pointer-events: none;
+}
+.library-body:has(#drop-hint:not([hidden])) .empty {
+  display: none;
 }
 .empty {
   padding: 12px 14px;
@@ -558,6 +579,8 @@ video {
   border-radius: 7px;
   background: var(--panel);
   cursor: grab;
+  user-select: none;
+  touch-action: none;
 }
 .order-card:not(:last-child) {
   margin-right: 12px;

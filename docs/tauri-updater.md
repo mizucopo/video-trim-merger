@@ -70,9 +70,52 @@ Linux x86_64 では `src-tauri/src/appimage.rs` も取り込みます。旧ダ�
 
 起動時の確認はバックグラウンドで一度だけ行います。通信失敗、タイムアウト、更新なし、対象外のときは何も表示しません。作業中は案内を保留します。「更新して再起動」を選んだときだけダウンロードし、作業状態を再確認してから適用します。ダウンロード中に作業が始まった場合や Rust 側が適用を拒んだ場合は、作業終了後にもう一度「更新して再起動」を選んでください。
 
+### 表示と翻訳を調整する
+
+`src/lib/update-dialog.ts` が画面と操作を管理し、専用の `src/lib/update-dialog.css` を読み込みます。通常のボタンには影響しません。配色を合わせるには、アプリの CSS で `#app-update-dialog` に `--update-primary`、`--update-primary-hover`、`--update-primary-ink`、`--update-line`、`--update-surface` などを指定します。
+
+日本語のみなら `startUpdater(isBusy)` のまま使えます。多言語アプリでは以下のように言語と翻訳関数を渡し、作業状態や言語が変わるたびに `refreshUpdater()` を呼びます。進捗と直前のエラーも再表示されます。
+
+```ts
+const refreshUpdater = startUpdater(isBusy, {
+  getLocale,
+  translate: t,
+  formatError: (error) =>
+    typeof error === "string"
+      ? localizeBackendError(error)
+      : t("アップデートを適用できませんでした。"),
+});
+```
+
+`translate` には日本語の原文が渡されます。macOS の注意文では訳文の `{appName}` にアプリ名が入ります。既定は Copier の `tauri_product_name` です。`appName` で上書きでき、起動許可の案内が必要な場合だけ `macosLaunchApproval` を有効にできます。省略時は macOS で表示します。
+
+### アプリ独自のコマンドから同じ画面を使う
+
+アプリが更新候補を管理している場合は、表示対象の版が決まった時点で `src/lib/update-dialog.ts` の `createUpdateDialog` を一度呼びます。既存の更新確認と `startUpdater` を二重に起動しないでください。例えば、配布ページを開く機能があるアプリでは次のように渡します。
+
+```ts
+const refreshUpdater = createUpdateDialog({
+  currentVersion,
+  version,
+  isBusy,
+  macosLaunchApproval: false,
+  primaryLabel: "リリースページを開く",
+  async onPrimary() {
+    await openReleasePage(version);
+    return "dismiss";
+  },
+  onSkip: () => saveSkippedVersion(version),
+  onDismiss: releaseOffer,
+});
+```
+
+- 表示設定と戻り値の使い方は `startUpdater` と同じです。直接呼び出す場合の `appName` の既定は画面タイトルです。`onDismiss` は「あとで」、Esc、×、スキップ成功、主操作の `"dismiss"` で一度だけ実行します。作業中の一時的な非表示では候補を保持します。
+- `onPrimary({ progress, interrupted })` では `progress("…")` で経過を伝えます。準備中に作業が始まった場合は `interrupted()` が真になります。適用前に確認し、作業が始まっていたら適用せずに戻って再操作を待ちます。適用の排他制御と署名検証は引き続きアプリ側で行います。
+- 戻り値なしで操作を再開し、例外時はエラーを表示します。`"dismiss"` は画面を閉じ、`"closeOnly"` は手動再起動の案内などを残して閉じる操作だけを許可します。`"restarting"` は再起動まで全操作を無効にします。
+
 ## スキップ設定を引き継ぐ
 
-現在の版より新しい安定版だけが候補です。「このバージョンはスキップ」を選ぶと、表示中の版を `app_local_data_dir()/skipped-update-version` に保存します。再起動後もその版だけを除外し、次の新版は案内します。「あとで」・Esc・「閉じる」では設定を変更しません。保存に失敗すると画面にエラーを表示し、再試行できます。
+現在の版より新しい安定版だけが候補です。「このバージョンはスキップ」を選ぶと、表示中の版を `app_local_data_dir()/skipped-update-version` に保存します。再起動後もその版だけを除外し、次の新版は案内します。初期フォーカスは「あとで」です。「あとで」・Esc・右上の × では設定を変更しません。保存や更新の処理中は閉じる操作も無効です。保存に失敗すると画面にエラーを表示し、再試行できます。
 
 - Voice Live Comment と同じ形式のファイルはそのまま読みます。既存のアプリ識別子を維持し、別アプリには別の識別子と WebView のデータ領域を使ってください。
 - 旧共通ダイアログの `localStorage` にある `tauri-updater.skipped-version` は、ファイルを読み取れない場合の予備として同じ WebView から参照します。次に明示的にスキップするとファイルに保存し、以後はそちらを優先します。移行のための初期化や旧キーの削除は不要です。
