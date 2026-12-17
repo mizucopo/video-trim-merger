@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -822,6 +823,75 @@ fn clip(root: &Path, path: PathBuf, id: usize) -> Result<(Clip, Option<NaiveDate
     Ok((clip, capture.map(|capture| capture.order)))
 }
 
+fn video_candidate(path: &Path) -> bool {
+    !path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("._"))
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                VIDEO_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+            })
+}
+
+pub(crate) fn dropped_clips(
+    root: &Path,
+    existing: &[Clip],
+    first_id: usize,
+    paths: impl Iterator<Item = PathBuf>,
+) -> Vec<Clip> {
+    let mut seen: HashSet<_> = existing
+        .iter()
+        .map(|clip| clip.identity.file_key())
+        .collect();
+    let mut labels: HashSet<_> = existing
+        .iter()
+        .map(|clip| clip.relative_path.clone())
+        .collect();
+    let mut added = Vec::new();
+    for path in paths.filter(|path| video_candidate(path)) {
+        // Check the original entry before canonicalizing so links and directories are skipped.
+        let Ok(identity) = FileIdentity::read(&path) else {
+            continue;
+        };
+        if seen.contains(&identity.file_key()) {
+            continue;
+        }
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let external = !path.starts_with(root);
+        let base = if external { parent } else { root };
+        let Ok((mut video, _)) = clip(base, path.clone(), first_id + added.len()) else {
+            continue;
+        };
+        if video.identity != identity {
+            continue;
+        }
+        // The display label is also written to the MP4 edit record. Keep it relative.
+        if external {
+            let folder = parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("ルート");
+            video.relative_path = format!("別フォルダ/{folder}/{}", video.name);
+        }
+        let label = video.relative_path.clone();
+        let mut number = 2;
+        while !labels.insert(video.relative_path.clone()) {
+            video.relative_path = format!("{label} ({number})");
+            number += 1;
+        }
+        seen.insert(identity.file_key());
+        added.push(video);
+    }
+    added
+}
+
 pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> {
     let mut folders = vec![root.to_path_buf()];
     let mut warnings = Vec::new();
@@ -853,15 +923,7 @@ pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> 
                 let name = name.to_string_lossy();
                 if kind.is_dir() && !name.starts_with(STAGING_PREFIX) {
                     folders.push(path.clone());
-                } else if kind.is_file()
-                    && !name.starts_with("._")
-                    && path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| {
-                            VIDEO_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-                        })
-                {
+                } else if kind.is_file() && video_candidate(&path) {
                     clips.push(clip(root, path.clone(), clips.len())?);
                 }
                 Ok(())
@@ -1269,6 +1331,72 @@ mod tests {
         fade.extend([gray(1); 8]);
         fade.extend([gray(23), gray(46), gray(69), gray(92)]);
         assert!(cap_ranges(&fade, 4.0).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn drops_only_new_videos_and_distinguishes_identical_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("library");
+        let first = base.join("one").join("camera");
+        let second = base.join("two").join("camera");
+        let folder = base.join("folder.mp4");
+        for directory in [&root, &first, &second, &folder] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let original = root.join("clip.MP4");
+        run(ffmpeg()
+            .unwrap()
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=160x90:duration=1",
+                "-c:v",
+                "libx264",
+            ])
+            .arg(&original))
+        .unwrap();
+        let a = first.join("clip.MP4");
+        let b = second.join("clip.MP4");
+        let unsupported = first.join("clip.txt");
+        for copy in [&a, &b, &unsupported, &folder.join("nested.mp4")] {
+            fs::copy(&original, copy).unwrap();
+        }
+        let alias = first.join("alias.mp4");
+        fs::hard_link(&original, &alias).unwrap();
+        let broken = first.join("broken.mp4");
+        fs::write(&broken, b"not a video").unwrap();
+        let (existing, _) = discover(&root).unwrap();
+        assert_eq!(existing.len(), 1);
+        let paths = [
+            original,
+            alias,
+            a.clone(),
+            unsupported,
+            folder,
+            broken,
+            a.clone(),
+            b.clone(),
+        ];
+        let added = dropped_clips(&root, &existing, 4, paths.into_iter());
+        assert_eq!(added.len(), 2);
+        assert_eq!((added[0].id, added[1].id), (4, 5));
+        assert_eq!(added[0].path, a);
+        assert_eq!(added[1].path, b);
+        assert_ne!(added[0].relative_path, added[1].relative_path);
+        for video in &added {
+            assert!(
+                video
+                    .relative_path
+                    .starts_with("別フォルダ/camera/clip.MP4")
+            );
+            video.verify().unwrap();
+        }
+        assert!(dropped_clips(&root, &added, 6, [a, b].into_iter()).is_empty());
     }
 
     #[test]
