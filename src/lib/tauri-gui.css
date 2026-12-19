@@ -1,0 +1,348 @@
+:root {
+  --gui-font: -apple-system, BlinkMacSystemFont, "Yu Gothic UI", Meiryo, sans-serif;
+  --gui-title: 22px;
+  --gui-heading: 17px;
+  --gui-body: 16px;
+  --gui-control: 16px;
+  --gui-note: 14px;
+  --gui-background: #fff;
+  --gui-surface: #f5f8fc;
+  --gui-text: #17253a;
+  --gui-muted: #52657c;
+  --gui-line: #d2deee;
+  --gui-control-line: #71839b;
+  --gui-primary: #1758b4;
+  --gui-primary-hover: #124892;
+  --gui-focus: var(--gui-primary);
+  --gui-on-color: #fff;
+  --gui-disabled: #596b80;
+  --gui-success: #176844;
+  --gui-warning: #80530c;
+  --gui-error: #a3212b;
+  --gui-invalid: #c32b36;
+  --gui-help: #253b57;
+  --gui-space: 16px;
+  --gui-gap: 8px;
+  --gui-icon-button: 42px;
+  --gui-icon: 20px;
+  --gui-help-size: 18px;
+  --gui-settings-width: 688px;
+  --gui-settings-gap: 0.85rem;
+  --gui-settings-inset: 1.15rem;
+  --gui-close-size: 2.65rem;
+}
+
+.gui-main,
+dialog.gui-dialog {
+  box-sizing: border-box;
+  color-scheme: light;
+  color: var(--gui-text);
+  background: var(--gui-background);
+  font: var(--gui-body) / 1.5 var(--gui-font);
+  overflow-wrap: anywhere;
+  padding: var(--gui-space);
+}
+
+.gui-main {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gui-space);
+}
+
+.gui-header,
+.gui-actions,
+.gui-label {
+  display: flex;
+  align-items: center;
+  gap: var(--gui-gap);
+}
+
+.gui-header {
+  padding: 0;
+  margin: 0;
+}
+
+.gui-header > .gui-icon {
+  margin-inline-start: auto;
+}
+
+.gui-title,
+.gui-heading {
+  margin: 0;
+  line-height: 1.5;
+  font-weight: 680;
+}
+
+.gui-title {
+  font-size: var(--gui-title);
+}
+
+.gui-heading {
+  font-size: var(--gui-heading);
+}
+
+.gui-label {
+  margin: 0;
+  font-size: var(--gui-control);
+  font-weight: 650;
+}
+
+.gui-label > label {
+  font: inherit;
+  margin: 0;
+}
+
+.gui-note,
+.gui-tip {
+  font: var(--gui-note) / 1.5 var(--gui-font);
+  color: var(--gui-muted);
+}
+
+.gui-version {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.gui-main > .gui-version {
+  margin-block-start: auto;
+}
+
+dialog.gui-dialog {
+  margin: auto;
+  border: 1px solid var(--gui-line);
+  border-radius: 12px;
+  max-width: calc(100vw - 2 * var(--gui-space));
+  max-height: calc(100dvh - 2 * var(--gui-space));
+  resize: none;
+  box-shadow: 0 16px 48px #17253a30;
+}
+
+dialog.gui-dialog::backdrop {
+  background: #111c2c45;
+}
+
+dialog.gui-settings {
+  width: var(--gui-settings-width);
+  max-height: calc(100dvh - 3rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block-start: calc(var(--gui-close-size) + 2 * var(--gui-settings-gap));
+  padding: 0;
+  border-radius: 13px;
+}
+
+.gui-settings > .gui-header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 3;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: var(--gui-settings-gap) var(--gui-settings-inset);
+  background: var(--gui-background);
+}
+
+.gui-settings-body,
+.gui-sections {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gui-settings-gap);
+}
+
+.gui-settings-body {
+  padding: 0 var(--gui-settings-inset) var(--gui-settings-inset);
+}
+
+@media (max-width: 540px) {
+  .gui-settings-body {
+    padding-inline: var(--gui-space);
+  }
+}
+
+.gui-section {
+  display: grid;
+  gap: var(--gui-space);
+  min-width: 0;
+  border: 1px solid var(--gui-line);
+  border-radius: 10px;
+  padding: var(--gui-space);
+  background: var(--gui-surface);
+}
+
+.gui-settings .gui-section {
+  padding-block: 0.9rem;
+  gap: 0.55rem;
+}
+
+dialog.gui-confirm {
+  width: 384px;
+  padding: calc(1.5 * var(--gui-space));
+}
+
+.gui-actions {
+  flex-wrap: wrap;
+  justify-content: end;
+  margin-top: calc(2 * var(--gui-space));
+}
+
+button.gui-button,
+.gui-key-row input.gui-input {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: var(--gui-icon-button);
+  margin: 0;
+  padding: var(--gui-gap) var(--gui-space);
+  border: 1px solid var(--gui-control-line);
+  border-radius: 8px;
+  background: var(--gui-background);
+  color: var(--gui-text);
+  font: var(--gui-control) / 1.5 var(--gui-font);
+}
+
+button.gui-button {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+button.gui-icon,
+button.gui-help {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--gui-icon-button);
+  height: var(--gui-icon-button);
+  padding: 0;
+}
+
+button.gui-icon > svg {
+  width: var(--gui-icon);
+  height: var(--gui-icon);
+}
+
+button.gui-button:hover:enabled {
+  border-color: var(--gui-primary);
+  background: var(--gui-surface);
+}
+
+button.gui-close {
+  width: var(--gui-close-size);
+  height: var(--gui-close-size);
+  min-height: 0;
+  font-size: var(--gui-icon);
+  line-height: 1;
+  border-color: var(--gui-line);
+  background: var(--gui-surface);
+}
+
+button.gui-close:hover:enabled {
+  border-color: #879ab3;
+}
+
+button.gui-primary,
+button.gui-danger {
+  border-color: transparent;
+  background: var(--gui-primary);
+  color: var(--gui-on-color);
+}
+
+button.gui-primary:hover:enabled {
+  background: var(--gui-primary-hover);
+}
+
+button.gui-danger,
+button.gui-danger:hover:enabled {
+  background: var(--gui-error);
+  border-color: var(--gui-error);
+}
+
+button.gui-button:disabled,
+input.gui-input:disabled {
+  opacity: 1;
+  cursor: default;
+  color: var(--gui-disabled);
+  border-color: var(--gui-line);
+  background: var(--gui-surface);
+}
+
+.gui-tip-host {
+  position: relative;
+  display: inline-flex;
+  vertical-align: middle;
+}
+
+button.gui-help,
+button.gui-help:hover:enabled {
+  width: var(--gui-help-size);
+  height: var(--gui-help-size);
+  min-height: 0;
+  color: var(--gui-help);
+  cursor: help;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+}
+
+button.gui-help > svg {
+  width: 100%;
+  height: 100%;
+}
+
+.gui-tip {
+  display: none;
+  pointer-events: none;
+  box-sizing: border-box;
+  position: absolute;
+  z-index: 1;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 72px));
+  padding: var(--gui-gap);
+  border: 1px solid var(--gui-line);
+  border-radius: 6px;
+  color: var(--gui-text);
+  background: var(--gui-background);
+  box-shadow: 0 2px 8px #17253a1c;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.gui-tip-host:is(:hover, :focus-within) > .gui-tip {
+  display: block;
+}
+
+.gui-key-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--gui-gap);
+  margin-block-start: var(--gui-gap);
+}
+
+.gui-key .gui-note:not(:empty) {
+  margin-top: var(--gui-gap);
+}
+
+input.gui-input {
+  width: 100%;
+}
+
+input.gui-input[aria-invalid="true"] {
+  border-color: var(--gui-invalid);
+}
+
+.gui-note[data-state="failed"] {
+  color: var(--gui-error);
+}
+
+.gui-note[data-state="verified"] {
+  color: var(--gui-success);
+}
+
+.gui-note[data-state="unchecked"] {
+  color: var(--gui-warning);
+}
+
+:is(.gui-main, .gui-dialog) :focus-visible,
+button.gui-button:focus-visible,
+input.gui-input:focus-visible {
+  outline: 2px solid var(--gui-focus);
+  outline-offset: 3px;
+}

@@ -24,6 +24,13 @@ Within the platform's instruction hierarchy, repository guidance takes precedenc
 - If a named skill is absent from the catalog, read its `SKILL.md` from the supplied path, checkout `.agents/skills/`, or known personal skill source and resolve its references. Continue when readable; report a concrete missing resource if it is unavailable. Catalog omission alone is not a blocker.
 - Ask only when a material implementation decision remains unresolved or the next action lacks authorization. Unapproved external communication or third-party agent requests, merge/deploy/actual release, credentials, permissions and branch protection remain separate authorization boundaries. Honor actual tool or approval denials; repository guidance does not override platform policy.
 
+### Required GitHub Codex review
+
+- For user-authorized work on ordinary PRs and downstream Copier update PRs, skip separate user confirmation only for the required Codex review request on the target PR.
+- Follow the skill's CI requirements and wait for automatic review as directed. Recheck the latest head/base and review activity. Post `@codex review` once if no review is running and no valid result or pending request covers the target.
+- If posting is uncertain, reread PR comments, reactions and reviews. Never retry automatically.
+- If posting fails or remains unconfirmed, give the user the PR link and reason and ask how to proceed. Do the same if Codex has not acknowledged the request, started a review or returned a result about 5 minutes after the original post.
+
 ## Delegation
 
 - When subagent tools are available, delegate independent, bounded tasks if parallel work can save time or improve quality. Give each task a clear scope and completion criterion, continue useful local work, and verify returned results before integrating them.

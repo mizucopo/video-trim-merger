@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>音声変換の見本</title>
+    <script type="module" src="./tauri-gui.ts"></script>
+    <style>
+      body {
+        margin: 0;
+      }
+
+      .file {
+        display: flex;
+        align-items: center;
+        gap: var(--gui-space);
+      }
+
+      .wave {
+        flex: none;
+        width: 48px;
+        height: 48px;
+        border: 1px solid var(--gui-line);
+        border-radius: 10px;
+        color: var(--gui-primary);
+        background: var(--gui-background);
+      }
+
+      progress {
+        width: 100%;
+        accent-color: var(--gui-primary);
+      }
+
+      .task {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--gui-gap);
+      }
+
+      label.preference {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+      }
+
+      .preference input {
+        width: 20px;
+        height: 20px;
+        margin: 0;
+        accent-color: var(--gui-primary);
+      }
+
+      #error {
+        color: var(--gui-error);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="gui-main">
+      <header class="gui-header">
+        <h1 class="gui-title">音声変換の見本</h1>
+      </header>
+      <section class="gui-section">
+        <div class="file">
+          <svg class="wave" viewBox="0 0 48 48" aria-hidden="true">
+            <path
+              d="M12 22v4m6-10v16m6-22v28m6-20v12m6-9v6"
+              fill="none"
+              stroke="currentColor"
+              stroke-linecap="round"
+              stroke-width="3"
+            />
+          </svg>
+          <div>
+            <h2 class="gui-heading">インタビュー.wav</h2>
+            <div class="gui-note">WAV → MP3</div>
+          </div>
+        </div>
+        <progress aria-label="変換の進捗" value="0" max="100"></progress>
+        <div class="task">
+          <div><span role="status" id="state">待機中</span> <span id="percent"></span></div>
+          <button type="button" class="gui-button gui-primary" id="start">変換を開始</button>
+          <button type="button" class="gui-button" id="stop" hidden>中止</button>
+        </div>
+      </section>
+    </main>
+
+    <div class="gui-sections" id="settings">
+      <section class="gui-section">
+        <h2 class="gui-heading">一般</h2>
+        <label class="gui-label preference">
+          進捗をパーセントで表示
+          <input type="checkbox" id="show-percent" />
+        </label>
+        <div id="error" role="alert" hidden></div>
+      </section>
+      <section class="gui-section" id="service">
+        <h2 class="gui-heading">音声変換サービス</h2>
+      </section>
+    </div>
+  </body>
+</html>
