@@ -1,0 +1,108 @@
+import { createApiKeyField, mountGui } from "../lib/tauri-gui.js";
+
+const options = new URLSearchParams(location.search);
+const settings = document.querySelector<HTMLElement>("#settings")!;
+const showPercent = document.querySelector<HTMLInputElement>("#show-percent")!;
+const error = document.querySelector<HTMLElement>("#error")!;
+const start = document.querySelector<HTMLButtonElement>("#start")!;
+const stop = document.querySelector<HTMLButtonElement>("#stop")!;
+const state = document.querySelector<HTMLElement>("#state")!;
+const progress = document.querySelector("progress")!;
+const percent = document.querySelector<HTMLElement>("#percent")!;
+
+const key = createApiKeyField({
+  id: "demo-key",
+  label: "API キー（テスト用）",
+  help: "見本用の demo で成功します。実際のキーは入力しないでください。",
+  async test(value) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    return value === "demo" ? null : "テスト用のキーが一致しません。";
+  },
+});
+document.querySelector("#service")!.append(key.element);
+
+// Extra controls for testing scrolling and keyboard navigation only.
+if (options.has("long-settings")) {
+  for (const [title, ...preferences] of [
+    ["入力ファイル", "サブフォルダーも検索", "重複を除外"],
+    ["音声の調整", "音量を揃える", "前後の無音を削除"],
+    ["タグ", "タイトルを引き継ぐ", "カバー画像を保持"],
+    ["出力先", "元のフォルダー構成を維持", "同名ファイルに連番を付ける"],
+    ["完了通知", "通知音を鳴らす", "出力フォルダーを開く"],
+    ["履歴", "変換履歴を残す", "エラーの詳細を記録"],
+  ] as const) {
+    const section = document.createElement("section");
+    section.className = "gui-section";
+    const heading = document.createElement("h2");
+    heading.className = "gui-heading";
+    heading.textContent = title;
+    section.append(heading);
+    for (const text of preferences) {
+      const label = document.createElement("label");
+      label.className = "gui-label preference";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      label.append(text, checkbox);
+      section.append(label);
+    }
+    settings.append(section);
+  }
+}
+
+settings.remove();
+const gui = mountGui({
+  main: document.querySelector("main")!,
+  header: document.querySelector("header")!,
+  version: "1.2.3",
+  ...(options.has("no-settings") ? {} : { settings }),
+});
+
+function showProgress() {
+  percent.textContent = showPercent.checked ? progress.value + "%" : "";
+}
+
+// Only the non-secret display preference persists. The mock key stays in memory.
+const preference = "tauri-gui-example.show-percent";
+try {
+  showPercent.checked = localStorage.getItem(preference) === "true";
+} catch {
+  error.hidden = false;
+  error.textContent = "ブラウザの保存領域から設定を読み込めませんでした。";
+}
+showProgress();
+showPercent.addEventListener("change", () => {
+  showProgress();
+  try {
+    localStorage.setItem(preference, String(showPercent.checked));
+    error.hidden = true;
+  } catch {
+    error.hidden = false;
+    error.textContent = "ブラウザの保存領域に設定を保存できませんでした。";
+  }
+});
+
+start.addEventListener("click", () => {
+  progress.value = 0;
+  showProgress();
+  state.textContent = "変換中";
+  start.hidden = true;
+  stop.hidden = false;
+  stop.focus();
+
+  const timer = setInterval(() => {
+    progress.value++;
+    showProgress();
+    if (progress.value === progress.max) finish("変換が完了しました");
+  }, 600);
+
+  function finish(message: string) {
+    clearInterval(timer);
+    gui.setStopAction(undefined);
+    state.textContent = message;
+    stop.hidden = true;
+    start.hidden = false;
+    if (!gui.settingsDialog?.open) start.focus();
+  }
+  gui.setStopAction(() => finish("変換を中止しました"));
+});
+stop.addEventListener("click", gui.confirmStop);
