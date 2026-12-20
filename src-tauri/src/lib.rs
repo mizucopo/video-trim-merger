@@ -189,6 +189,7 @@ impl Pending {
                 ExportMethod::full(
                     &self.plan,
                     format!("素材ごとの処理を検証できませんでした。{reason}"),
+                    operation,
                 )?
             };
             // If a partial CPU retry also failed, keep GPU disabled through
@@ -225,13 +226,13 @@ impl ExportMethod {
             Ok(settings) => Ok(Self::Partial(settings)),
             Err(error) => {
                 operation.check_cancelled()?;
-                Self::full(plan, format!("{reason}\n{error}"))
+                Self::full(plan, format!("{reason}\n{error}"), operation)
             }
         }
     }
 
-    fn full(plan: &Plan, reason: String) -> Result<Self, String> {
-        Encode::new(plan, reason.clone())
+    fn full(plan: &Plan, reason: String, operation: &Operation) -> Result<Self, String> {
+        Encode::new(plan, reason.clone(), Some(operation))
             .map(Self::Encode)
             .map_err(|error| format!("{reason}\n{error}"))
     }

@@ -13,6 +13,8 @@ use crate::operation::{Operation, check_cancelled};
 
 mod encoder;
 mod partial;
+mod recovery;
+mod retained_audio;
 pub(crate) use encoder::{GpuMode, RenderError, Target, Video};
 pub(crate) use partial::Partial;
 
@@ -26,13 +28,13 @@ pub(crate) struct Approval {
     pub(crate) changes: Vec<String>,
 }
 
-#[derive(Clone)]
 pub(crate) struct Encode {
     pub(crate) approval: Approval,
     width: u32,
     height: u32,
     fps: (u32, u32),
     audio: bool,
+    recovered: std::collections::HashMap<usize, Result<retained_audio::Suffix, String>>,
 }
 
 fn whole(edit: &Edit, span: Span) -> bool {
@@ -266,7 +268,11 @@ impl Encode {
         }
     }
 
-    pub(crate) fn new(plan: &Plan, reason: String) -> Result<Self, String> {
+    pub(crate) fn new(
+        plan: &Plan,
+        reason: String,
+        operation: Option<&Operation>,
+    ) -> Result<Self, String> {
         let first = &plan
             .adopted_edits()
             .next()
@@ -321,7 +327,27 @@ impl Encode {
         if !assumptions.is_empty() {
             changes.push(format!("色の記録がない項目は BT.709 と素材のピクセル形式の標準レンジとして扱います（{}）。", assumptions.join("、")));
         }
+        let mut recovered = std::collections::HashMap::new();
+        for edit in plan.adopted_edits() {
+            match retained_audio::for_full(edit, operation) {
+                Ok(None) => (),
+                Ok(Some(suffix)) => {
+                    changes.push(suffix.description(edit));
+                    recovered.insert(edit.clip.id, Ok(suffix));
+                }
+                Err(error) => {
+                    check_cancelled(operation)?;
+                    let reason = format!(
+                        "{} の採用区間の元音声を確認できません。後続の音声を失う可能性があるため、全体変換でも書き出しを中止します。{error}",
+                        edit.clip.name
+                    );
+                    changes.push(reason.clone());
+                    recovered.insert(edit.clip.id, Err(reason));
+                }
+            }
+        }
         let settings = Self {
+            recovered,
             approval: Approval {
                 kind: "full",
                 reason,
@@ -490,6 +516,23 @@ pub(crate) fn copy(
                         clip.name
                     )));
                 }
+                if track == 1
+                    && !matches!(
+                        retained_audio::clock(
+                            source,
+                            Span {
+                                start: abs_start,
+                                end: abs_end
+                            }
+                        ),
+                        Ok(None)
+                    )
+                {
+                    return Err(RenderError::Invalid(format!(
+                        "{} の採用区間で音声の連続性を確認できません。",
+                        clip.name
+                    )));
+                }
                 if track == 1 && span.start == 0.0 {
                     for packet in source
                         .iter()
@@ -636,6 +679,9 @@ pub(crate) fn encode(
     mut progress: impl FnMut(Progress),
 ) -> Result<Rendered, RenderError> {
     check_cancelled(operation)?;
+    if let Some(error) = settings.recovered.values().find_map(|s| s.as_ref().err()) {
+        return Err(RenderError::Stop(error.clone()));
+    }
     let timeline = settings.encode_timeline(plan)?;
     let mut list = String::from("ffconcat version 1.0\n");
     let mut index = 0;
@@ -818,8 +864,17 @@ fn encode_part(
         encoding.upload(),
     );
     let mut filter = video;
+    let suffix = settings
+        .recovered
+        .get(&clip.id)
+        .and_then(|s| s.as_ref().ok())
+        .filter(|s| span.end > s.gap().start);
     if settings.audio {
-        if let Some(index) = clip.audio_index() {
+        if let Some(suffix) = suffix {
+            let layout = clip.audio().unwrap()["channel_layout"].as_str().unwrap();
+            let audio = suffix.filter(span, clip.audio_index().unwrap(), layout, 0.0);
+            filter.push_str(&format!(";{audio},aformat=channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples}[a]"));
+        } else if let Some(index) = clip.audio_index() {
             filter.push_str(&format!(
                 ";[0:{index}]atrim=start={abs_start:.6}:end={abs_end:.6},asetpts=PTS-({abs_start:.6})/TB,aresample={SAMPLE_RATE}:async=1:first_pts=0,aformat=channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples}[a]"
             ));
@@ -841,6 +896,9 @@ fn encode_part(
         ]);
     }
     media::input_options(&mut command).arg("-i").arg(&clip.path);
+    if let Some(suffix) = suffix {
+        suffix.input(&mut command);
+    }
     command.args(["-filter_complex", &filter, "-map", "[v]"]);
     if settings.audio {
         command.args(["-map", "[a]", "-c:a", "pcm_s16le"]);
@@ -997,6 +1055,7 @@ struct Packet {
     pts: f64,
     length: f64,
     hash: String,
+    location: Option<(u64, usize)>,
     key: bool,
     discard: bool,
     skip_samples: u32,
@@ -1037,8 +1096,11 @@ fn packet_tracks(
     command.args([
         "-show_packets",
         "-show_entries",
-        "packet=stream_index,pts_time,dts_time,duration_time,flags,data_hash:stream=index,codec_name,sample_rate,start_time,duration",
+        "packet=stream_index,pts_time,dts_time,duration_time,flags,pos,size,data_hash:stream=index,codec_name,sample_rate,start_time,duration",
     ]);
+    if let [Some(index)] = indexes {
+        command.args(["-select_streams", &index.to_string()]);
+    }
     if hash {
         command.args(["-show_data_hash", "sha256"]);
     }
@@ -1105,12 +1167,15 @@ fn parse_packets(
         let (mut pts, mut dts, mut length) = (None, None, None);
         let (mut hash, mut flags, mut skip_samples) = ("", "", 0);
         let mut discard_padding = 0;
+        let (mut pos, mut size) = (None, None);
         for (name, value) in line.split('|').filter_map(|field| field.split_once('=')) {
             match name {
                 "stream_index" => index = value.parse::<usize>().ok(),
                 "pts_time" => pts = value.parse::<f64>().ok(),
                 "dts_time" => dts = value.parse::<f64>().ok(),
                 "duration_time" => length = value.parse::<f64>().ok(),
+                "pos" => pos = value.parse().ok(),
+                "size" => size = value.parse().ok(),
                 "data_hash" => hash = value,
                 "flags" => flags = value,
                 "side_datum/skip_samples:skip_samples" | "skip_samples" => {
@@ -1143,6 +1208,7 @@ fn parse_packets(
             pts,
             length,
             hash: hash.to_string(),
+            location: pos.zip(size),
             key: flags.contains('K'),
             discard: flags.contains('D'),
             skip_samples,
@@ -1616,7 +1682,7 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
-        assert!(Encode::new(&plan, "変換テスト".into()).is_err());
+        assert!(Encode::new(&plan, "変換テスト".into(), None).is_err());
         let stage = tempfile::tempdir().unwrap();
         let result = copy(&plan, stage.path(), None, |_| {}).unwrap();
         let probe = media::probe(&result.path).unwrap();
@@ -1652,7 +1718,7 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
-        let settings = Encode::new(&plan, "変換テスト".into()).unwrap();
+        let settings = Encode::new(&plan, "変換テスト".into(), None).unwrap();
         let stage = tempfile::tempdir().unwrap();
         let output = encode(&plan, stage.path(), &settings, &Video::Cpu, None, |_| {}).unwrap();
         let pixels = media::run(output_command().unwrap().arg("-i").arg(output.path).args([
@@ -1701,7 +1767,7 @@ mod tests {
         ])).unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(needs_encoding(&plan).is_some());
-        let settings = Encode::new(&plan, needs_encoding(&plan).unwrap()).unwrap();
+        let settings = Encode::new(&plan, needs_encoding(&plan).unwrap(), None).unwrap();
         let operation = Operation::default();
         let cancelled_stage = tempfile::tempdir().unwrap();
         let cancelled = encode(

@@ -1481,7 +1481,8 @@ mod tests {
         assert!(source.warnings.is_empty());
 
         // The cut is between keyframes, so exercise the approved re-encode path.
-        let method = crate::ExportMethod::full(&plan, "正確な切断".into()).unwrap();
+        let method =
+            crate::ExportMethod::full(&plan, "正確な切断".into(), &Operation::default()).unwrap();
         let stage = tempfile::tempdir_in(&other).unwrap();
         let rendered = method
             .render(

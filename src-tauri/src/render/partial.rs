@@ -1,5 +1,7 @@
+use super::retained_audio::Suffix;
 use super::*;
-use crate::merge_audio::{padding_filter, tail_padding};
+use crate::merge_audio::padding_filter;
+mod hevc;
 use std::ops::Range;
 
 const COLOR_FIELDS: &[&str] = &[
@@ -15,6 +17,8 @@ pub(crate) struct Partial {
     video: Value,
     audio: Vec<AudioTarget>,
     parts: Vec<Part>,
+    inputs: Vec<Input>,
+    hevc: Vec<hevc::Section>,
 }
 
 struct AudioTarget {
@@ -59,7 +63,13 @@ impl AudioTarget {
     }
 }
 
+struct Input {
+    packets: Vec<Vec<Packet>>,
+    suffix: Option<Suffix>,
+}
+
 struct Source<'a> {
+    input: Input,
     edit: &'a Edit,
     audio: Vec<&'a Value>,
     ranges: Vec<Vec<Option<Range<usize>>>>,
@@ -91,12 +101,23 @@ impl Partial {
             .collect::<Result<Vec<_>, _>>()?;
         let first = sources.first().ok_or("採用する区間がありません。")?;
         check_layout(&sources, first)?;
-        let video = choose_video(&sources)?;
+        let mut hevc = Vec::new();
+        let video = if sources.len() == 1
+            && first.edit.clip.video()["codec_name"] == "hevc"
+            && first.ranges.iter().any(|r| r[0].is_none())
+        {
+            hevc = hevc::sections(first.edit, &first.input.packets[0])?;
+            first.edit.clip.video()
+        } else {
+            choose_video(&sources)?
+        };
         let audio = (0..first.audio.len())
             .map(|track| match choose_audio(&sources, track) {
                 Some(stream) => AudioTarget {
                     stream: stream.clone(),
-                    reuse_config: true,
+                    reuse_config: sources.iter().any(|s| {
+                        (0..s.edit.kept.len()).any(|i| s.audio_copy(stream, track, i).is_some())
+                    }),
                 },
                 None => AudioTarget::normalized(first.audio[track]),
             })
@@ -104,7 +125,11 @@ impl Partial {
 
         let mut parts = Vec::new();
         let mut changes = Vec::new();
-        let mut copies = false;
+        let mut copies = hevc.iter().any(hevc::Section::copies);
+        if !hevc.is_empty() {
+            changes.extend(hevc.iter().filter_map(hevc::Section::change));
+            changes.push("HEVC の再生設定をキーフレームに付加し、hev1 で保存します。".into());
+        }
         for (source, input) in sources.iter().enumerate() {
             let clip = &input.edit.clip;
             let mut video_count = 0;
@@ -149,7 +174,10 @@ impl Partial {
                     audio: audio_tracks,
                 });
             }
-            if video_count > 0 {
+            if let Some(suffix) = &input.input.suffix {
+                changes.push(suffix.description(input.edit));
+            }
+            if video_count > 0 && hevc.is_empty() {
                 changes.push(format!(
                     "{} の映像（{}区間）を H.264・{} × {}・{} fps に変換します。",
                     clip.relative_path,
@@ -202,6 +230,8 @@ impl Partial {
             video: video.clone(),
             audio,
             parts,
+            hevc,
+            inputs: sources.into_iter().map(|s| s.input).collect(),
         })
     }
 }
@@ -223,26 +253,24 @@ impl<'a> Source<'a> {
             }
             audio.push(stream);
         }
-        let packets = packet_tracks(&clip.path, &source_indexes(clip), false, operation);
+        let packets = packet_tracks(&clip.path, &source_indexes(clip), true, operation);
         check_cancelled(operation)?;
         let packets = packets.map_err(|reason| {
             format!("{} の時刻を確認できません。{}", clip.name, reason.message())
         })?;
         let start = clip.video_start();
-        let tails = packets[1..]
-            .iter()
-            .enumerate()
-            .map(|(track, packets)| {
-                tail_padding(
-                    start,
-                    start + clip.duration,
-                    packets
-                        .iter()
-                        .map(|packet| (packet.pts, packet.length, packet.discard)),
-                )
-                .map_err(|reason| format!("{} の音声トラック {}。{reason}", clip.name, track + 1))
-            })
-            .collect::<Result<_, _>>()?;
+        let mut suffix = None;
+        let mut tails = Vec::new();
+        for (track, stream) in audio.iter().enumerate() {
+            let (gap, recovered) =
+                retained_audio::inspect(edit, stream, &packets[track + 1], operation).map_err(
+                    |reason| format!("{} の音声トラック {}。{reason}", clip.name, track + 1),
+                )?;
+            tails.push(gap);
+            if recovered.is_some() {
+                suffix = recovered;
+            }
+        }
         let ranges = edit
             .kept
             .iter()
@@ -264,6 +292,7 @@ impl<'a> Source<'a> {
             audio,
             ranges,
             tails,
+            input: Input { packets, suffix },
         })
     }
 
@@ -284,7 +313,7 @@ impl<'a> Source<'a> {
 
 fn copy_range(packets: &[Packet], span: Span, video: bool) -> Option<Range<usize>> {
     let inside = |packet: &Packet| {
-        !packet.discard && packet.pts >= span.start - TICK && packet.pts < span.end - TICK
+        !packet.discard && packet.pts >= span.start - TICK && packet.pts < span.end - 0.000_001
     };
     let mut first = packets.iter().position(inside)?;
     let last = packets.iter().rposition(inside)?;
@@ -445,6 +474,12 @@ fn can_encode_video(target: &Value, clip: &Clip, span: Span) -> bool {
 }
 
 impl Partial {
+    // A short AAC packet in the middle of an MP4 is not a sample-accurate
+    // trim: players can decode its padding. Encode converted spans together.
+    fn continuous(&self, track: usize) -> bool {
+        self.parts.len() > 1 && !self.audio[track].reuse_config
+    }
+
     pub(crate) fn target(&self) -> Option<Target<'_>> {
         self.parts
             .iter()
@@ -473,18 +508,18 @@ impl Partial {
         let mut cursor = 0.0;
         let mut offset = 0.0_f64;
         let edits = plan.adopted_edits().collect::<Vec<_>>();
-        let mut source_packets = Vec::new();
-        let mut previous_source = None;
+        let mut seek_points = Vec::new();
         let mut staged_audio_format = Vec::new();
         let indexes = (0..expected.len()).map(Some).collect::<Vec<_>>();
         for (index, part) in self.parts.iter().enumerate() {
             check_cancelled(operation)?;
             let clip = &edits[part.source].clip;
-            if previous_source != Some(part.source) {
-                let tracks = source_indexes(clip);
-                source_packets = packet_tracks(&clip.path, &tracks, true, operation)
-                    .map_err(RenderError::independent_of_encoder)?;
-                previous_source = Some(part.source);
+            let source_packets = &self.inputs[part.source].packets;
+            if index > 0 {
+                seek_points.push(cursor);
+            }
+            if let Some(join) = self.hevc.get(index).and_then(hevc::Section::join) {
+                seek_points.push(cursor + join);
             }
             let duration = part.span.length();
             let name = format!("part-{index}.mp4");
@@ -494,7 +529,7 @@ impl Partial {
                 Track::Copy(_) => error.independent_of_encoder(),
                 Track::Encode { .. } => error,
             };
-            self.stage(clip, part, &path, video, operation, |elapsed| {
+            self.stage(clip, index, &path, video, operation, |elapsed| {
                 let update = if self.approval.is_some() {
                     Progress::Encode {
                         processed: Some(cursor + elapsed.min(duration)),
@@ -512,7 +547,7 @@ impl Partial {
             let probe = media::probe_with_operation(&path, operation)
                 .map_err(RenderError::verification)
                 .map_err(part_error)?;
-            self.check_streams(&probe).map_err(part_error)?;
+            self.check_streams(&probe, true).map_err(part_error)?;
             if index == 0 {
                 staged_audio_format = probe.streams[1..].to_vec();
             } else {
@@ -543,7 +578,13 @@ impl Partial {
                         RenderError::Incompatible(reason)
                     });
                 }
-                if let Track::Copy(range) = action {
+                if track == 0
+                    && let Some(section) = self.hevc.get(index)
+                {
+                    section
+                        .verify(&path, &source_packets[0], actual, operation)
+                        .map_err(RenderError::Incompatible)?;
+                } else if let Track::Copy(range) = action {
                     let original = source_packets[track]
                         .get(range.clone())
                         .ok_or("コピー元の採用パケットを確認できません。")?;
@@ -603,6 +644,25 @@ impl Partial {
             |command| {
                 command.args(["-c", "copy"]);
                 self.mux_options(command);
+                for (track, target) in self.audio.iter().enumerate() {
+                    if self.continuous(track) {
+                        let bitrate = if target.stream["channel_layout"] == "mono" {
+                            "128k"
+                        } else {
+                            "192k"
+                        };
+                        command.args([
+                            &format!("-c:a:{track}"),
+                            "aac",
+                            &format!("-b:a:{track}"),
+                            bitrate,
+                        ]);
+                    }
+                    command.args([
+                        &format!("-metadata:s:a:{track}"),
+                        &format!("language={}", language(&target.stream)),
+                    ]);
+                }
                 if offset < 0.0 {
                     command.args(["-output_ts_offset", &format!("{offset:.6}")]);
                 }
@@ -626,6 +686,24 @@ impl Partial {
         let actual = packet_tracks(&path, &indexes, true, operation)?;
         for (track, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
             check_cancelled(operation)?;
+            if track > 0 && self.continuous(track - 1) {
+                let span = Span {
+                    start: 0.0,
+                    end: cursor,
+                };
+                let (rate, _) = aac_settings(&self.audio[track - 1].stream).unwrap();
+                if copy_range(actual, span, false) != Some(0..actual.len())
+                    || actual
+                        .iter()
+                        .take(actual.len().saturating_sub(1))
+                        .any(|p| (p.length * f64::from(rate)).round() != 1024.)
+                {
+                    return Err(RenderError::Incompatible(
+                        "連結後の AAC の時刻とサンプル数が一致しません。".into(),
+                    ));
+                }
+                continue;
+            }
             verify_packets(expected, actual, 0.0).map_err(|reason| {
                 if track == 0 {
                     RenderError::Invalid(reason)
@@ -635,16 +713,26 @@ impl Partial {
             })?;
         }
         let output = verify_output(&path, cursor, self.audio.len(), TICK, &record, operation)?;
-        self.check_streams(&output)?;
-        verify_audio_formats(&staged_audio_format, &output.streams[1..])
-            .map_err(RenderError::Incompatible)?;
+        self.check_streams(&output, false)?;
+        for (track, stream) in staged_audio_format.iter().enumerate() {
+            if !self.continuous(track)
+                && !equal_stream(stream, &output.streams[track + 1], AUDIO_FIELDS)
+            {
+                return Err(RenderError::Incompatible(
+                    "連結後の音声設定が素材と一致しません。".into(),
+                ));
+            }
+        }
         let protected = &edits[0].clip.protected_features();
         if output.has_spatial_boxes || output.protected_features(&output.streams[0]) != *protected {
             return Err(RenderError::Invalid(
                 "HDR・360度・立体映像の情報が書き出し結果と一致しません。".into(),
             ));
         }
-        for entry in entries.iter().skip(1) {
+        if let Some(last) = actual[0].iter().max_by(|a, b| a.pts.total_cmp(&b.pts)) {
+            seek_points.push(last.pts);
+        }
+        for point in seek_points {
             check_cancelled(operation)?;
             let mut seek = media::ffmpeg()?;
             media::input_options(seek.args([
@@ -655,7 +743,7 @@ impl Partial {
                 "-abort_on",
                 "empty_output",
             ]));
-            seek.args(["-ss", &format!("{:.6}", entry.output_range.start), "-i"])
+            seek.args(["-ss", &format!("{point:.6}"), "-i"])
                 .arg(&path)
                 .args(["-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"]);
             let result = media::run_with_operation(&mut seek, operation);
@@ -670,45 +758,113 @@ impl Partial {
     fn stage(
         &self,
         clip: &Clip,
-        part: &Part,
+        index: usize,
         path: &Path,
         video: &Video,
         operation: Option<&Operation>,
         progress: impl FnMut(f64),
     ) -> Result<(), RenderError> {
+        let part = &self.parts[index];
         let mut command = output_command()?;
+        let stitched = self.hevc.get(index);
         let encoder = matches!(part.video, Track::Encode { .. }).then_some(video);
         if let Some(encoder) = encoder {
             encoder.device(&mut command);
         }
         let start = clip.video_start() + part.span.start;
         let duration = part.span.length();
-        command.args(["-copyts", "-itsoffset", &format!("{:.6}", -start)]);
-        media::input_options(&mut command).arg("-i").arg(&clip.path);
-        for index in source_indexes(clip).into_iter().flatten() {
-            command.args(["-map", &format!("0:{index}")]);
+        let suffix = self.inputs[part.source]
+            .suffix
+            .as_ref()
+            .filter(|s| part.span.end > s.gap().start);
+        let mut video_input = 0;
+        command.arg("-copyts");
+        if stitched.is_none() || !part.audio.is_empty() {
+            command.args(["-itsoffset", &format!("{:.6}", -start)]);
+            if stitched.is_some()
+                && start > 3.0
+                && part.audio.iter().all(|t| matches!(t, Track::Encode { .. }))
+            {
+                command.args(["-noaccurate_seek", "-ss", &format!("{:.6}", start - 2.0)]);
+            }
+            media::input_options(&mut command).arg("-i").arg(&clip.path);
+            video_input += 1;
+        }
+        if let Some(suffix) = suffix {
+            suffix.input(&mut command);
+            video_input += 1;
+        }
+        let _pieces;
+        if let Some(section) = stitched {
+            _pieces = tempfile::tempdir_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            let list = section.stage(clip, _pieces.path(), operation)?;
+            concat_input(&mut command, &list, true);
+            command.args(["-map", &format!("{video_input}:v:0")]);
+        } else {
+            command.args(["-map", &format!("0:{}", clip.video_index())]);
+        }
+        for track in source_indexes(clip).into_iter().skip(1).flatten() {
+            if let Some(suffix) = suffix {
+                let (_, layout) = aac_settings(&self.audio[0].stream)
+                    .ok_or("AAC の出力設定を確認できません。")?;
+                let filter = suffix.filter(part.span, track, layout, part.span.start);
+                command.args([
+                    "-filter_complex",
+                    &format!("{filter}[recovered]"),
+                    "-map",
+                    "[recovered]",
+                ]);
+            } else {
+                command.args(["-map", &format!("0:{track}")]);
+            }
         }
         command.args(["-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1"]);
-        match &part.video {
-            Track::Copy(range) => copy_filter(&mut command, "v", range),
-            Track::Encode { .. } => self.encode_video(&mut command, clip, duration, video)?,
+        if stitched.is_none() {
+            match &part.video {
+                Track::Copy(range) => copy_filter(&mut command, "v", range),
+                Track::Encode { .. } => self.encode_video(&mut command, clip, duration, video)?,
+            }
         }
         for (track, action) in part.audio.iter().enumerate() {
             let spec = format!("a:{track}");
             match action {
-                Track::Copy(range) => copy_filter(&mut command, &spec, range),
+                Track::Copy(range) => {
+                    command.args([&format!("-map_metadata:s:{spec}"), &format!("0:s:{spec}")]);
+                    copy_filter(&mut command, &spec, range)
+                }
                 Track::Encode { audio_end } => {
+                    command.args([
+                        &format!("-metadata:s:{spec}"),
+                        &format!("language={}", language(&self.audio[track].stream)),
+                    ]);
                     let (sample_rate, layout) = aac_settings(&self.audio[track].stream)
                         .ok_or("音声変換先がありません。")?;
                     let rate = sample_rate.to_string();
                     let end = audio_end.map_or(duration, |end| end - part.span.start);
-                    let pad_filter = padding_filter(duration, sample_rate);
+                    if suffix.is_none() {
+                        let pad = if audio_end.is_some() {
+                            format!(",{}", padding_filter(duration, sample_rate))
+                        } else {
+                            String::new()
+                        };
+                        command.args([&format!("-filter:{spec}"),
+                            &format!("atrim=start=0:end={end:.6},asetpts=PTS-STARTPTS,aresample={rate}{pad}")]);
+                    }
+                    if self.continuous(track) {
+                        command.args([
+                            &format!("-c:{spec}"),
+                            "alac",
+                            &format!("-sample_fmt:{spec}"),
+                            "s32p",
+                            &format!("-ar:{spec}"),
+                            &rate,
+                            &format!("-ch_layout:{spec}"),
+                            layout,
+                        ]);
+                        continue;
+                    }
                     let bitrate = if layout == "mono" { "128k" } else { "192k" };
-                    let options: [&str; 10] = [
-                        &format!("-filter:{spec}"),
-                        &format!(
-                            "atrim=start=0:end={end:.6},asetpts=PTS-STARTPTS,aresample={rate},{pad_filter}"
-                        ),
+                    let options: [&str; 8] = [
                         &format!("-c:{spec}"),
                         "aac",
                         &format!("-ar:{spec}"),
@@ -770,27 +926,41 @@ impl Partial {
             "-movie_timescale",
             "1000000",
         ]);
-        if let Some(tag @ ("hvc1" | "dvh1" | "dvhe" | "dva1" | "dvav")) =
+        if !self.hevc.is_empty() {
+            command.args(["-tag:v", "hev1"]);
+        } else if let Some(tag @ ("hvc1" | "dvh1" | "dvhe" | "dva1" | "dvav")) =
             self.video["codec_tag_string"].as_str()
         {
             command.args(["-tag:v", tag]);
         }
     }
 
-    fn check_streams(&self, probe: &media::Probe) -> Result<(), RenderError> {
+    fn check_streams(&self, probe: &media::Probe, staged: bool) -> Result<(), RenderError> {
         if probe.streams.len() != 1 + self.audio.len()
-            || !equal_stream(&self.video, &probe.streams[0], VIDEO_FIELDS)
+            || if self.hevc.is_empty() {
+                !equal_stream(&self.video, &probe.streams[0], VIDEO_FIELDS)
+            } else {
+                !hevc::matches(&self.video, &probe.streams[0])
+            }
         {
             return Err(RenderError::Invalid(
                 "変換後の映像設定またはトラック数がコピーする素材と一致しません。".into(),
             ));
         }
-        if self
-            .audio
-            .iter()
-            .zip(&probe.streams[1..])
-            .any(|(target, actual)| !target.matches(actual))
-        {
+        if self.audio.iter().zip(&probe.streams[1..]).enumerate().any(
+            |(track, (target, actual))| {
+                if staged && self.continuous(track) {
+                    actual["codec_name"] != "alac"
+                        || !equal_stream(
+                            &target.stream,
+                            actual,
+                            &["channels", "channel_layout", "sample_rate"],
+                        )
+                } else {
+                    !target.matches(actual)
+                }
+            },
+        ) {
             return Err(RenderError::Incompatible(
                 "変換後の音声設定がコピーする素材と一致しません。".into(),
             ));
@@ -807,6 +977,10 @@ pub(super) fn configure_target(command: &mut Command, target: &Value) {
     if target["has_b_frames"] == 0 {
         command.args(["-bf", "0"]);
     }
+    configure_color(command, target);
+}
+
+fn configure_color(command: &mut Command, target: &Value) {
     for (key, arg) in [
         ("color_range", "-color_range"),
         ("color_space", "-colorspace"),
@@ -1046,3 +1220,6 @@ pub(super) mod tests {
         assert!(green[1] > 100 && green[2] < 20);
     }
 }
+
+#[cfg(test)]
+mod cut_tests;

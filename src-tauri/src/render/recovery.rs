@@ -1,0 +1,413 @@
+//! Recover intact AAC packets after an unreadable MP4 sample. Never modify
+//! the sample table or use the bad size to locate a subsequent packet.
+
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
+
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+
+use super::{Clip, Operation, check_cancelled, media, number, simple_tracks};
+
+const INVALID: &str = "MP4 の音声サンプルの位置または時刻を確認できません。";
+const MAX_METADATA: u64 = 64 * 1024 * 1024;
+const ADTS_HEADER: usize = 7;
+const MAX_PAYLOAD: u64 = 8191 - ADTS_HEADER as u64;
+
+pub(super) struct Recovered {
+    pub(super) file: NamedTempFile,
+    pub(super) first: usize,
+}
+
+// ADTS cannot carry arbitrary MPEG-4 AudioSpecificConfig extensions. Accept
+// only AAC LC at 48 kHz with 1024 samples, optionally zero-padded or followed
+// by the explicit "SBR absent" sync extension written by FFmpeg.
+fn matches_adts(channels: u8, hash: &str) -> bool {
+    let config = [0x11, 0x80 | channels << 3];
+    [&[][..], &[0, 0, 0], &[0x56, 0xe5, 0]]
+        .iter()
+        .any(|suffix| {
+            let mut expected = String::from("SHA256:");
+            for byte in Sha256::new()
+                .chain_update(config)
+                .chain_update(suffix)
+                .finalize()
+            {
+                write!(expected, "{byte:02x}").unwrap();
+            }
+            hash == expected
+        })
+}
+
+pub(super) fn recover(
+    clip: &Clip,
+    first_missing: usize,
+    end_exclusive: usize,
+    operation: Option<&Operation>,
+) -> Result<Recovered, String> {
+    check_cancelled(operation)?;
+    clip.verify()?;
+    let audio = clip.audio().ok_or(INVALID)?;
+    let channels = match (audio["channels"].as_u64(), audio["channel_layout"].as_str()) {
+        (Some(1), Some("mono")) => 1,
+        (Some(2), Some("stereo")) => 2,
+        _ => return Err(INVALID.into()),
+    };
+    if !simple_tracks(clip)
+        || audio["codec_name"] != "aac"
+        || audio["codec_tag_string"] != "mp4a"
+        || audio["profile"] != "LC"
+        || audio["sample_rate"] != "48000"
+        || audio["time_base"] != "1/48000"
+        || number(audio, "start_time") != Some(0.0)
+        || !audio["extradata_hash"]
+            .as_str()
+            .is_some_and(|hash| matches_adts(channels, hash))
+    {
+        return Err(INVALID.into());
+    }
+
+    let mut input = BufReader::new(File::open(&clip.path).map_err(|error| error.to_string())?);
+    let (first, packets) = samples(&mut input, first_missing, end_exclusive)
+        .map_err(|error| format!("{INVALID} ({error})"))?;
+    check_cancelled(operation)?;
+    if first == first_missing {
+        verify_boundary(&mut input, &packets[0], channels, operation)?;
+    }
+    let mut output = NamedTempFile::with_suffix(".aac").map_err(|error| error.to_string())?;
+    for packet in &packets {
+        check_cancelled(operation)?;
+        write_adts(&mut input, &mut output, packet, channels)
+            .map_err(|error| format!("後続音声の読み出しに失敗しました。({error})"))?;
+    }
+    clip.verify()?;
+
+    // A successful exit alone doesn't rule out an early EOF.
+    let mut decode = media::ffmpeg()?;
+    decode
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-err_detect",
+            "explode",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "aac",
+            "-i",
+        ])
+        .arg(output.path())
+        .args(["-map", "0:a:0", "-f", "s16le", "-"]);
+    let bytes = media::run_streaming(&mut decode, operation, |mut stdout| {
+        io::copy(&mut stdout, &mut io::sink())
+    })?;
+    if bytes != packets.len() as u64 * 1024 * u64::from(channels) * 2 {
+        return Err("回収した AAC 音声のサンプル数が元の時刻と一致しません。".into());
+    }
+    Ok(Recovered {
+        file: output,
+        first,
+    })
+}
+
+// AAC decoders can silently accept bytes after a complete frame. Where only
+// the stsz entry is corrupt, require an exact one-frame decode and show that
+// removing even the last byte prevents that decode. Both probes must succeed
+// and report reading the complete packet, including its ADTS header.
+fn verify_boundary(
+    input: &mut (impl Read + Seek),
+    packet: &Chunk,
+    channels: u8,
+    operation: Option<&Operation>,
+) -> Result<(), String> {
+    for size in [packet.size, packet.size - 1] {
+        let mut test = NamedTempFile::with_suffix(".aac").map_err(|error| error.to_string())?;
+        write_adts(input, &mut test, &Chunk { size, ..*packet }, channels)
+            .map_err(|error| error.to_string())?;
+        let mut probe = media::ffprobe()?;
+        probe
+            .args([
+                "-v",
+                "error",
+                "-err_detect",
+                "explode",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "aac",
+                "-show_packets",
+                "-show_frames",
+                "-show_entries",
+                "packet=size:frame=nb_samples",
+                "-of",
+                "compact=p=1:nk=0",
+                "-i",
+            ])
+            .arg(test.path());
+        let result = media::run_with_operation(&mut probe, operation)?;
+        let mut expected = format!("packet|size={}", size as usize + ADTS_HEADER);
+        if size == packet.size {
+            expected.push_str("\nframe|nb_samples=1024");
+        }
+        if !String::from_utf8_lossy(&result)
+            .lines()
+            .eq(expected.lines())
+        {
+            return Err("破損したサイズ表に対応する AAC の境界を検証できません。".into());
+        }
+    }
+    Ok(())
+}
+
+fn write_adts(
+    input: &mut (impl Read + Seek),
+    output: &mut impl Write,
+    packet: &Chunk,
+    channels: u8,
+) -> io::Result<()> {
+    // MPEG-4 AAC LC, 48 kHz, one raw data block per frame, no CRC.
+    let length = packet.size as usize + ADTS_HEADER;
+    let header = [
+        0xff,
+        0xf1,
+        0x4c,
+        (channels << 6) | (length >> 11) as u8,
+        (length >> 3) as u8,
+        ((length & 7) << 5) as u8 | 0x1f,
+        0xfc,
+    ];
+    input.seek(SeekFrom::Start(packet.offset))?;
+    output.write_all(&header)?;
+    require(io::copy(&mut input.take(packet.size), output)? == packet.size)
+}
+
+fn require(valid: bool) -> io::Result<()> {
+    valid
+        .then_some(())
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+struct Chunk {
+    offset: u64,
+    size: u64,
+}
+
+fn samples(
+    input: &mut (impl Read + Seek),
+    first_missing: usize,
+    end_exclusive: usize,
+) -> io::Result<(usize, Vec<Chunk>)> {
+    let end = input.seek(SeekFrom::End(0))?;
+    let root = Boxes::read(input, 0..end)?;
+    let mdat = root.one(b"mdat")?.body.clone();
+    let metadata = &root.one(b"moov")?.body;
+    require(!root.has(b"moof") && metadata.end - metadata.start <= MAX_METADATA)?;
+    let moov = root.children(input, b"moov")?;
+    require(!moov.has(b"mvex"))?;
+    let (mut audio, mut video) = (None, None);
+    for track in moov.0.iter().filter(|item| &item.kind == b"trak") {
+        let trak = Boxes::read(input, track.body.clone())?;
+        let mdia = trak.children(input, b"mdia")?;
+        let handler = mdia.one(b"hdlr")?.data(input)?;
+        let stbl = mdia.children(input, b"minf")?.children(input, b"stbl")?;
+        match handler.get(8..12) {
+            Some(b"soun") if audio.is_none() => {
+                require(!trak.has(b"edts") && !stbl.has(b"ctts"))?;
+                audio = Some(stbl.chunks(input, true)?);
+            }
+            Some(b"vide") if video.is_none() => video = Some(stbl.chunks(input, false)?),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+    selected_chunks(
+        audio.ok_or(io::ErrorKind::InvalidData)?,
+        &video.ok_or(io::ErrorKind::InvalidData)?,
+        mdat,
+        first_missing,
+        end_exclusive,
+    )
+}
+
+fn selected_chunks(
+    mut audio: Vec<Chunk>,
+    video: &[Chunk],
+    mdat: Range<u64>,
+    first_missing: usize,
+    end_exclusive: usize,
+) -> io::Result<(usize, Vec<Chunk>)> {
+    require(first_missing < end_exclusive && end_exclusive <= audio.len())?;
+    require(audio[first_missing].size > i32::MAX as u64)?;
+
+    // The anomalous sample may itself occupy a huge chunk. Validate the next
+    // independent offsets against BOTH tracks, never by adding its stsz entry.
+    let mut previous_end = mdat.start;
+    for chunk in video {
+        require(chunk.offset >= previous_end && chunk.offset < mdat.end && chunk.size > 0)?;
+        require(chunk.size <= mdat.end - chunk.offset)?;
+        previous_end = chunk.offset + chunk.size;
+    }
+    let mut first = first_missing;
+    let mut previous_audio_end = mdat.start;
+    for index in 0..end_exclusive {
+        let next_audio = audio.get(index + 1).map_or(mdat.end, |other| other.offset);
+        let chunk = &mut audio[index];
+        require(mdat.contains(&chunk.offset))?;
+        let before = video.partition_point(|other| other.offset < chunk.offset);
+        let previous_video_end = if before > 0 {
+            let last = &video[before - 1];
+            last.offset + last.size
+        } else {
+            mdat.start
+        };
+        require(previous_video_end <= chunk.offset)?;
+        let next_video = video.get(before).map_or(mdat.end, |other| other.offset);
+        let limit = next_video.min(next_audio);
+        require(limit > chunk.offset)?;
+        let available = limit - chunk.offset;
+        if index == first_missing {
+            require(previous_video_end.max(previous_audio_end) == chunk.offset)?;
+            if available == chunk.size {
+                // Even the physical chunk exceeds the signed packet size.
+                first += 1;
+            } else {
+                require((2..=MAX_PAYLOAD).contains(&available))?;
+                chunk.size = available;
+            }
+        } else {
+            require((1..=MAX_PAYLOAD).contains(&chunk.size) && chunk.size <= available)?;
+        }
+        previous_audio_end = chunk.offset + chunk.size;
+    }
+    require(first < end_exclusive)?;
+    audio.truncate(end_exclusive);
+    Ok((first, audio.split_off(first)))
+}
+
+struct Atom {
+    kind: [u8; 4],
+    body: Range<u64>,
+}
+
+impl Atom {
+    fn data(&self, input: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; (self.body.end - self.body.start) as usize];
+        input.seek(SeekFrom::Start(self.body.start))?;
+        input.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+struct Boxes(Vec<Atom>);
+
+impl Boxes {
+    fn read(input: &mut (impl Read + Seek), range: Range<u64>) -> io::Result<Self> {
+        let mut boxes = Vec::new();
+        let mut offset = range.start;
+        while offset < range.end {
+            require(boxes.len() < 4096 && range.end - offset >= 8)?;
+            input.seek(SeekFrom::Start(offset))?;
+            let mut header = [0; 8];
+            input.read_exact(&mut header)?;
+            let kind = header[4..].try_into().unwrap();
+            let (size, header_size) = match uint(&header[..4]) {
+                0 => (range.end - offset, 8),
+                1 => {
+                    require(range.end - offset >= 16)?;
+                    input.read_exact(&mut header)?;
+                    (u64::from_be_bytes(header), 16)
+                }
+                size => (u64::from(size), 8),
+            };
+            require(size >= header_size && size <= range.end - offset)?;
+            boxes.push(Atom {
+                kind,
+                body: offset + header_size..offset + size,
+            });
+            offset += size;
+        }
+        Ok(Self(boxes))
+    }
+
+    fn has(&self, kind: &[u8; 4]) -> bool {
+        self.0.iter().any(|item| &item.kind == kind)
+    }
+
+    fn one(&self, kind: &[u8; 4]) -> io::Result<&Atom> {
+        let mut matches = self.0.iter().filter(|item| &item.kind == kind);
+        let found = matches.next().ok_or(io::ErrorKind::InvalidData)?;
+        require(matches.next().is_none())?;
+        Ok(found)
+    }
+
+    fn children(&self, input: &mut (impl Read + Seek), kind: &[u8; 4]) -> io::Result<Self> {
+        Self::read(input, self.one(kind)?.body.clone())
+    }
+
+    fn chunks(&self, input: &mut (impl Read + Seek), audio: bool) -> io::Result<Vec<Chunk>> {
+        require(!self.has(b"stz2") && self.has(b"co64") != self.has(b"stco"))?;
+        let (tag, width) = if self.has(b"co64") {
+            (b"co64", 8)
+        } else {
+            (b"stco", 4)
+        };
+        let offsets = self.one(tag)?.data(input)?;
+        let offsets = entries(&offsets, width)?;
+        let sizes = self.one(b"stsz")?.data(input)?;
+        require(sizes.starts_with(&[0; 8]))?;
+        let mut sizes = entries(&sizes[4..], 4)?;
+        let mapping = self.one(b"stsc")?.data(input)?;
+        let mut runs = entries(&mapping, 12)?.peekable();
+        if audio {
+            let timing = self.one(b"stts")?.data(input)?;
+            let mut timing = entries(&timing, 8)?;
+            let run = timing.next().ok_or(io::ErrorKind::InvalidData)?;
+            require(
+                timing.len() == 0
+                    && uint(&run[..4]) as usize == sizes.len()
+                    && uint(&run[4..]) == 1024,
+            )?;
+        }
+
+        require(offsets.len() <= sizes.len())?;
+        let mut chunks = Vec::with_capacity(offsets.len());
+        let mut count = 0;
+        for (i, bytes) in offsets.enumerate() {
+            if let Some(run) = runs.next_if(|run| uint(&run[..4]) as usize == i + 1) {
+                count = uint(&run[4..8]) as usize;
+                require(uint(&run[8..]) == 1)?;
+            }
+            require(count > 0 && count <= sizes.len() && (!audio || count == 1))?;
+            let offset = if width == 8 {
+                u64::from_be_bytes(bytes.try_into().unwrap())
+            } else {
+                u64::from(uint(bytes))
+            };
+            let size = sizes
+                .by_ref()
+                .take(count)
+                .map(|size| u64::from(uint(size)))
+                .sum();
+            chunks.push(Chunk { offset, size });
+        }
+        require(!chunks.is_empty() && runs.len() == 0 && sizes.len() == 0)?;
+        Ok(chunks)
+    }
+}
+
+fn uint(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes.try_into().expect("four bytes"))
+}
+
+fn entries(data: &[u8], width: usize) -> io::Result<std::slice::ChunksExact<'_, u8>> {
+    require(data.len() >= 8 && data.starts_with(&[0; 4]))?;
+    let entries = data[8..].chunks_exact(width);
+    require(entries.remainder().is_empty() && entries.len() == uint(&data[4..8]) as usize)?;
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests;
