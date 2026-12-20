@@ -1,7 +1,7 @@
 use super::retained_audio::Suffix;
 use super::*;
 use crate::merge_audio::padding_filter;
-mod hevc;
+mod splice;
 use std::ops::Range;
 
 const COLOR_FIELDS: &[&str] = &[
@@ -18,7 +18,7 @@ pub(crate) struct Partial {
     audio: Vec<AudioTarget>,
     parts: Vec<Part>,
     inputs: Vec<Input>,
-    hevc: Vec<hevc::Section>,
+    in_band: bool,
 }
 
 struct AudioTarget {
@@ -79,7 +79,9 @@ struct Source<'a> {
 struct Part {
     source: usize,
     span: Span,
+    duration: f64,
     video: Track,
+    splice: Option<splice::Section>,
     audio: Vec<Track>,
 }
 
@@ -90,55 +92,112 @@ enum Track {
 
 impl Partial {
     pub(crate) fn new(
-        plan: &Plan,
+        plan: &mut Plan,
         reason: String,
         operation: Option<&Operation>,
     ) -> Result<Self, String> {
         check_cancelled(operation)?;
+        let packets = plan
+            .adopted_edits()
+            .map(|edit| {
+                let clip = &edit.clip;
+                let packets = packet_tracks(&clip.path, &source_indexes(clip), true, operation);
+                check_cancelled(operation)?;
+                packets.map_err(|reason| {
+                    format!("{} の時刻を確認できません。{}", clip.name, reason.message())
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let steps = plan
+            .adopted_edits()
+            .zip(&packets)
+            .map(|(edit, tracks)| frame_step(edit, &tracks[0]))
+            .collect::<Vec<_>>();
+        plan.align_cuts(steps.into_iter());
         let sources = plan
             .adopted_edits()
-            .map(|edit| Source::inspect(edit, operation))
+            .zip(packets)
+            .map(|(edit, tracks)| Source::inspect(edit, tracks, operation))
             .collect::<Result<Vec<_>, _>>()?;
         let first = sources.first().ok_or("採用する区間がありません。")?;
         check_layout(&sources, first)?;
-        let mut hevc = Vec::new();
-        let video = if sources.len() == 1
-            && first.edit.clip.video()["codec_name"] == "hevc"
-            && first.ranges.iter().any(|r| r[0].is_none())
-        {
-            hevc = hevc::sections(first.edit, &first.input.packets[0])?;
-            first.edit.clip.video()
-        } else {
-            choose_video(&sources)?
-        };
+        let video = choose_video(&sources, first);
+        // Every transition between encoders must carry its own decoder settings.
+        let in_band = sources.iter().any(|source| {
+            let stream = source.edit.clip.video();
+            if same_format(stream, video) {
+                stream["extradata_hash"] != video["extradata_hash"]
+                    || source.ranges.iter().any(|r| r[0].is_none())
+            } else {
+                video["codec_name"] == "hevc"
+                    || stream["codec_name"] != video["codec_name"]
+                    || target_fps(video) != target_fps(stream)
+            }
+        }) && video["has_b_frames"] == 0;
+        let retimed =
+            sources.iter().any(|source| {
+                source.edit.kept.iter().any(|&span| {
+                    merge_duration(video, source.edit.clip.video(), span) != span.length()
+                })
+            });
         let audio = (0..first.audio.len())
             .map(|track| match choose_audio(&sources, track) {
-                Some(stream) => AudioTarget {
+                Some(stream) if !retimed || aac_settings(stream).is_some() => AudioTarget {
                     stream: stream.clone(),
-                    reuse_config: can_reuse_audio(&sources, stream, track),
+                    reuse_config: !retimed && can_reuse_audio(&sources, stream, track),
                 },
-                None => AudioTarget::normalized(first.audio[track]),
+                _ => AudioTarget::normalized(first.audio[track]),
             })
             .collect::<Vec<_>>();
 
         let mut parts = Vec::new();
         let mut changes = plan.video_changes();
-        let mut copies = hevc.iter().any(hevc::Section::copies);
-        if !hevc.is_empty() {
-            changes.extend(hevc.iter().filter_map(hevc::Section::change));
-            changes.push("HEVC の再生設定をキーフレームに付加し、hev1 で保存します。".into());
+        if retimed {
+            changes.push("フレームレートの異なる素材は、採用区間の長さを出力フレーム単位に丸め、音声の末尾も合わせます。".into());
+        }
+        let mut copies = false;
+        if in_band {
+            changes.push(format!(
+                "キーフレームに再生設定を付加し、{} で保存します。",
+                splice::tag(video)
+            ));
         }
         for (source, input) in sources.iter().enumerate() {
             let clip = &input.edit.clip;
+            let mut sections = if in_band && same_format(clip.video(), video) {
+                splice::sections(input.edit, &input.input.packets[0])?
+            } else {
+                Vec::new()
+            }
+            .into_iter();
             let mut video_count = 0;
             let mut audio_count = vec![0; audio.len()];
             let mut pad_count = vec![0; audio.len()];
             for (section, &span) in input.edit.kept.iter().enumerate() {
                 check_cancelled(operation)?;
-                let video_track = if let Some(range) = input.video_copy(video, section) {
+                let splice = sections.next();
+                let video_track = if let Some(piece) = &splice {
+                    copies |= piece.copies();
+                    if let Some(line) = piece.change() {
+                        changes.push(format!("{} の{line}", clip.relative_path));
+                        Track::Encode { audio_end: None }
+                    } else {
+                        Track::Copy(
+                            input.ranges[section][0]
+                                .clone()
+                                .ok_or("映像のコピー位置を確認できません。")?,
+                        )
+                    }
+                } else if let Some(range) = input.video_copy(video, section) {
                     copies = true;
                     Track::Copy(range)
                 } else {
+                    if !can_encode_video(video, clip, span, in_band) {
+                        return Err(format!(
+                            "{} の映像を高解像度側の設定に安全に揃えられません。",
+                            clip.name
+                        ));
+                    }
                     video_count += 1;
                     Track::Encode { audio_end: None }
                 };
@@ -168,7 +227,9 @@ impl Partial {
                 parts.push(Part {
                     source,
                     span,
+                    duration: merge_duration(video, clip.video(), span),
                     video: video_track,
+                    splice,
                     audio: audio_tracks,
                 });
             }
@@ -177,11 +238,16 @@ impl Partial {
             {
                 changes.push(suffix.description(input.edit));
             }
-            if video_count > 0 && hevc.is_empty() {
+            if video_count > 0 {
                 changes.push(format!(
-                    "{} の映像（{}区間）を H.264・{} × {}・{} fps に変換します。",
+                    "{} の映像（{}区間）を {}・{} × {}・{} fps に変換します。",
                     clip.relative_path,
                     video_count,
+                    if video["codec_name"] == "hevc" {
+                        "HEVC"
+                    } else {
+                        "H.264"
+                    },
                     video["width"],
                     video["height"],
                     video["avg_frame_rate"].as_str().unwrap_or_default(),
@@ -215,7 +281,7 @@ impl Partial {
                 }
             }
         }
-        if !copies {
+        if !copies && !in_band {
             return Err("再エンコードせずに維持できるトラックがありません。".into());
         }
         let copy_only = parts.iter().all(|part| {
@@ -225,7 +291,7 @@ impl Partial {
                     .iter()
                     .all(|track| matches!(track, Track::Copy(_)))
         });
-        if !changes.is_empty() {
+        if copies && !changes.is_empty() {
             changes.push("上記以外の映像と音声はストリームコピーします。".into());
         }
         Ok(Self {
@@ -237,14 +303,18 @@ impl Partial {
             video: video.clone(),
             audio,
             parts,
-            hevc,
+            in_band,
             inputs: sources.into_iter().map(|s| s.input).collect(),
         })
     }
 }
 
 impl<'a> Source<'a> {
-    fn inspect(edit: &'a Edit, operation: Option<&Operation>) -> Result<Self, String> {
+    fn inspect(
+        edit: &'a Edit,
+        packets: Vec<Vec<Packet>>,
+        operation: Option<&Operation>,
+    ) -> Result<Self, String> {
         check_cancelled(operation)?;
         let clip = &edit.clip;
         let mut audio = Vec::new();
@@ -260,11 +330,6 @@ impl<'a> Source<'a> {
             }
             audio.push(stream);
         }
-        let packets = packet_tracks(&clip.path, &source_indexes(clip), true, operation);
-        check_cancelled(operation)?;
-        let packets = packets.map_err(|reason| {
-            format!("{} の時刻を確認できません。{}", clip.name, reason.message())
-        })?;
         let start = clip.video_start();
         let mut suffix = None;
         let mut tails = Vec::new();
@@ -310,7 +375,9 @@ impl<'a> Source<'a> {
     }
 
     fn video_copy(&self, target: &Value, section: usize) -> Option<Range<usize>> {
-        if equal_stream(self.edit.clip.video(), target, VIDEO_FIELDS) {
+        if target_fps(self.edit.clip.video()) == target_fps(target)
+            && equal_stream(self.edit.clip.video(), target, VIDEO_FIELDS)
+        {
             return self.ranges[section][0].clone();
         }
         None
@@ -387,31 +454,65 @@ fn check_layout(sources: &[Source<'_>], first: &Source<'_>) -> Result<(), String
     Ok(())
 }
 
-fn choose_video<'a>(sources: &[Source<'a>]) -> Result<&'a Value, String> {
+fn frame_step(edit: &Edit, packets: &[Packet]) -> Option<f64> {
+    let clip = &edit.clip;
+    let video = clip.video();
+    let (num, den) = target_fps(video)?;
+    let step = f64::from(den) / f64::from(num);
+    (clip.probe.is_mp4_family()
+        && clip.video_start() == 0.
+        && simple_tracks(clip)
+        && clip.protected_features().is_empty()
+        && video["has_b_frames"] == 0
+        && video["side_data_list"].is_null()
+        && matches!(video["codec_name"].as_str(), Some("hevc" | "h264"))
+        && (packets.len() as f64 * step - clip.duration).abs() <= 0.000_001
+        && packets.iter().enumerate().all(|(i, p)| {
+            !p.discard
+                && (p.pts - i as f64 * step).abs() <= 0.000_001
+                && (p.length - step).abs() <= 0.000_001
+        }))
+    .then_some(step)
+}
+
+fn same_format(source: &Value, target: &Value) -> bool {
+    target_fps(source) == target_fps(target)
+        && VIDEO_FIELDS
+            .iter()
+            .all(|&key| key == "extradata_hash" || source[key] == target[key])
+}
+
+fn choose_video<'a>(sources: &[Source<'a>], first: &Source<'a>) -> &'a Value {
+    let copy_duration = |clip: &Clip| {
+        sources
+            .iter()
+            .map(|source| {
+                source
+                    .edit
+                    .kept
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| source.video_copy(clip.video(), *i).is_some())
+                    .map(|(_, span)| span.length())
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+    };
     sources
         .iter()
-        .filter_map(|candidate| {
-            let clip = &candidate.edit.clip;
-            let target = clip.video();
-            let mut copied = 0.0;
-            for source in sources {
-                for (section, &span) in source.edit.kept.iter().enumerate() {
-                    if source.video_copy(target, section).is_some() {
-                        copied += span.length();
-                    } else if !can_encode_video(target, &source.edit.clip, span) {
-                        return None;
-                    }
-                }
+        .skip(1)
+        .fold(&first.edit.clip, |best, source| {
+            let clip = &source.edit.clip;
+            if compare_quality(clip, best)
+                .then_with(|| copy_duration(clip).total_cmp(&copy_duration(best)))
+                .is_gt()
+            {
+                clip
+            } else {
+                best
             }
-            Some((
-                u64::from(clip.width) * u64::from(clip.height),
-                copied,
-                target,
-            ))
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
-        .map(|(_, _, target)| target)
-        .ok_or_else(|| "映像の形式・設定や切断位置を安全に揃えられるコピー先がありません。".into())
+        .video()
 }
 
 fn choose_audio<'a>(sources: &[Source<'a>], track: usize) -> Option<&'a Value> {
@@ -478,17 +579,31 @@ fn target_fps(target: &Value) -> Option<(u32, u32)> {
         .filter(|(num, den)| (1.0..=120.0).contains(&(f64::from(*num) / f64::from(*den))))
 }
 
-fn can_encode_video(target: &Value, clip: &Clip, span: Span) -> bool {
+// A frame-rate conversion can leave a fraction of an output frame. Keep
+// the source trim intact and give video, audio and the next join a single end.
+fn merge_duration(target: &Value, stream: &Value, span: Span) -> f64 {
+    if let Some((num, den)) = target_fps(target)
+        && target_fps(stream) != Some((num, den))
+    {
+        let step = f64::from(den) / f64::from(num);
+        let rounded = (span.length() / step).round() * step;
+        if (rounded - span.length()).abs() > 0.000_001 {
+            return rounded;
+        }
+    }
+    span.length()
+}
+
+fn can_encode_video(target: &Value, clip: &Clip, span: Span, in_band: bool) -> bool {
     let Some((num, den)) = target_fps(target) else {
         return false;
     };
     let frame_time = f64::from(den) / f64::from(num);
-    let duration = span.length();
-    target["codec_name"] == "h264"
-        && x264_profile(target).is_some()
-        && target["pix_fmt"] == "yuv420p"
+    let duration = merge_duration(target, clip.video(), span);
+    (in_band || (target["codec_name"] == "h264" && x264_profile(target).is_some()))
+        && matches!(target["pix_fmt"].as_str(), Some("yuv420p" | "yuvj420p"))
         && target["sample_aspect_ratio"] == "1:1"
-        && target["field_order"] == "progressive"
+        && (in_band || target["field_order"] == "progressive")
         && target["side_data_list"].is_null()
         && target["width"]
             .as_u64()
@@ -496,11 +611,24 @@ fn can_encode_video(target: &Value, clip: &Clip, span: Span) -> bool {
         && target["height"]
             .as_u64()
             .is_some_and(|value| value > 0 && value <= 8192 && value % 2 == 0)
-        && clip.video()["pix_fmt"] == "yuv420p"
-        && clip.video()["field_order"] == "progressive"
+        && clip.video()["pix_fmt"] == target["pix_fmt"]
+        && matches!(
+            clip.video()["field_order"].as_str(),
+            None | Some("progressive" | "unknown")
+        )
         && clip.protected_features().is_empty()
         && clip.video()["side_data_list"].is_null()
-        && equal_stream(clip.video(), target, COLOR_FIELDS)
+        && COLOR_FIELDS.iter().all(|&field| {
+            let limited = |stream: &Value| {
+                stream["pix_fmt"] == "yuv420p"
+                    && matches!(
+                        stream["color_range"].as_str(),
+                        None | Some("tv" | "unknown")
+                    )
+            };
+            clip.video()[field] == target[field]
+                || (field == "color_range" && limited(clip.video()) && limited(target))
+        })
         && display_size(clip).is_ok_and(|(width, height)| width > 0 && height > 0)
         && duration >= frame_time - TICK
         && (duration - (duration / frame_time).round() * frame_time).abs() <= TICK
@@ -522,6 +650,7 @@ impl Partial {
                 height: self.video["height"].as_u64().unwrap() as u32,
                 fps: target_fps(&self.video).unwrap(),
                 partial: Some(&self.video),
+                in_band: self.in_band,
             })
     }
 
@@ -551,10 +680,10 @@ impl Partial {
             if index > 0 {
                 seek_points.push(cursor);
             }
-            if let Some(join) = self.hevc.get(index).and_then(hevc::Section::join) {
+            if let Some(join) = part.splice.as_ref().and_then(splice::Section::join) {
                 seek_points.push(cursor + join);
             }
-            let duration = part.span.length();
+            let duration = part.duration;
             let name = format!("part-{index}.mp4");
             let path = folder.join(&name);
             // A partial plan can mix encoded and copied parts in either order.
@@ -619,10 +748,13 @@ impl Partial {
                     });
                 }
                 if track == 0
-                    && let Some(section) = self.hevc.get(index)
+                    && let Some(section) = part.splice.as_ref()
                 {
                     section
                         .verify(&path, &source_packets[0], actual, operation)
+                        .map_err(RenderError::Incompatible)?;
+                } else if track == 0 && self.in_band {
+                    splice::verify_encoded(&path, &self.video, actual, operation)
                         .map_err(RenderError::Incompatible)?;
                 } else if let Track::Copy(range) = action {
                     let original = source_packets[track]
@@ -812,13 +944,13 @@ impl Partial {
         let clip = &edit.clip;
         let part = &self.parts[index];
         let mut command = output_command()?;
-        let stitched = self.hevc.get(index);
+        let stitched = part.splice.as_ref();
         let encoder = matches!(part.video, Track::Encode { .. }).then_some(video);
         if let Some(encoder) = encoder {
             encoder.device(&mut command);
         }
         let start = clip.video_start() + part.span.start;
-        let duration = part.span.length();
+        let duration = part.duration;
         let suffix = self.inputs[part.source]
             .suffix
             .as_ref()
@@ -860,9 +992,15 @@ impl Partial {
         }
         for track in source_indexes(clip).into_iter().skip(1).flatten() {
             if let Some(suffix) = suffix {
-                let (_, layout) = aac_settings(&self.audio[0].stream)
+                let (rate, layout) = aac_settings(&self.audio[0].stream)
                     .ok_or("AAC の出力設定を確認できません。")?;
-                let filter = suffix.filter(part.span, track, layout, part.span.start);
+                let mut filter = suffix.filter(part.span, track, layout, part.span.start);
+                if duration != part.span.length() {
+                    filter.push_str(&format!(
+                        ",aresample={rate},{}",
+                        padding_filter(duration, rate)
+                    ));
+                }
                 command.args([
                     "-filter_complex",
                     &format!("{filter}[recovered]"),
@@ -877,7 +1015,9 @@ impl Partial {
         if stitched.is_none() {
             match &part.video {
                 Track::Copy(range) => copy_filter(&mut command, "v", range),
-                Track::Encode { .. } => self.encode_video(&mut command, clip, duration, video)?,
+                Track::Encode { .. } => {
+                    self.encode_video(&mut command, clip, part.span.length(), video)?
+                }
             }
         }
         for (track, action) in part.audio.iter().enumerate() {
@@ -895,9 +1035,9 @@ impl Partial {
                     let (sample_rate, layout) = aac_settings(&self.audio[track].stream)
                         .ok_or("音声変換先がありません。")?;
                     let rate = sample_rate.to_string();
-                    let end = audio_end.map_or(duration, |end| end - part.span.start);
+                    let end = audio_end.map_or(part.span.length(), |end| end - part.span.start);
                     if suffix.is_none() {
-                        let pad = if audio_end.is_some() {
+                        let pad = if audio_end.is_some() || duration != part.span.length() {
                             format!(",{}", padding_filter(duration, sample_rate))
                         } else {
                             String::new()
@@ -965,7 +1105,11 @@ impl Partial {
             video.upload()
         );
         command.args(["-filter:v", &filter]);
-        video.configure(command, Some(target));
+        if self.in_band {
+            splice::configure_encoder(command, target);
+        } else {
+            video.configure(command, Some(target));
+        }
         Ok(())
     }
 
@@ -981,8 +1125,8 @@ impl Partial {
             "-movie_timescale",
             "1000000",
         ]);
-        if !self.hevc.is_empty() {
-            command.args(["-tag:v", "hev1"]);
+        if self.in_band {
+            command.args(["-tag:v", splice::tag(&self.video)]);
         } else if let Some(tag @ ("hvc1" | "dvh1" | "dvhe" | "dva1" | "dvav")) =
             self.video["codec_tag_string"].as_str()
         {
@@ -992,10 +1136,10 @@ impl Partial {
 
     fn check_streams(&self, probe: &media::Probe, staged: bool) -> Result<(), RenderError> {
         if probe.streams.len() != 1 + self.audio.len()
-            || if self.hevc.is_empty() {
+            || if !self.in_band {
                 !equal_stream(&self.video, &probe.streams[0], VIDEO_FIELDS)
             } else {
-                !hevc::matches(&self.video, &probe.streams[0])
+                !splice::matches(&self.video, &probe.streams[0])
             }
         {
             return Err(RenderError::Invalid(
@@ -1244,8 +1388,9 @@ pub(super) mod tests {
             { "id": find("large.mp4"), "exclusions": [] },
         ]))
         .unwrap();
-        let plan = Plan::new(&clips, requests, &warnings).unwrap();
-        let partial = Partial::new(&plan, needs_encoding(&plan).unwrap(), None).unwrap();
+        let mut plan = Plan::new(&clips, requests, &warnings).unwrap();
+        let reason = needs_encoding(&plan).unwrap();
+        let partial = Partial::new(&mut plan, reason, None).unwrap();
         let changes = &partial.approval.as_ref().unwrap().changes;
         assert!(changes.iter().any(|change| change.contains("small.mp4")));
         assert!(!changes.iter().any(|change| change.contains("large.mp4")));

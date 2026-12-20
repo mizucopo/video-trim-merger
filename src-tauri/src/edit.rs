@@ -10,6 +10,8 @@ enum ExclusionKind {
     Manual,
     #[serde(skip_deserializing)]
     CorruptVideo,
+    #[serde(skip_deserializing)]
+    FrameBoundary,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -101,7 +103,7 @@ impl Plan {
                     exclusion.reason = Some(
                         match exclusion.kind {
                             ExclusionKind::Cap => "プレビューで確認したレンズキャップ候補",
-                            ExclusionKind::CorruptVideo => {
+                            ExclusionKind::CorruptVideo | ExclusionKind::FrameBoundary => {
                                 return Err("自動除外区間は手動指定できません。".into());
                             }
                             ExclusionKind::Manual => "手動で指定した除外区間",
@@ -204,18 +206,79 @@ impl Plan {
         Ok(())
     }
 
+    // Apply the same frame boundaries to picture and sound. Keep the user's
+    // original exclusions and record each extra fraction of a frame separately.
+    pub(crate) fn align_cuts(&mut self, steps: impl Iterator<Item = Option<f64>>) {
+        for (edit, step) in self
+            .edits
+            .iter_mut()
+            .filter(|e| !e.kept.is_empty())
+            .zip(steps)
+        {
+            let Some(step) = step else { continue };
+            let mut edges = Vec::new();
+            for span in &edit.kept {
+                // Do not bring excluded content back. A microsecond allows
+                // for rounding in ffprobe timestamps, including auto cuts.
+                let start = ((span.start - 0.000_001) / step).ceil() * step;
+                let end = ((span.end + 0.000_001) / step).floor() * step;
+                if end <= start {
+                    // Leave a sub-frame request to the normal conversion policy.
+                    edges.clear();
+                    break;
+                }
+                for edge in [
+                    Span {
+                        start: span.start,
+                        end: start,
+                    },
+                    Span {
+                        start: end,
+                        end: span.end,
+                    },
+                ] {
+                    if edge.length() > 0.000_001 {
+                        edges.push(Exclusion {
+                            span: edge,
+                            kind: ExclusionKind::FrameBoundary,
+                            reason: Some("除外した内容が入らないようにフレーム境界に調整".into()),
+                        });
+                    }
+                }
+            }
+            if !edges.is_empty() {
+                edit.exclusions.extend(edges);
+                edit.exclusions
+                    .sort_by(|a, b| a.span.start.total_cmp(&b.span.start));
+                edit.kept = complement(edit.clip.duration, &edit.exclusions);
+            }
+        }
+        self.duration = self
+            .adopted_edits()
+            .flat_map(|e| &e.kept)
+            .map(|s| s.length())
+            .sum();
+    }
+
     pub(crate) fn video_changes(&self) -> Vec<String> {
-        self.edits
-            .iter()
-            .flat_map(|edit| {
-                edit.exclusions.iter()
-                .filter(|e| matches!(e.kind, ExclusionKind::CorruptVideo))
-                .map(|e| format!(
-                    "{} の {:.6} ～ {:.6} 秒は映像を復号できないため、音声とともに自動除外します。",
-                    edit.clip.relative_path, e.span.start, e.span.end
-                ))
-            })
-            .collect()
+        let mut changes = Vec::new();
+        for edit in &self.edits {
+            let mut aligned = false;
+            for exclusion in &edit.exclusions {
+                match exclusion.kind {
+                    ExclusionKind::CorruptVideo => changes.push(format!(
+                        "{} の {:.6} ～ {:.6} 秒は映像を復号できないため、音声とともに自動除外します。",
+                        edit.clip.relative_path, exclusion.span.start, exclusion.span.end
+                    )),
+                    ExclusionKind::FrameBoundary => aligned = true,
+                    _ => (),
+                }
+            }
+            if aligned {
+                changes.push(format!("{} の映像と音声の切り位置を、除外した内容が入らない側のフレーム境界に合わせます。", edit.clip.relative_path));
+            }
+        }
+        changes
     }
 
     pub(crate) fn verify(&self) -> Result<(), String> {

@@ -1255,14 +1255,14 @@ function approveReencode(reencode: Reencode, fallback = false): Promise<boolean>
   );
 }
 
-async function exportVideo(mode: ExportMode): Promise<ExportResult> {
+async function exportVideo(mode: ExportMode, reason?: string): Promise<ExportResult> {
   const name = {
     copy: "再エンコードなしの連結",
     exclude: "自動除外後の連結",
     partial: "部分再エンコード",
     full: "全体の再エンコード",
   }[mode];
-  status();
+  status(reason ? `${name}を開始します。\n${reason}` : "");
   showProgress("書き出しを準備中");
   let cpuFallback = false;
   return invokeWithProgress<ExportResult, ExportProgress>(
@@ -1495,11 +1495,13 @@ ui.export.addEventListener("click", () => {
     return;
   }
   void run("保存の準備をしています…", async () => {
+    const edits = selectedEdits();
+    const singleClip = edits.length === 1;
     const plan = await invokeWithProgress<ExportPlan | null, ExportProgress>(
       "prepare_export",
       "書き出しの準備",
       // Keep this decision through retries even if the probe finishes during the save dialog.
-      { clips: selectedEdits(), gpuMode: exportGpuMode() },
+      { clips: edits, gpuMode: exportGpuMode() },
       () => {
         status();
         showProgress("書き出しを準備中");
@@ -1509,21 +1511,27 @@ ui.export.addEventListener("click", () => {
       status("書き出しを取り消しました。");
       return;
     }
-    if (plan.reencode && !(await approveReencode(plan.reencode))) return;
-    ui.player.pause();
-    let mode: ExportMode = plan.reencode ? (plan.reencode.kind ?? "full") : "copy";
-    let result = await exportVideo(mode);
-    while ("retry" in result) {
-      const nextMode = result.retry.kind ?? "full";
-      if (mode === "full" || nextMode === mode) {
+    let conversion = plan.reencode;
+    let previousMode: ExportMode | undefined;
+    while (true) {
+      const mode: ExportMode = conversion ? (conversion.kind ?? "full") : "copy";
+      if (previousMode === "full" || previousMode === mode) {
         throw new Error("書き出しを完了できませんでした。");
       }
-      if (!(await approveReencode(result.retry, mode === "partial"))) return;
-      mode = nextMode;
-      result = await exportVideo(mode);
+      if (!singleClip && conversion) {
+        if (!(await approveReencode(conversion, previousMode === "partial"))) return;
+      }
+      if (!previousMode) ui.player.pause();
+      const result = await exportVideo(mode, singleClip ? conversion?.reason : undefined);
+      if ("retry" in result) {
+        previousMode = mode;
+        conversion = result.retry;
+        continue;
+      }
+      showProgress("書き出しました。", 100, result.path);
+      await showExportResult(result);
+      return;
     }
-    showProgress("書き出しました。", 100, result.path);
-    await showExportResult(result);
   });
 });
 

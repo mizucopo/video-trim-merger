@@ -49,8 +49,8 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
         { "id": id(&second), "exclusions": [] },
     ]))
     .unwrap();
-    let plan = Plan::new(&clips, edits, &warnings).unwrap();
-    let partial = Partial::new(&plan, "音声の部分変換テスト".into(), None).unwrap();
+    let mut plan = Plan::new(&clips, edits, &warnings).unwrap();
+    let partial = Partial::new(&mut plan, "音声の部分変換テスト".into(), None).unwrap();
     let approval = partial.approval.as_ref().unwrap();
     assert_eq!(approval.kind, "partial");
     assert_eq!(approval.changes.len(), 3);
@@ -160,8 +160,9 @@ fn normalizes_incompatible_alac_without_encoding_video() {
         { "id": clips[1].id, "exclusions": [] },
     ]))
     .unwrap();
-    let plan = Plan::new(&clips, requests, &warnings).unwrap();
-    let partial = Partial::new(&plan, needs_encoding(&plan).unwrap(), None).unwrap();
+    let mut plan = Plan::new(&clips, requests, &warnings).unwrap();
+    let reason = needs_encoding(&plan).unwrap();
+    let partial = Partial::new(&mut plan, reason, None).unwrap();
     assert!(
         partial
             .parts

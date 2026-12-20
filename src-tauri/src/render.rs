@@ -49,7 +49,8 @@ pub(crate) fn needs_encoding(plan: &Plan) -> Option<String> {
         let clip = &edit.clip;
         if !simple_tracks(clip) {
             Some(format!("{} に追加トラックがあります。", clip.name))
-        } else if !equal_stream(first.video(), clip.video(), VIDEO_FIELDS)
+        } else if frame_rate(first) != frame_rate(clip)
+            || !equal_stream(first.video(), clip.video(), VIDEO_FIELDS)
             || match (first.audio(), clip.audio()) {
                 (Some(left), Some(right)) => !equal_stream(left, right, AUDIO_FIELDS),
                 (None, None) => false,
@@ -150,6 +151,16 @@ fn frame_rate(clip: &Clip) -> (u32, u32) {
             *num < 1_000_000 && (1.0..=120.0).contains(&(f64::from(*num) / f64::from(*den)))
         })
         .unwrap_or((30, 1))
+}
+
+// Prefer resolution, then frame rate. Changing the reference never changes playback order.
+fn compare_quality(a: &Clip, b: &Clip) -> std::cmp::Ordering {
+    let pixels = |clip: &Clip| u64::from(clip.width) * u64::from(clip.height);
+    let (an, ad) = frame_rate(a);
+    let (bn, bd) = frame_rate(b);
+    pixels(a)
+        .cmp(&pixels(b))
+        .then_with(|| (u64::from(an) * u64::from(bd)).cmp(&(u64::from(bn) * u64::from(ad))))
 }
 
 fn display_size(clip: &Clip) -> Result<(u32, u32), String> {
@@ -267,6 +278,7 @@ impl Encode {
             height: self.height,
             fps: self.fps,
             partial: None,
+            in_band: false,
         }
     }
 
@@ -275,13 +287,13 @@ impl Encode {
         reason: String,
         operation: Option<&Operation>,
     ) -> Result<Self, String> {
-        let first = &plan
+        let reference = plan
             .adopted_edits()
-            .next()
-            .ok_or("採用する区間がありません。")?
-            .clip;
-        let fps = frame_rate(first);
-        let (width, height) = display_size(first)?;
+            .map(|edit| &edit.clip)
+            .reduce(|a, b| if compare_quality(a, b).is_lt() { b } else { a })
+            .ok_or("採用する区間がありません。")?;
+        let fps = frame_rate(reference);
+        let (width, height) = display_size(reference)?;
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return Err("書き出しの解像度を決められません。".into());
         }

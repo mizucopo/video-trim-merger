@@ -1,28 +1,50 @@
-//! HEVC smart cuts for a single progressive, constant-rate, non-reordered track.
-//! hev1 permits in-band parameter sets. Both encoders' headers must be present
-//! at independent access points, including where we switch back to the source.
+//! Smart cuts for progressive, constant-rate video without frame reordering.
+//! avc3 and hev1 allow in-band parameter sets. Require them at every IDR,
+//! including where we switch back from the boundary encoder to the source.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 
+#[derive(Clone, Copy)]
+enum Codec {
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    fn for_target(target: &Value) -> Result<Self, String> {
+        match (
+            target["codec_name"].as_str(),
+            target["codec_tag_string"].as_str(),
+        ) {
+            (Some("h264"), Some("avc1" | "avc3")) if x264_profile(target).is_some() => {
+                Ok(Self::H264)
+            }
+            (Some("hevc"), Some("hvc1" | "hev1")) if target["profile"] == "Main" => Ok(Self::Hevc),
+            _ => Err("切り口の変換に対応していない映像形式またはプロファイルです。".into()),
+        }
+    }
+}
+
 pub(super) struct Section {
+    codec: Codec,
     frames: Range<usize>,
     copy_from: usize,
     step: f64,
 }
 
-const UNSAFE: &str = "HEVC の切断位置、フレーム間隔または独立した再生開始位置を確認できません。";
+const UNSAFE: &str = "映像の切断位置、フレーム間隔または独立した再生開始位置を確認できません。";
 
 pub(super) fn sections(edit: &Edit, packets: &[Packet]) -> Result<Vec<Section>, String> {
     let clip = &edit.clip;
     let target = clip.video();
+    let codec = Codec::for_target(target)?;
     let (num, den) = target_fps(target).ok_or(UNSAFE)?;
     let step = f64::from(den) / f64::from(num);
     if !simple_tracks(clip)
         || !clip.protected_features().is_empty()
         || clip.video_start() != 0.0
         || target["has_b_frames"] != 0
-        || target["profile"] != "Main"
         || !matches!(target["pix_fmt"].as_str(), Some("yuv420p" | "yuvj420p"))
         || !matches!(
             target["field_order"].as_str(),
@@ -30,9 +52,8 @@ pub(super) fn sections(edit: &Edit, packets: &[Packet]) -> Result<Vec<Section>, 
         )
         || !target["side_data_list"].is_null()
         || target["sample_aspect_ratio"] != "1:1"
-        || !matches!(target["codec_tag_string"].as_str(), Some("hvc1" | "hev1"))
     {
-        return Err("HEVC の切り口の変換には、並べ替えのない SDR・Main の映像が必要です。".into());
+        return Err("切り口の変換には、フレームの並べ替えがない SDR 映像が必要です。".into());
     }
     edit.kept
         .iter()
@@ -56,11 +77,8 @@ pub(super) fn sections(edit: &Edit, packets: &[Packet]) -> Result<Vec<Section>, 
                 .iter()
                 .position(|p| p.key)
                 .map_or(end, |n| first + n);
-            // Never expand a boundary conversion to a long stretch without a sync sample.
-            if (copy_from - first) as f64 * step > 2.0 {
-                return Err("切り口から2秒以内に HEVC のコピーを再開できません。".into());
-            }
             Ok(Section {
+                codec,
                 frames,
                 copy_from,
                 step,
@@ -76,8 +94,12 @@ impl Section {
 
     pub(super) fn change(&self) -> Option<String> {
         (self.frames.start < self.copy_from).then(|| {
+            let encoder = match self.codec {
+                Codec::H264 => "H.264（libx264、CRF 18）",
+                Codec::Hevc => "HEVC（libx265、CRF 18）",
+            };
             format!(
-                "映像の {:.6} ～ {:.6} 秒だけを HEVC（libx265、CRF 18）に変換します。",
+                "映像の {:.6} ～ {:.6} 秒だけを {encoder}に変換します。",
                 self.time(self.frames.start),
                 self.time(self.copy_from)
             )
@@ -134,17 +156,13 @@ impl Section {
                 &range.len().to_string(),
             ]);
             if copy {
-                command.args(["-c:v", "copy", "-bsf:v", "hevc_mp4toannexb"]);
+                let filter = match self.codec {
+                    Codec::H264 => "h264_mp4toannexb",
+                    Codec::Hevc => "hevc_mp4toannexb",
+                };
+                command.args(["-c:v", "copy", "-bsf:v", filter]);
             } else {
-                command.args([
-                    "-c:v",
-                    "libx265",
-                    "-crf",
-                    "18",
-                    "-x265-params",
-                    "log-level=error:repeat-headers=1:open-gop=0:bframes=0",
-                ]);
-                configure_color(&mut command, clip.video());
+                configure_encoder(&mut command, clip.video());
             }
             let scale = clip.video()["time_base"]
                 .as_str()
@@ -155,7 +173,7 @@ impl Section {
             command
                 .args([
                     "-tag:v",
-                    "hev1",
+                    tag(clip.video()),
                     "-video_track_timescale",
                     &scale.to_string(),
                     "-movie_timescale",
@@ -193,6 +211,7 @@ impl Section {
             let original = &source[i];
             if (packet.pts - self.time(i - self.frames.start)).abs() > TICK
                 || (packet.length - self.step).abs() > TICK
+                || packet.discard
                 || (copied && packet.key != original.key)
                 || (i == self.frames.start && !packet.key)
             {
@@ -200,20 +219,71 @@ impl Section {
             }
             if packet.key {
                 check_cancelled(operation)?;
-                check_headers(&mut input, packet, copied.then_some(original))?;
+                check_headers(self.codec, &mut input, packet, copied.then_some(original))?;
             } else if copied
                 && (packet.hash != original.hash || !packet.hash.starts_with("SHA256:"))
             {
-                return Err("コピーした HEVC 映像が元のパケットと一致しません。".into());
+                return Err("コピーした映像が元のパケットと一致しません。".into());
             }
         }
         Ok(())
     }
 }
 
-// hevc_mp4toannexb inserts parameter sets before IDR pictures. Validate the
-// length-prefixed NALs and compare the untouched payload with the source hash.
+pub(super) fn tag(target: &Value) -> &'static str {
+    if target["codec_name"] == "h264" {
+        "avc3"
+    } else {
+        "hev1"
+    }
+}
+
+pub(super) fn configure_encoder(command: &mut Command, target: &Value) {
+    if target["codec_name"] == "h264" {
+        command.args([
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-x264-params",
+            "repeat-headers=1:open-gop=0:bframes=0",
+        ]);
+        configure_target(command, target);
+    } else {
+        command.args([
+            "-c:v",
+            "libx265",
+            "-crf",
+            "18",
+            "-x265-params",
+            "log-level=error:repeat-headers=1:open-gop=0:bframes=0",
+        ]);
+        configure_color(command, target);
+    }
+}
+
+pub(super) fn verify_encoded(
+    path: &Path,
+    target: &Value,
+    staged: &[Packet],
+    operation: Option<&Operation>,
+) -> Result<(), String> {
+    let codec = Codec::for_target(target)?;
+    if !staged.first().is_some_and(|p| p.key) {
+        return Err(UNSAFE.into());
+    }
+    let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
+    for packet in staged.iter().filter(|p| p.key) {
+        check_cancelled(operation)?;
+        check_headers(codec, &mut input, packet, None)?;
+    }
+    Ok(())
+}
+
+// The mp4toannexb filters inject parameter sets before IDR pictures. Validate
+// the length-prefixed NALs and compare the original packet with its source hash.
 fn check_headers(
+    codec: Codec,
     input: &mut fs::File,
     packet: &Packet,
     original: Option<&Packet>,
@@ -227,41 +297,73 @@ fn check_headers(
         .seek(SeekFrom::Start(pos))
         .and_then(|_| input.read_exact(&mut bytes))
         .map_err(|e| e.to_string())?;
-    let mut remaining = bytes.as_slice();
-    let mut headers = [false; 3];
+    verify_key(codec, &bytes, original)
+}
+
+fn verify_key(codec: Codec, bytes: &[u8], original: Option<&Packet>) -> Result<(), String> {
+    let size = bytes.len();
+    let mut remaining = bytes;
+    // VPS (HEVC only), SPS, PPS.
+    let mut headers = [matches!(codec, Codec::H264), false, false];
+    let mut first_header = None;
     loop {
         let (len, body) = remaining.split_first_chunk::<4>().ok_or(UNSAFE)?;
         let (nal, rest) = body
             .split_at_checked(u32::from_be_bytes(*len) as usize)
             .ok_or(UNSAFE)?;
-        let kind = (nal.first().ok_or(UNSAFE)? >> 1) & 63;
-        match kind {
-            32..=34 => headers[usize::from(kind - 32)] = true,
-            35 | 39 => (),
-            19 | 20 if headers.iter().all(|&x| x) => break,
+        let first = *nal.first().ok_or(UNSAFE)?;
+        if first & 0x80 != 0 {
+            return Err(UNSAFE.into());
+        }
+        let kind = match codec {
+            Codec::H264 if nal.len() >= 2 => first & 31,
+            Codec::Hevc if nal.len() >= 3 => (first >> 1) & 63,
             _ => return Err(UNSAFE.into()),
+        };
+        let header = match (codec, kind) {
+            (Codec::H264, 7 | 8) => Some(kind - 6),
+            (Codec::Hevc, 32..=34) => Some(kind - 32),
+            (Codec::H264, 6 | 9) | (Codec::Hevc, 35 | 39) => None, // SEI or AUD
+            (Codec::H264, 5) if first & 0x60 != 0 => break,
+            (Codec::Hevc, 19 | 20) => break,
+            _ => return Err(UNSAFE.into()),
+        };
+        if let Some(index) = header {
+            first_header.get_or_insert(size - remaining.len());
+            headers[usize::from(index)] = true;
         }
         remaining = rest;
     }
+    if !headers.iter().all(|&x| x) {
+        return Err(UNSAFE.into());
+    }
     if let Some(source) = original {
+        // An H.264 packet can start with an original SEI or AUD before
+        // the inserted SPS/PPS. Preserve this prefix in the hash as well.
         let (_, original_size) = source.location.ok_or(UNSAFE)?;
-        if original_size < remaining.len() || original_size > size {
+        let begin = first_header.ok_or(UNSAFE)?;
+        let added = size.checked_sub(original_size).ok_or(UNSAFE)?;
+        if added > size - remaining.len() - begin {
             return Err(UNSAFE.into());
         }
         use std::fmt::Write;
         let mut hash = String::from("SHA256:");
-        for byte in Sha256::digest(&bytes[size - original_size..]) {
+        let mut digest = Sha256::new();
+        digest.update(&bytes[..begin]);
+        digest.update(&bytes[begin + added..]);
+        for byte in digest.finalize() {
             write!(hash, "{byte:02x}").unwrap();
         }
         if hash != source.hash {
-            return Err("HEVC のキーフレームを元の映像と照合できません。".into());
+            return Err("キーフレームを元の映像と照合できません。".into());
         }
     }
     Ok(())
 }
 
 pub(super) fn matches(target: &Value, actual: &Value) -> bool {
-    actual["codec_tag_string"] == "hev1"
+    actual["codec_tag_string"] == tag(target)
+        && actual["has_b_frames"] == 0
         && target_fps(target) == target_fps(actual)
         && matches!(
             actual["field_order"].as_str(),
@@ -270,4 +372,63 @@ pub(super) fn matches(target: &Value, actual: &Value) -> bool {
         && VIDEO_FIELDS.iter().all(|&key| {
             matches!(key, "extradata_hash" | "field_order") || target[key] == actual[key]
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercise the packet framing only. The final decoder verifies the pictures.
+    fn avc(types: &[u8]) -> Vec<u8> {
+        types
+            .iter()
+            .flat_map(|&header| [0, 0, 0, 2, header, 0x80])
+            .collect()
+    }
+
+    #[test]
+    fn requires_in_band_parameter_sets_and_an_idr() {
+        let valid = avc(&[0x67, 0x68, 0x65]);
+        verify_key(Codec::H264, &valid, None).unwrap();
+        for bytes in [
+            avc(&[0x67, 0x65]),
+            avc(&[0x68, 0x65]),
+            avc(&[0x67, 0x68, 0x41]),
+            valid[..valid.len() - 1].to_vec(),
+        ] {
+            assert!(verify_key(Codec::H264, &bytes, None).is_err());
+        }
+        let hevc = [32, 33, 34, 20]
+            .into_iter()
+            .flat_map(|kind| [0, 0, 0, 3, kind << 1, 1, 0x80])
+            .collect::<Vec<u8>>();
+        verify_key(Codec::Hevc, &hevc, None).unwrap();
+        assert!(verify_key(Codec::Hevc, &hevc[7..], None).is_err());
+    }
+
+    #[test]
+    fn copied_h264_hash_includes_the_sei_before_the_injected_headers() {
+        use std::fmt::Write;
+        let source = avc(&[0x06, 0x65]);
+        let mut hash = String::from("SHA256:");
+        for byte in Sha256::digest(&source) {
+            write!(hash, "{byte:02x}").unwrap();
+        }
+        let packet = Packet {
+            location: Some((0, source.len())),
+            hash,
+            key: true,
+            discard: false,
+            pts: 0.0,
+            length: 0.04,
+            skip_samples: 0,
+        };
+        let staged = avc(&[0x06, 0x67, 0x68, 0x65]);
+        verify_key(Codec::H264, &staged, Some(&packet)).unwrap();
+        for index in [5, staged.len() - 1] {
+            let mut changed = staged.clone();
+            changed[index] ^= 1;
+            assert!(verify_key(Codec::H264, &changed, Some(&packet)).is_err());
+        }
+    }
 }

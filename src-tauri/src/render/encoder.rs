@@ -98,6 +98,7 @@ pub(crate) struct Target<'a> {
     pub(super) height: u32,
     pub(super) fps: (u32, u32),
     pub(super) partial: Option<&'a Value>,
+    pub(super) in_band: bool,
 }
 
 impl Video {
@@ -110,6 +111,7 @@ impl Video {
             height: 720,
             fps: (30, 1),
             partial: None,
+            in_band: false,
         };
         match Self::select(GpuMode::Enabled, Some(target), &Operation::default())? {
             Self::Gpu(hw) => Ok(hw.name),
@@ -135,6 +137,9 @@ impl Video {
         };
         if target.partial.is_some_and(|s| s["codec_name"] == "hevc") {
             return Ok(Self::Hevc);
+        }
+        if target.in_band {
+            return Ok(Self::Cpu);
         }
         match gpu_mode {
             GpuMode::Enabled => {}
@@ -193,7 +198,7 @@ impl Video {
 
     pub(crate) fn description(&self) -> String {
         match self {
-            Self::Hevc => "映像の切り口を CPU（libx265、CRF 18）で HEVC に変換しました。".into(),
+            Self::Hevc => "必要な映像区間を CPU（libx265、CRF 18）で HEVC に変換しました。".into(),
             Self::Copy => "映像は無劣化でコピーしました。".into(),
             Self::Cpu => "映像を CPU（libx264、CRF 18）で再エンコードしました。".into(),
             Self::Gpu(hw) => format!(

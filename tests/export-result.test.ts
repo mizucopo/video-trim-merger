@@ -75,6 +75,15 @@ async function beginSave(): Promise<void> {
   click("#export");
 }
 
+function trimOneClip(): void {
+  click(".clip-row:nth-child(2) input");
+  click("#add-range");
+  const end = find<HTMLInputElement>("#range-end");
+  end.valueAsNumber = 1;
+  end.dispatchEvent(new Event("change"));
+  responses.set("apply_edits", () => 1);
+}
+
 async function saveSuccessfully(): Promise<void> {
   await beginSave();
   await vi.waitFor(() => expect(dialog("result").open).toBe(true));
@@ -584,6 +593,51 @@ describe("save destination", () => {
   });
 });
 
+describe("single-clip conversion", () => {
+  it.each(["partial", "exclude", "full"])(
+    "exports a prepared %s plan without prompting and displays the edit record",
+    async (kind) => {
+      trimOneClip();
+      const show = vi.spyOn(HTMLDialogElement.prototype, "showModal");
+      const record = { mode: kind, source: "first.mp4" };
+      responses.set("prepare_export", () => ({ reencode: { ...retry, kind } }));
+      responses.set("export_video", () => ({
+        ...result,
+        sources: ["first.mp4"],
+        record: JSON.stringify(record),
+      }));
+
+      await saveSuccessfully();
+
+      expectPreparation([{ id: 0, exclusions: [{ start: 0, end: 1, kind: "manual" }] }]);
+      expect(invoke).toHaveBeenCalledWith(
+        "export_video",
+        expect.objectContaining({ partial: kind !== "full", reencode: kind === "full" }),
+      );
+      expect(show.mock.contexts).toEqual([dialog("result")]);
+      expect(find("#record").textContent).toBe(JSON.stringify(record, null, 2));
+      click("#keep-sources");
+      await expectKept();
+    },
+  );
+
+  it("stops if a retry would repeat the same partial export", async () => {
+    trimOneClip();
+    const partial = { ...retry, kind: "partial" };
+    const exportCalls = () => invoke.mock.calls.filter(([command]) => command === "export_video");
+    responses.set("prepare_export", () => ({ reencode: partial }));
+    responses.set("export_video", () => (exportCalls().length === 1 ? { retry: partial } : result));
+
+    await beginSave();
+
+    await vi.waitFor(() =>
+      expect(find("#status").textContent).toContain("書き出しを完了できませんでした。"),
+    );
+    expect(exportCalls()).toHaveLength(1);
+    expect(document.querySelector("dialog[open]")).toBeNull();
+  });
+});
+
 describe("partial conversion approval", () => {
   it("shows automatic cuts for approval even when both tracks can be copied", async () => {
     const change = "映像を復号できないため、音声とともに自動除外します。";
@@ -746,6 +800,50 @@ describe("cancelling a running operation", () => {
     await vi.waitFor(() => expect(find("#status").textContent).toBe("中止しました。"));
     expect(find<HTMLInputElement>("#settings-use-gpu").disabled).toBe(false);
     expect(find<HTMLInputElement>("#settings-use-gpu").checked).toBe(true);
+  });
+
+  it("retries a single trim automatically and still offers cancellation during full conversion", async () => {
+    trimOneClip();
+    const show = vi.spyOn(HTMLDialogElement.prototype, "showModal");
+    const copy = suspend("export_video");
+    await beginSave();
+    await vi.waitFor(() => expect(copy.operationId).toEqual(expect.any(String)));
+
+    const partial = suspend("export_video");
+    copy.finish({ retry: { ...retry, kind: "partial" } });
+    await vi.waitFor(() => expect(partial.operationId).toEqual(expect.any(String)));
+    partial.progress({ stage: "gpu_unavailable", reason: "GPUエラー" });
+    expect(find("#progress-detail").textContent).toBe("GPUエラー");
+    partial.progress({ stage: "encode", processed: 0.5, duration: 1 });
+    expect(find("#progress-label").textContent).toBe("CPUで再処理中");
+
+    const full = suspend("export_video");
+    const reason = "部分再エンコード後のつなぎ目を検証できませんでした。";
+    partial.finish({ retry: { kind: "full", reason, changes: [] } });
+    await vi.waitFor(() => expect(full.operationId).toEqual(expect.any(String)));
+    full.progress({ stage: "preparing" });
+    full.progress({ stage: "encode", processed: 0.5, duration: 1 });
+    expect(find("#progress-percent").textContent).toBe("50%");
+    expect(find("#status").hidden).toBe(false);
+    expect(find("#status").textContent).toContain("全体の再エンコード");
+    expect(find("#status").textContent).toContain(reason);
+    expect(invoke.mock.calls.filter(([command]) => command === "export_video")).toEqual([
+      ["export_video", expect.objectContaining({ partial: false, reencode: false })],
+      ["export_video", expect.objectContaining({ partial: true, reencode: false })],
+      ["export_video", expect.objectContaining({ partial: false, reencode: true })],
+    ]);
+    expect(show).not.toHaveBeenCalled();
+
+    expect(escape()).toBe(false);
+    expect(find(".gui-confirm[open] .gui-heading").textContent).toContain("全体の再エンコード");
+    click(".gui-confirm[open] [autofocus]");
+    const videoProcessing = "GPUエラーのため CPU（libx264）に切り替えました。";
+    full.finish({ ...result, sources: ["first.mp4"], videoProcessing });
+    await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+    expect(find("#result-video-processing").textContent).toBe(videoProcessing);
+    expect(find("#status").hidden).toBe(true);
+    click("#keep-sources");
+    await expectKept();
   });
 
   it("opens a safely focused confirmation and continues scanning on Esc, close, or Continue", async () => {

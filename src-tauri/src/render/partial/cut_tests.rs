@@ -61,9 +61,9 @@ fn preserves_hevc_and_recovers_original_aac_after_a_bad_size() {
     let path = input.path().join("source.mp4");
     fixture(&path, &[140]);
     let original = fs::read(&path).unwrap();
-    let plan = cut(input.path(), &[(1.2, 1.7)]);
+    let mut plan = cut(input.path(), &[(1.2, 1.7)]);
     let op = Operation::default();
-    let partial = Partial::new(&plan, "cut".into(), Some(&op)).unwrap();
+    let partial = Partial::new(&mut plan, "cut".into(), Some(&op)).unwrap();
     let approval = partial.approval.as_ref().unwrap();
     assert!(
         approval
@@ -118,8 +118,8 @@ fn preserves_hevc_and_recovers_original_aac_after_a_bad_size() {
 fn excluded_damage_does_not_force_video_conversion_and_ambiguous_audio_requires_approval() {
     let input = tempfile::tempdir().unwrap();
     fixture(&input.path().join("source.mp4"), &[140, 160]);
-    let plan = cut(input.path(), &[(2.34, 4.48)]);
-    let partial = Partial::new(&plan, "cut".into(), None).unwrap();
+    let mut plan = cut(input.path(), &[(2.34, 4.48)]);
+    let partial = Partial::new(&mut plan, "cut".into(), None).unwrap();
     assert!(partial.target().is_none());
     assert!(partial.inputs[0].suffix.is_none());
     let folder = tempfile::tempdir().unwrap();
@@ -151,7 +151,8 @@ fn wider_conversion_keeps_verified_audio_when_a_cut_is_between_frames() {
     fixture(&input.path().join("source.mp4"), &[140]);
     let mut plan = cut(input.path(), &[(1.207, 1.707)]);
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    exclude_bad_video(&mut plan, &op).unwrap();
+    let method = ExportMethod::full(&plan, "HEVC の全体変換".into(), &op).unwrap();
     let approval = method.approval().unwrap();
     assert_eq!(approval.kind, "full");
     assert!(approval.reason.contains("HEVC"));
@@ -224,8 +225,8 @@ fn never_inserts_aac_padding_before_a_copyable_section() {
     fixture(&input.path().join("source.mp4"), &[]);
     // The second section starts on both a video key and an AAC boundary.
     // The first one ends 256 samples into an AAC frame.
-    let plan = cut(input.path(), &[(1.2, 1.92)]);
-    let partial = Partial::new(&plan, "cut".into(), None).unwrap();
+    let mut plan = cut(input.path(), &[(1.2, 1.92)]);
+    let partial = Partial::new(&mut plan, "cut".into(), None).unwrap();
     assert!(partial.target().is_none());
     let folder = tempfile::tempdir().unwrap();
     let output = partial
@@ -308,8 +309,8 @@ fn a_missing_aac_frame_is_silent_without_shifting_later_audio() {
         packet_tracks(&rendered.path, &[Some(0)], false, None).unwrap()[0].len(),
         90
     );
-    let trimmed = cut(input.path(), &[(2.0, 4.0)]);
-    let result = Partial::new(&trimmed, "cut".into(), None).unwrap();
+    let mut trimmed = cut(input.path(), &[(2.0, 4.0)]);
+    let result = Partial::new(&mut trimmed, "cut".into(), None).unwrap();
     assert!(result.target().is_none());
 }
 
@@ -388,7 +389,8 @@ fn wider_conversion_does_not_decode_excluded_damage() {
     break_packet(&path, 0, 218..224);
     let mut plan = cut(input.path(), &[(0.307, 0.627), (1.21, 1.24)]);
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    exclude_bad_video(&mut plan, &op).unwrap();
+    let method = ExportMethod::full(&plan, "HEVC の全体変換".into(), &op).unwrap();
     assert_eq!(method.approval().unwrap().kind, "full");
     assert!((plan.duration - 3.96).abs() < 1e-6);
     let stage = tempfile::tempdir().unwrap();
@@ -547,8 +549,8 @@ fn padding_at_a_cut_cannot_shift_a_different_source() {
         {"id":clips[1].id,"exclusions":[]}
     ]))
     .unwrap();
-    let plan = Plan::for_export(&clips, edits, &[]).unwrap();
-    let partial = Partial::new(&plan, "cut".into(), None).unwrap();
+    let mut plan = Plan::for_export(&clips, edits, &[]).unwrap();
+    let partial = Partial::new(&mut plan, "cut".into(), None).unwrap();
     assert!(partial.continuous(0));
     let stage = tempfile::tempdir().unwrap();
     let result = partial
@@ -589,4 +591,249 @@ fn copy_verification_catches_decoder_that_skips_pictures_without_failing() {
     );
     assert_eq!(plan.edits[0].kept[1].end, 1.58);
     assert_eq!(plan.edits[0].kept[2].start, 1.60);
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC and AAC encoders"]
+fn between_frame_trim_keeps_hevc_and_recovers_the_audio_on_the_actual_cut_clock() {
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.mp4");
+    fixture(&path, &[140]);
+    let mut plan = cut(input.path(), &[(1.207, 1.707)]);
+    let op = Operation::default();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let approval = method.approval().unwrap();
+    assert_eq!(approval.kind, "partial", "{}", approval.reason);
+    assert!(
+        approval
+            .changes
+            .iter()
+            .any(|s| s.contains("1.720000 ～ 1.920000"))
+    );
+    assert!(approval.changes.iter().any(|s| s.contains("回収")));
+    let video = method.select_video(GpuMode::Off, &op).unwrap();
+    assert!(matches!(video, Video::Hevc));
+    let stage = tempfile::tempdir().unwrap();
+    let rendered = method
+        .render(&plan, stage.path(), &video, &op, |_| {})
+        .unwrap();
+    let record: Value = serde_json::from_str(&rendered.record).unwrap();
+    assert_eq!(record["adopted"][0]["sourceRange"]["end"], 1.2);
+    assert_eq!(record["adopted"][1]["sourceRange"]["start"], 1.72);
+    assert_eq!(record["excluded"][0]["ranges"][1]["start"], 1.207);
+    assert_eq!(record["excluded"][0]["ranges"][1]["end"], 1.707);
+    verify_audio(&rendered.path, 0.52, 198 * 960);
+    let source = packet_tracks(&path, &[Some(0)], true, None).unwrap();
+    let out = packet_tracks(&rendered.path, &[Some(0)], true, None).unwrap();
+    assert_eq!(out[0].len(), 198);
+    for (i, p) in out[0].iter().enumerate() {
+        if !(60..70).contains(&i) && !p.key {
+            assert_eq!(p.hash, source[0][if i < 60 { i } else { i + 26 }].hash);
+        }
+    }
+}
+
+fn video_only(path: &Path, codec: &str, size: &str, fps: u32) {
+    let mut command = output_command().unwrap();
+    command.args([
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("testsrc2=s={size}:r={fps}:d=4"),
+        "-c:v",
+        codec,
+        "-bf",
+        "0",
+        "-g",
+        "25",
+    ]);
+    if codec == "libx265" {
+        command.args([
+            "-x265-params",
+            "log-level=error:open-gop=0:bframes=0:keyint=25:scenecut=0",
+            "-tag:v",
+            "hvc1",
+        ]);
+    }
+    media::run(command.arg(path)).unwrap();
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC and H.264 encoders"]
+fn merge_preserves_larger_hevc_in_either_order_after_individual_trim_and_repair() {
+    let input = tempfile::tempdir().unwrap();
+    let small = input.path().join("small.mp4");
+    let large = input.path().join("large.mp4");
+    video_only(&small, "libx264", "160x96", 25);
+    video_only(&large, "libx265", "320x192", 25);
+    break_packet(&large, 0, 70..75);
+    let source = packet_tracks(&large, &[Some(0)], true, None).unwrap();
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let id = |name| clips.iter().find(|c| c.name == name).unwrap().id;
+    for high_first in [false, true] {
+        let mut edits = vec![
+            serde_json::json!({"id":id("small.mp4"),"exclusions":[{"start":0.,"end":1.,"kind":"manual"}]}),
+            serde_json::json!({"id":id("large.mp4"),"exclusions":[{"start":0.61,"end":1.39,"kind":"manual"}]}),
+        ];
+        if high_first {
+            edits.reverse();
+        }
+        let mut plan = Plan::for_export(
+            &clips,
+            serde_json::from_value(Value::Array(edits)).unwrap(),
+            &[],
+        )
+        .unwrap();
+        let op = Operation::default();
+        let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+        let approval = method.approval().unwrap();
+        assert_eq!(approval.kind, "partial", "{}", approval.reason);
+        assert!(
+            approval
+                .changes
+                .iter()
+                .any(|s| s.contains("small.mp4") && s.contains("320 × 192"))
+        );
+        assert!(
+            approval
+                .changes
+                .iter()
+                .any(|s| s.contains("large.mp4") && s.contains("1.400000 ～ 2.000000"))
+        );
+        assert!(approval.changes.iter().any(|s| s.contains("自動除外")));
+        let video = method.select_video(GpuMode::Off, &op).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let output = method
+            .render(&plan, stage.path(), &video, &op, |_| {})
+            .unwrap();
+        let probe = media::probe(&output.path).unwrap();
+        assert_eq!(probe.streams[0]["width"], 320);
+        assert_eq!(probe.streams[0]["codec_name"], "hevc");
+        let packets = packet_tracks(&output.path, &[Some(0)], true, None).unwrap();
+        let offset = if high_first { 0 } else { 75 };
+        assert_eq!(packets[0].len(), 150);
+        for (n, i) in (0..15).chain(35..70).chain(75..100).enumerate() {
+            if !(35..50).contains(&i) && !source[0][i].key {
+                assert_eq!(source[0][i].hash, packets[0][n + offset].hash);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 encoder"]
+fn h264_cuts_resume_copying_at_the_next_key() {
+    let input = tempfile::tempdir().unwrap();
+    let source = input.path().join("in.mp4");
+    video_only(&source, "libx264", "160x96", 25);
+    let mut plan = cut(input.path(), &[(0.61, 1.39)]);
+    let op = Operation::default();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    assert_eq!(method.approval().unwrap().kind, "partial");
+    let video = method.select_video(GpuMode::Off, &op).unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let output = method
+        .render(&plan, stage.path(), &video, &op, |_| {})
+        .unwrap();
+    let before = packet_tracks(&source, &[Some(0)], true, None).unwrap();
+    let after = packet_tracks(&output.path, &[Some(0)], true, None).unwrap();
+    assert_eq!(after[0].len(), 80);
+    for i in 50..100 {
+        if !before[0][i].key {
+            assert_eq!(before[0][i].hash, after[0][i - 20].hash);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn faster_clip_sets_the_equal_resolution_merge_clock_without_shifting_its_audio() {
+    let input = tempfile::tempdir().unwrap();
+    for (name, fps, hz) in [("slow.mp4", 25, 500), ("fast.mp4", 30, 1000)] {
+        media::run(
+            output_command()
+                .unwrap()
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size=160x96:rate={fps}:duration=2"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={hz}:sample_rate=48000:duration=2"),
+                    "-c:v",
+                    "libx264",
+                    "-bf",
+                    "0",
+                    "-g",
+                    "25",
+                    "-c:a",
+                    "aac",
+                ])
+                .arg(input.path().join(name)),
+        )
+        .unwrap();
+    }
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let id = |name| clips.iter().find(|c| c.name == name).unwrap().id;
+    let mut plan = Plan::for_export(
+        &clips,
+        serde_json::from_value(serde_json::json!([
+            {"id":id("slow.mp4"),"exclusions":[{"start":1.12,"end":2.0,"kind":"manual"}]},
+            {"id":id("fast.mp4"),"exclusions":[]}
+        ]))
+        .unwrap(),
+        &[],
+    )
+    .unwrap();
+    let op = Operation::default();
+    let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let approval = method.approval().unwrap();
+    assert_eq!(approval.kind, "partial", "{}", approval.reason);
+    let stage = tempfile::tempdir().unwrap();
+    let video = method.select_video(GpuMode::Off, &op).unwrap();
+    let out = method
+        .render(&plan, stage.path(), &video, &op, |_| {})
+        .unwrap();
+    let probe = media::probe(&out.path).unwrap();
+    assert_eq!(probe.streams[0]["avg_frame_rate"], "30/1");
+    let after = packet_tracks(&out.path, &[Some(0)], true, None).unwrap();
+    let before = packet_tracks(&input.path().join("fast.mp4"), &[Some(0)], true, None).unwrap();
+    // The second tone must start on the rounded picture join, including
+    // the silence that fills the last fraction of the previous frame.
+    let audio = media::run(
+        output_command()
+            .unwrap()
+            .arg("-i")
+            .arg(&out.path)
+            .args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"]),
+    )
+    .unwrap();
+    let join = 34 * 48000 / 30;
+    let samples = audio.as_chunks::<2>().0;
+    let energy = |samples: &[[u8; 2]]| {
+        samples
+            .iter()
+            .map(|s| f64::from(i16::from_le_bytes(*s)).abs())
+            .sum::<f64>()
+            / samples.len() as f64
+    };
+    assert!(energy(&samples[join - 480..join - 120]) < 150.);
+    assert!(energy(&samples[join + 120..join + 480]) > 1000.);
+    assert_eq!(after[0].len(), 94);
+    for (a, b) in after[0][34..].iter().zip(&before[0]) {
+        if !b.key {
+            assert_eq!(a.hash, b.hash);
+        }
+    }
+    let record: Value = serde_json::from_str(&out.record).unwrap();
+    assert!(
+        (record["adopted"][1]["outputRange"]["start"]
+            .as_f64()
+            .unwrap()
+            - 34. / 30.)
+            .abs()
+            < 0.000001
+    );
 }

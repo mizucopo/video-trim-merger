@@ -427,6 +427,7 @@ fn pending_or_failed_probes_only_affect_video_conversion() {
             height: 1080,
             fps: (30000, 1001),
             partial: None,
+            in_band: false,
         };
         let video = Video::select(mode, Some(target), &operation).unwrap();
         assert!(matches!(video, Video::Fallback(_)));
