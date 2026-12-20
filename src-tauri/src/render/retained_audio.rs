@@ -7,6 +7,21 @@ const AAC_FRAME: u64 = 1024;
 
 mod repair;
 
+// MP4 trims the last decoded AAC frame at the end of the track only.
+// A short packet inside a join still decodes to a full 1024 samples.
+pub(super) fn partial_aac_frame<'a>(
+    stream: &Value,
+    duration: f64,
+    mut copied: impl Iterator<Item = &'a Packet>,
+) -> bool {
+    stream["codec_name"] == "aac"
+        && stream["profile"] == "LC"
+        && number(stream, "sample_rate").is_some_and(|rate| {
+            !((duration * rate).round() as u64).is_multiple_of(AAC_FRAME)
+                || copied.any(|p| !p.discard && (p.length * rate).round() as u64 != AAC_FRAME)
+        })
+}
+
 // Ranges are on the original video clock, in whole samples. A demuxer
 // stop may require recovery even when every sample is ultimately readable.
 pub(super) struct Suffix {

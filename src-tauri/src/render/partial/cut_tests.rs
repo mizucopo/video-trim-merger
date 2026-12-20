@@ -837,3 +837,92 @@ fn faster_clip_sets_the_equal_resolution_merge_clock_without_shifting_its_audio(
             < 0.000001
     );
 }
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn whole_clip_aac_padding_never_delays_the_next_tone() {
+    let input = tempfile::tempdir().unwrap();
+    for (name, length, hz) in [("a.mp4", 1.16, 400), ("b.mp4", 2.2, 530)] {
+        media::run(
+            output_command()
+                .unwrap()
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size=160x96:rate=25:duration={length}"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={hz}:sample_rate=48000:duration={length}"),
+                    "-c:v",
+                    "libx264",
+                    "-bf",
+                    "0",
+                    "-g",
+                    "5",
+                    "-c:a",
+                    "aac",
+                ])
+                .arg(input.path().join(name)),
+        )
+        .unwrap();
+    }
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let id = |name| clips.iter().find(|c| c.name == name).unwrap().id;
+    let op = Operation::default();
+    for trim in [false, true] {
+        let exclusions = if trim {
+            serde_json::json!([{"start":0.,"end":0.2,"kind":"manual"}])
+        } else {
+            serde_json::json!([])
+        };
+        let mut plan = Plan::for_export(
+            &clips,
+            serde_json::from_value(serde_json::json!([
+                {"id":id("a.mp4"),"exclusions":[]},
+                {"id":id("b.mp4"),"exclusions":exclusions}
+            ]))
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+        assert!(matches!(method, ExportMethod::Copy));
+        assert!(matches!(
+            method.render(&plan, stage.path(), &Video::Copy, &op, |_| {}),
+            Err(RenderError::Invalid(_))
+        ));
+        let method = ExportMethod::after_copy(&mut plan, "join".into(), &op).unwrap();
+        let video = method.select_video(GpuMode::Off, &op).unwrap();
+        assert!(matches!(video, Video::Copy));
+        let stage = tempfile::tempdir().unwrap();
+        let rendered = method
+            .render(&plan, stage.path(), &video, &op, |_| {})
+            .unwrap();
+        let audio = media::run(
+            output_command()
+                .unwrap()
+                .arg("-i")
+                .arg(&rendered.path)
+                .args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"]),
+        )
+        .unwrap();
+        let samples = audio.as_chunks::<2>().0;
+        let expected = (plan.duration * 48000.).round() as usize;
+        assert!((expected..expected + 1024).contains(&samples.len()));
+        // 1.16s ends 384 samples into an AAC frame. A copied tail would
+        // insert another 640 samples before the 530 Hz tone.
+        let phase = samples[55680 + 2400..55680 + 26400]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let time = (i + 2400) as f64 / 48000.;
+                f64::from(i16::from_le_bytes(*s)) * (std::f64::consts::TAU * 530. * time).sin()
+            })
+            .sum::<f64>()
+            / 24000.;
+        assert!(phase > 1800., "{phase}");
+    }
+}

@@ -366,7 +366,13 @@ fn missing_staged_file_is_not_a_timing_mismatch() {
 fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
     let input = tempfile::tempdir().unwrap();
     for (name, size) in [("large.mp4", "640x360"), ("small.mp4", "320x180")] {
-        fixture(&input.path().join(name), "", size, "2025-11-19T12:00:00Z");
+        crate::render::tests::fixture_with_duration(
+            &input.path().join(name),
+            "",
+            size,
+            "2025-11-19T12:00:00Z",
+            1.92,
+        );
     }
     let (mut clips, warnings) = media::discover(input.path()).unwrap();
     // Simulate a language tag present at inspection but missing from the remuxed audio.

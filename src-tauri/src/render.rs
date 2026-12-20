@@ -481,6 +481,7 @@ pub(crate) fn copy(
     let mut entries = Vec::new();
     let mut list = String::from("ffconcat version 1.0\n");
     let mut expected = [Vec::new(), Vec::new()];
+    let part_count: usize = plan.adopted_edits().map(|edit| edit.kept.len()).sum();
     let mut drop_audio = Vec::new();
     let mut all_audio = 0;
     let mut start_offset = 0.0_f64;
@@ -548,6 +549,19 @@ pub(crate) fn copy(
                 {
                     return Err(RenderError::Invalid(format!(
                         "{} の採用区間で音声の連続性を確認できません。",
+                        clip.name
+                    )));
+                }
+                if track == 1
+                    && index + 1 < part_count
+                    && retained_audio::partial_aac_frame(
+                        clip.audio().unwrap(),
+                        span.length(),
+                        selected.clone(),
+                    )
+                {
+                    return Err(RenderError::Invalid(format!(
+                        "{} の末尾をそのままつなぐと、AAC の余分なサンプルで後続の音声が遅れます。",
                         clip.name
                     )));
                 }
@@ -1408,6 +1422,16 @@ mod tests {
     }
 
     pub(super) fn fixture(path: &Path, video_filter: &str, size: &str, date: &str) {
+        fixture_with_duration(path, video_filter, size, date, 2.0);
+    }
+
+    pub(super) fn fixture_with_duration(
+        path: &Path,
+        video_filter: &str,
+        size: &str,
+        date: &str,
+        duration: f64,
+    ) {
         media::run(
             output_command()
                 .unwrap()
@@ -1415,13 +1439,13 @@ mod tests {
                     "-f",
                     "lavfi",
                     "-i",
-                    &format!("testsrc2=size={size}:rate=25:duration=2{video_filter}"),
+                    &format!("testsrc2=size={size}:rate=25:duration={duration}{video_filter}"),
                 ])
                 .args([
                     "-f",
                     "lavfi",
                     "-i",
-                    "sine=frequency=600:sample_rate=48000:duration=2",
+                    &format!("sine=frequency=600:sample_rate=48000:duration={duration}"),
                 ])
                 .args([
                     "-c:v",
@@ -1493,7 +1517,8 @@ mod tests {
         fs::create_dir(&subfolder).unwrap();
         let second = subfolder.join("second.mp4");
         fixture(&first, "", "160x90", "2025-11-19T12:00:00Z");
-        fixture(&second, ",negate", "160x90", "2025-11-20T12:00:00Z");
+        // The first file in playback order ends on an AAC boundary (90 frames).
+        fixture_with_duration(&second, ",negate", "160x90", "2025-11-20T12:00:00Z", 1.92);
         fs::copy(&first, root.join("fully-excluded.mp4")).unwrap();
         fs::copy(&first, root.join("unselected.mp4")).unwrap();
         let (clips, warnings) = media::discover(&root).unwrap();
@@ -1569,7 +1594,8 @@ mod tests {
         let first = child.join("最初 & #1.mp4");
         fixture(&first, "", "160x90", "2025-11-19T12:00:00Z");
         let second = directory.path().join("後の動画.mp4");
-        fixture(&second, ",negate", "160x90", "2025-11-20T12:00:00Z");
+        // The first file in playback order ends on an AAC boundary (90 frames).
+        fixture_with_duration(&second, ",negate", "160x90", "2025-11-20T12:00:00Z", 1.92);
         let (clips, warnings) = media::discover(directory.path()).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(clips.len(), 2);
@@ -1610,7 +1636,7 @@ mod tests {
                 .unwrap(),
             first.canonicalize().unwrap()
         );
-        assert_eq!(record["adopted"][1]["outputRange"]["end"], 4.0);
+        assert_eq!(record["adopted"][1]["outputRange"]["end"], 3.92);
         assert!(clips.iter().all(|clip| clip.verify().is_ok()));
     }
 

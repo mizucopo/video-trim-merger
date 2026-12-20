@@ -8,7 +8,7 @@ fn fixture(path: &Path, color: &str, tone: u32, rate: u32, audio_duration: f64) 
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("color=c={color}:s=160x90:r=30:d=2"),
+                &format!("color=c={color}:s=160x90:r=30:d=1.6"),
                 "-f",
                 "lavfi",
                 "-i",
@@ -16,7 +16,7 @@ fn fixture(path: &Path, color: &str, tone: u32, rate: u32, audio_duration: f64) 
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("sine=f={}:r=48000:d=2", tone * 2),
+                &format!("sine=f={}:r=48000:d=1.6", tone * 2),
                 "-map",
                 "0:v",
                 "-map",
@@ -39,8 +39,9 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     let input = tempfile::tempdir().unwrap();
     let first = input.path().join("z-short-audio.mp4");
     let second = input.path().join("a-full-audio.mp4");
-    fixture(&first, "blue", 440, 44_100, 1.94);
-    fixture(&second, "red", 660, 48_000, 2.0);
+    // 1.6 seconds at 48 kHz ends on an AAC boundary (75 frames).
+    fixture(&first, "blue", 440, 44_100, 1.54);
+    fixture(&second, "red", 660, 48_000, 1.6);
     let (clips, warnings) = media::discover(input.path()).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let id = |path: &Path| clips.iter().find(|clip| clip.path == path).unwrap().id;
@@ -69,7 +70,7 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     assert_eq!(record["mode"], "partialReencode");
     assert_eq!(record["adopted"][0]["source"], "z-short-audio.mp4");
     assert_eq!(record["adopted"][1]["source"], "a-full-audio.mp4");
-    assert_eq!(record["adopted"][1]["outputRange"]["start"], 2.0);
+    assert_eq!(record["adopted"][1]["outputRange"]["start"], 1.6);
 
     let indexes = [Some(0), Some(1), Some(2)];
     let original_first = packet_tracks(&first, &indexes, true, None).unwrap();
@@ -100,7 +101,7 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     let output_tail = &output[1][output[1].len() - second_audio.len()..];
     for (original, actual) in second_audio.into_iter().zip(output_tail) {
         assert_eq!(actual.hash, original.hash);
-        assert!((actual.pts - original.pts - 2.0).abs() <= TICK);
+        assert!((actual.pts - original.pts - 1.6).abs() <= TICK);
     }
 
     let decoded = media::run(
@@ -120,9 +121,9 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
             .max()
             .unwrap()
     };
-    assert!(peak(1910, 1925) > 1_000);
-    assert!(peak(1970, 1990) < 64);
-    assert!(peak(2010, 2030) > 1_000);
+    assert!(peak(1510, 1525) > 1_000);
+    assert!(peak(1570, 1590) < 64);
+    assert!(peak(1610, 1630) > 1_000);
     assert!(clips.iter().all(|clip| clip.verify().is_ok()));
 }
 
