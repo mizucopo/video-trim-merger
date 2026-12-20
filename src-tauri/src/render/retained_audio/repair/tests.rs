@@ -213,9 +213,8 @@ fn preserves_timing_after_unreadable_mp4_and_recovered_adts_packets() {
             start: 1.1,
             end: 1.3
         }));
-        let (description, count) = suffix.description(edit);
-        assert_eq!(count, 2);
-        assert!(description.contains("1.109333 ～ 1.194667"));
+        assert_eq!(suffix.gap_count(edit.kept[0]), 2);
+        assert!(suffix.description(edit).contains("1.109333 ～ 1.194667"));
         let pcm = read_repaired(edit, &suffix);
         assert!(pcm[52 * 1024..56 * 1024].iter().all(|&s| s == 0));
         assert!(pcm[78 * 1024..79 * 1024].iter().all(|&s| s == 0));

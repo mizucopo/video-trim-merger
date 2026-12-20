@@ -778,9 +778,31 @@ fn h264_cuts_resume_copying_at_the_next_key() {
 
 #[test]
 #[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
-fn faster_clip_sets_the_equal_resolution_merge_clock_without_shifting_its_audio() {
+fn approval_omits_missing_samples_trimmed_by_the_output_frame_clock() {
     let input = tempfile::tempdir().unwrap();
-    for (name, fps, hz) in [("slow.mp4", 25, 500), ("fast.mp4", 30, 1000)] {
+    // 27 frames at 25 fps become 32 frames at 30 fps. The last 8 ms of
+    // missing audio fall outside the 1.0667 s actually used for this part.
+    mixed_fps_clips(input.path(), 1.072);
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let id = |name| clips.iter().find(|c| c.name == name).unwrap().id;
+    let edits = serde_json::from_value(serde_json::json!([
+        {"id":id("slow.mp4"),"exclusions":[{"start":1.08,"end":2.0,"kind":"manual"}]},
+        {"id":id("fast.mp4"),"exclusions":[]}
+    ]))
+    .unwrap();
+    let mut plan = Plan::for_export(&clips, edits, &[]).unwrap();
+    let partial = Partial::new(&mut plan, "test".into(), None, &mut |_| {}).unwrap();
+    assert_eq!(partial.approval.unwrap().silenced_ranges, 0);
+    let full = Encode::new(&plan, "test".into(), None, &mut |_| {}).unwrap();
+    assert!(!full.approval.blocked());
+    assert_eq!(full.approval.silenced_ranges, 0);
+}
+
+fn mixed_fps_clips(folder: &Path, slow_audio: f64) {
+    for (name, fps, hz, duration) in [
+        ("slow.mp4", 25, 500, slow_audio),
+        ("fast.mp4", 30, 1000, 2.),
+    ] {
         media::run(
             output_command()
                 .unwrap()
@@ -792,7 +814,7 @@ fn faster_clip_sets_the_equal_resolution_merge_clock_without_shifting_its_audio(
                     "-f",
                     "lavfi",
                     "-i",
-                    &format!("sine=frequency={hz}:sample_rate=48000:duration=2"),
+                    &format!("sine=frequency={hz}:sample_rate=48000:duration={duration}"),
                     "-c:v",
                     "libx264",
                     "-bf",
@@ -802,10 +824,17 @@ fn faster_clip_sets_the_equal_resolution_merge_clock_without_shifting_its_audio(
                     "-c:a",
                     "aac",
                 ])
-                .arg(input.path().join(name)),
+                .arg(folder.join(name)),
         )
         .unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn faster_clip_sets_the_equal_resolution_merge_clock_without_shifting_its_audio() {
+    let input = tempfile::tempdir().unwrap();
+    mixed_fps_clips(input.path(), 2.);
     let (clips, _) = media::discover(input.path()).unwrap();
     let id = |name| clips.iter().find(|c| c.name == name).unwrap().id;
     let mut plan = Plan::for_export(

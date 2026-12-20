@@ -355,22 +355,15 @@ impl Encode {
         }
         let (video_changes, excluded_ranges) = plan.video_changes();
         changes.extend(video_changes);
-        let mut silenced_ranges = 0;
         let mut recovered = std::collections::HashMap::new();
         let count = plan.adopted_edits().count();
         for (index, edit) in plan.adopted_edits().enumerate() {
             let detail = clip_detail(index, count, &edit.clip);
             match retained_audio::for_full(edit, operation, progress, &detail) {
-                Ok(None) => {
-                    if audio && edit.clip.audio().is_none() {
-                        silenced_ranges += edit.kept.len();
-                    }
-                }
+                Ok(None) => (),
                 Ok(Some(suffix)) => {
                     if edit.kept.iter().any(|&span| suffix.affects(span)) {
-                        let (description, gaps) = suffix.description(edit);
-                        silenced_ranges += gaps;
-                        changes.push(description);
+                        changes.push(suffix.description(edit));
                     }
                     recovered.insert(edit.clip.id, Ok(suffix));
                 }
@@ -393,14 +386,14 @@ impl Encode {
             .filter(|(_, edit)| recovered.get(&edit.clip.id).is_some_and(Result::is_err))
             .map(|(index, _)| index + 1)
             .collect();
-        let settings = Self {
+        let mut settings = Self {
             recovered,
             approval: Approval {
                 kind: "full",
                 reason,
                 changes,
                 excluded_ranges,
-                silenced_ranges,
+                silenced_ranges: 0,
                 unverified_audio_sources,
             },
             width,
@@ -408,7 +401,24 @@ impl Encode {
             fps,
             audio,
         };
-        settings.encode_timeline(plan)?;
+        let mut timeline = settings.encode_timeline(plan)?.into_iter();
+        if audio && !settings.approval.blocked() {
+            for edit in plan.adopted_edits() {
+                let recovered = settings.recovered.get(&edit.clip.id);
+                for (entry, _) in timeline.by_ref().take(edit.kept.len()) {
+                    let samples = round_to_samples(entry.output_range.end)
+                        - round_to_samples(entry.output_range.start);
+                    let used = retained_audio::output_span(
+                        entry.source_range,
+                        samples as f64 / f64::from(SAMPLE_RATE),
+                    );
+                    settings.approval.silenced_ranges += match recovered {
+                        Some(Ok(suffix)) => suffix.gap_count(used),
+                        _ => retained_audio::full_padding_ranges(&edit.clip, used),
+                    };
+                }
+            }
+        }
         Ok(settings)
     }
 

@@ -259,18 +259,21 @@ impl Partial {
                         audio_tracks.push(Track::Encode { audio_end });
                     }
                 }
-                // A short tail on several tracks still affects one retained interval.
-                if audio_tracks
-                    .iter()
-                    .any(|track| matches!(track, Track::Encode { audio_end: Some(_) }))
-                {
+                let duration = merge_duration(video, clip.video(), span);
+                let used = retained_audio::output_span(span, duration);
+                if let Some(suffix) = &input.input.suffix {
+                    silenced_ranges += suffix.gap_count(used);
+                } else if audio_tracks.iter().any(|track| {
+                    matches!(track, Track::Encode { audio_end: Some(end) } if *end < used.end - 0.000_001)
+                }) {
+                    // A short tail on several tracks still affects one interval.
                     silenced_ranges += 1;
                 }
                 let part = Part {
                     piece: Piece::Whole,
                     source,
                     span,
-                    duration: merge_duration(video, clip.video(), span),
+                    duration,
                     video: video_track,
                     splice,
                     audio: audio_tracks,
@@ -286,9 +289,7 @@ impl Partial {
             if let Some(suffix) = &input.input.suffix
                 && input.edit.kept.iter().any(|&span| suffix.affects(span))
             {
-                let (description, gaps) = suffix.description(input.edit);
-                silenced_ranges += gaps;
-                changes.push(description);
+                changes.push(suffix.description(input.edit));
             }
             if video_count > 0 {
                 changes.push(format!(

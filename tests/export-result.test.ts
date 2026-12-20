@@ -819,6 +819,18 @@ describe("export approval", () => {
     },
   );
 
+  it("does not claim a cut for a copy-only adjustment without automatic exclusions", async () => {
+    responses.set("prepare_export", () => ({
+      reencode: { ...retry, kind: "exclude", changes: ["キーフレームに再生設定を付加します。"] },
+    }));
+    click("#export");
+    await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+    expect(find(".gui-confirm .gui-heading").textContent).toBe("連結の確認");
+    expect(find(".gui-confirm .gui-message").textContent).toBe("再エンコードせずに連結します。");
+    expect(dialog("confirm").querySelector(":scope > ul")).toBeNull();
+    click(".gui-confirm [autofocus]");
+  });
+
   it("shows automatic cuts for approval even when both tracks can be copied", async () => {
     const change = "映像を復号できないため、音声とともに自動除外します。";
     responses.set("prepare_export", () => ({

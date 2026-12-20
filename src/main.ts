@@ -1293,10 +1293,10 @@ function exportSummary(plan: Reencode, previousMode?: ExportMode) {
   }
   if (plan.kind === "exclude") {
     return {
-      title: "自動除外の確認",
+      title: plan.excludedRanges ? "自動除外の確認" : "連結の確認",
       message: plan.excludedRanges
         ? "読み取れる区間を再エンコードせずに連結します。"
-        : "切り位置を調整し、再エンコードせずに連結します。",
+        : "再エンコードせずに連結します。",
     };
   }
   if (previousMode === "partial" || previousMode === "exclude") {
