@@ -327,19 +327,21 @@ export function mountGui({ main, header, settings, version, translate: t = japan
     const modal = document.querySelector("dialog[open]");
     if (!modal && !stopAction && !(event.repeat && escapeHeld)) return;
     escapeHeld = true;
+    const target = event.target instanceof Element ? event.target.closest("dialog") : null;
+    // The updater handles Escape itself, including when mounted without this GUI.
+    if (target?.id === "app-update-dialog") return;
     event.stopImmediatePropagation();
     if (event.isComposing || event.keyCode === 229 || event.repeat) {
       event.preventDefault();
       return;
     }
     // Native Escape can dismiss a whole group of dialogs opened without another user gesture.
-    const target = event.target instanceof Element ? event.target.closest("dialog") : null;
     if (target && dialogs.has(target)) {
       event.preventDefault();
       target.close();
       return;
     }
-    // Settings, the updater and other dialogs keep their own native cancel behavior.
+    // Settings and other dialogs keep their own native cancel behavior.
     if (modal) return;
     event.preventDefault();
     confirmStop();

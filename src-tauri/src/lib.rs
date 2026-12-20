@@ -387,6 +387,7 @@ struct Scan {
 struct ScannedClip {
     id: usize,
     ranges: Vec<Span>,
+    unscanned: Vec<Span>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -436,20 +437,22 @@ async fn scan_caps(
             };
             report(None);
             let mut processed = 0.0;
-            let ranges = media::scan_caps(clip, Some(operation), |seconds| {
+            let scan = media::scan_caps(clip, Some(operation), |seconds| {
                 processed = seconds;
                 report(Some(seconds));
             });
             operation.check_cancelled()?;
-            let outcome = match ranges {
-                Ok(ranges) => ScannedClip {
+            let outcome = match scan {
+                Ok(scan) => ScannedClip {
                     id: clip.id,
-                    ranges,
+                    ranges: scan.ranges,
+                    unscanned: scan.unscanned,
                     error: None,
                 },
                 Err(error) => ScannedClip {
                     id: clip.id,
                     ranges: Vec::new(),
+                    unscanned: Vec::new(),
                     error: Some(error),
                 },
             };

@@ -96,7 +96,7 @@ showPercent.addEventListener("change", () => {
   }
 });
 
-start.addEventListener("click", () => {
+function startConversion() {
   progress.value = 0;
   showProgress();
   state.textContent = "変換中";
@@ -119,5 +119,17 @@ start.addEventListener("click", () => {
     if (!gui.settingsDialog?.open) start.focus();
   }
   gui.setStopAction(() => finish("変換を中止しました"));
+}
+
+start.addEventListener("click", () => {
+  const language = options.get("confirm");
+  if (language !== "ja" && language !== "en") return startConversion();
+
+  const labels =
+    language === "ja"
+      ? { title: "変換を開始しますか？", cancelLabel: "いいえ", confirmLabel: "はい" }
+      : { title: "Start conversion?", cancelLabel: "No", confirmLabel: "Yes" };
+  const dialog = gui.confirm({ ...labels, onConfirm: startConversion });
+  dialog.lang = language;
 });
 stop.addEventListener("click", gui.confirmStop);

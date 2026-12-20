@@ -646,6 +646,7 @@ pub(crate) fn probe_with_operation(
 
 #[derive(Default)]
 struct BoxFlags {
+    media_data: Vec<std::ops::Range<u64>>,
     spatial: bool,
     hdr: bool,
 }
@@ -676,6 +677,9 @@ fn container_metadata(path: &Path) -> io::Result<BoxFlags> {
                 io::ErrorKind::InvalidData,
                 "不正な MP4 ボックスです。",
             ));
+        }
+        if &header[4..] == b"mdat" {
+            flags.media_data.push(offset + header_size..offset + size);
         }
         if matches!(&header[4..], b"moov" | b"uuid" | b"meta") {
             scan_box_flags((&mut file).take(size - header_size), &mut flags)?;
@@ -1071,6 +1075,10 @@ fn abrupt_boundary(inside: Luma, outside: Luma, next: Option<Luma>) -> bool {
 }
 
 fn cap_ranges(frames: &[Luma], duration: f64) -> Vec<Span> {
+    cap_ranges_at(frames, duration, |index| index as f64 / SAMPLE_RATE as f64)
+}
+
+fn cap_ranges_at(frames: &[Luma], end_time: f64, time: impl Fn(usize) -> f64) -> Vec<Span> {
     let mut candidates = Vec::new();
     let mut index = 0;
     while index < frames.len() {
@@ -1088,7 +1096,7 @@ fn cap_ranges(frames: &[Luma], duration: f64) -> Vec<Span> {
             index += 1;
         }
         let end = index;
-        if end - start < SAMPLE_RATE || high - low > 4.0 || (start == 0 && end == frames.len()) {
+        if high - low > 4.0 || (start == 0 && end == frames.len()) {
             continue;
         }
 
@@ -1110,11 +1118,11 @@ fn cap_ranges(frames: &[Luma], duration: f64) -> Vec<Span> {
         }
 
         let span = Span {
-            start: start as f64 / SAMPLE_RATE as f64,
+            start: time(start),
             end: if end == frames.len() {
-                duration
+                end_time
             } else {
-                (end as f64 / SAMPLE_RATE as f64).min(duration)
+                time(end).min(end_time)
             },
         };
         if span.length() >= 1.0 {
@@ -1124,71 +1132,11 @@ fn cap_ranges(frames: &[Luma], duration: f64) -> Vec<Span> {
     candidates
 }
 
-pub(crate) fn scan_caps(
-    clip: &Clip,
-    operation: Option<&Operation>,
-    mut on_progress: impl FnMut(f64),
-) -> Result<Vec<Span>, String> {
-    check_cancelled(operation)?;
-    clip.verify()?;
-    let mut command = ffmpeg()?;
-    input_options(command.args(["-v", "error", "-nostdin", "-xerror"]))
-        .arg("-i")
-        .arg(&clip.path)
-        .args([
-            "-map",
-            &format!("0:{}", clip.video_index()),
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-        ])
-        .arg(format!(
-            "setpts=PTS-STARTPTS,fps={SAMPLE_RATE}:start_time=0,scale=64:36:flags=area,format=gray"
-        ))
-        .args([
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "-threads:v",
-            "1",
-            "pipe:1",
-        ]);
+mod scan;
+pub(crate) use scan::scan_caps;
 
-    let mut last_progress: Option<(Instant, f64)> = None;
-    // FFmpeg puts each normalized sample on a fixed playback timeline starting at zero.
-    let scanned_seconds =
-        |sample_count: usize| (sample_count as f64 / SAMPLE_RATE as f64).min(clip.duration);
-    let frames = run_streaming(&mut command, operation, |mut stdout| {
-        let mut frames = Vec::new();
-        let mut pixels = [0; SAMPLE_BYTES];
-        while stdout.read(&mut pixels[..1])? != 0 {
-            stdout.read_exact(&mut pixels[1..])?;
-            frames.push(Luma::sample(&pixels));
-            let seconds = scanned_seconds(frames.len());
-            let now = Instant::now();
-            if last_progress.is_none_or(|(last, previous)| {
-                seconds > previous && now.duration_since(last) >= SCAN_PROGRESS_INTERVAL
-            }) {
-                on_progress(seconds);
-                last_progress = Some((now, seconds));
-            }
-        }
-        Ok(frames)
-    })?;
-    if frames.is_empty() {
-        return Err("スキャンに使える映像フレームがありません。".into());
-    }
-    clip.verify()?;
-    let seconds = scanned_seconds(frames.len());
-    if last_progress.is_none_or(|(_, previous)| seconds > previous) {
-        on_progress(seconds);
-    }
-    let ranges = cap_ranges(&frames, clip.duration);
-    check_cancelled(operation)?;
-    Ok(ranges)
-}
+#[cfg(test)]
+mod scan_tests;
 
 pub(crate) fn thumbnail(clip: &Clip, time: f64, destination: &Path) -> Result<(), String> {
     if !time.is_finite() || time < 0.0 || time >= clip.duration {
@@ -1605,13 +1553,14 @@ mod tests {
             assert_eq!(cancelled.unwrap_err(), CANCELLED);
 
             let mut progress = Vec::new();
-            let ranges = scan_caps(&clip, Some(&Operation::default()), |seconds| {
+            let scan = scan_caps(&clip, Some(&Operation::default()), |seconds| {
                 progress.push(seconds);
             })
             .unwrap();
 
+            assert!(scan.unscanned.is_empty());
             assert_eq!(
-                ranges,
+                scan.ranges,
                 [Span {
                     start: 0.0,
                     end: 2.0

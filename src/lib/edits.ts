@@ -11,7 +11,7 @@ export type Clip = {
 };
 
 export type Range = { start: number; end: number };
-export type Exclusion = Range & { kind: "cap" | "manual"; reason?: string };
+export type Exclusion = Range & { kind: "cap" | "unscanned" | "manual"; reason?: string };
 
 export function moveClip(ids: readonly number[], from: number, to: number): number[] {
   if (!ids.includes(from) || !ids.includes(to) || from === to) return [...ids];
