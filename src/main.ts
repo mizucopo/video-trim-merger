@@ -14,7 +14,8 @@ import {
 } from "./lib/edits";
 
 type Folder = { root: string; clips: Clip[]; warnings: string[] };
-type Scan = { clips: { id: number; ranges: Range[]; error?: string | null }[] };
+type ScannedClip = { id: number; ranges: Range[]; unscanned?: Range[]; error?: string | null };
+type Scan = { clips: ScannedClip[] };
 type ScanProgress = {
   index: number;
   count: number;
@@ -795,12 +796,11 @@ ui.timelineFit.addEventListener("click", () => setTimelineZoom(0));
 ui.timelineScroll.addEventListener("scroll", renderTimelineViewport);
 window.addEventListener("resize", renderTimelineViewport);
 
-function kindLabel(kind: Exclusion["kind"]): string {
-  return kind === "cap" ? "キャップ候補" : "手動追加";
-}
+const kindLabels = { cap: "レンズキャップ", unscanned: "未検査", manual: "手作業" };
 
 function rangeStyle(node: HTMLElement, range: Range, duration: number): void {
-  node.style.left = percent(range.start, duration);
+  // Keep even a subpixel range at the end of a long clip visible inside the track.
+  node.style.left = `min(${percent(range.start, duration)}, 100% - var(--min-range-width))`;
   node.style.width = percent(range.end - range.start, duration);
   node.classList.toggle("narrow", (range.end - range.start) / duration < 0.11);
 }
@@ -814,11 +814,20 @@ function renderRanges(): void {
   placeholder.disabled = true;
   ui.rangePicker.replaceChildren(
     placeholder,
-    ...ranges.map((range, index) => new Option(rangeTitle(range), String(index))),
+    ...ranges.map((range, index) => {
+      const option = new Option(rangeTitle(range), String(index));
+      option.className = range.kind;
+      return option;
+    }),
   );
   ui.rangePicker.value = activeRange < 0 ? "" : String(activeRange);
-  ui.editorNote.textContent =
-    clip && !order.includes(clip.id) ? "この動画を結合対象にすると編集できます。" : "";
+  const selected = ranges[activeRange];
+  ui.rangePicker.className = selected?.kind ?? "";
+  if (clip && !order.includes(clip.id))
+    ui.editorNote.textContent = "この動画を結合対象にすると編集できます。";
+  else if (selected?.kind === "unscanned")
+    ui.editorNote.textContent = "プレビューで再生できても書き出せない場合があります。";
+  else ui.editorNote.textContent = "";
   for (const [index, range] of ranges.entries()) {
     if (!clip) break;
     const item = document.createElement("div");
@@ -828,18 +837,15 @@ function renderRanges(): void {
     rangeStyle(item, range, clip.duration);
     const button = document.createElement("button");
     button.type = "button";
-    const label = kindLabel(range.kind);
     button.title = rangeTitle(range);
     button.setAttribute("aria-label", button.title);
     button.setAttribute("aria-pressed", index === activeRange ? "true" : "false");
     const name = document.createElement("span");
-    name.textContent = label;
+    name.textContent = kindLabels[range.kind];
     button.append(name);
     button.addEventListener("click", () => {
       if (busy) return;
-      activeRange = index;
-      seekTo(range.start);
-      renderRanges();
+      selectRange(index);
       ui.ranges
         .querySelector<HTMLButtonElement>(`[data-range="${index}"] button`)
         ?.focus({ preventScroll: true });
@@ -872,16 +878,17 @@ function renderRangeInputs(): void {
   const range = activeExclusions()[activeRange];
   ui.rangeControls.hidden = range === undefined;
   if (!range) return;
-  ui.rangeKind.textContent = kindLabel(range.kind);
+  ui.rangeKind.textContent = kindLabels[range.kind];
   ui.rangeKind.className = `range-kind ${range.kind}`;
-  ui.rangeStart.value = String(Number(range.start.toFixed(3)));
-  ui.rangeEnd.value = String(Number(range.end.toFixed(3)));
+  const precision = range.kind === "unscanned" ? 6 : 3;
+  ui.rangeStart.value = String(Number(range.start.toFixed(precision)));
+  ui.rangeEnd.value = String(Number(range.end.toFixed(precision)));
   ui.rangeReason.hidden = range.kind !== "manual";
   ui.rangeReason.value = range.reason ?? "";
 }
 
 function rangeTitle(range: Exclusion): string {
-  return `${kindLabel(range.kind)} ${formatTime(range.start, true)} – ${formatTime(range.end, true)}`;
+  return `${kindLabels[range.kind]} ${formatTime(range.start, true)} – ${formatTime(range.end, true)}`;
 }
 
 function editRange(index: number, edge: "start" | "end", time: number): Exclusion | undefined {
@@ -1095,6 +1102,67 @@ ui.chooseFolder.addEventListener("click", () => {
   });
 });
 
+function setExclusions(id: number, ranges: Exclusion[]): void {
+  if (ranges.length) exclusions.set(id, ranges);
+  else exclusions.delete(id);
+  markExclusionsEdited(id);
+}
+
+function replaceDetectedRanges(id: number, caps: Range[], unscanned: Range[]): void {
+  const detected = [
+    ...caps.map((range): Exclusion => ({ ...range, kind: "cap" })),
+    ...unscanned.map((range): Exclusion => ({ ...range, kind: "unscanned" })),
+  ].sort((a, b) => a.start - b.start);
+  const existing = rangesFor(id);
+  const previous = existing.filter((range) => range.kind !== "manual");
+  if (
+    previous.length === detected.length &&
+    previous.every(({ kind, start, end }, index) => {
+      const range = detected[index];
+      return range?.kind === kind && start === range.start && end === range.end;
+    })
+  )
+    return;
+  setExclusions(id, [...detected, ...existing.filter((range) => range.kind === "manual")]);
+}
+
+function applyScanResults(scan: Scan): void {
+  let count = 0;
+  let inspected = false;
+  const incomplete: string[] = [];
+  const errors: string[] = [];
+  for (const { id, ranges, unscanned = [], error } of scan.clips) {
+    const clip = clips.get(id);
+    if (error) {
+      errors.push(`${clip?.relativePath ?? id}　${error}`);
+      continue;
+    }
+    count += ranges.length;
+    const allMissing = unscanned[0]?.start === 0 && unscanned[0].end === clip?.duration;
+    if (!allMissing) inspected = true;
+    if (unscanned.length) {
+      const label = allMissing ? "全区間が未検査" : `未検査 ${unscanned.length}区間`;
+      incomplete.push(`${clip?.relativePath ?? id}　${label}`);
+    }
+    replaceDetectedRanges(id, ranges, unscanned);
+  }
+  activeRange = -1;
+  renderRanges();
+  if (inspected && !incomplete.length && !errors.length) {
+    showProgress(`${count}件のキャップ候補を検出しました。`, 100);
+    return;
+  }
+  ui.progress.hidden = true;
+  let summary = "映像をまったく検査できませんでした。";
+  if (inspected) {
+    summary = count
+      ? `検査済みの範囲でキャップ候補を${count}件検出しました。`
+      : "検査済みの範囲にキャップ候補はありませんでした。";
+  }
+  if (incomplete.length) summary += "未検査の部分を除外区間に追加しました。";
+  status([summary, ...incomplete, ...errors].join("\n"), errors.length > 0);
+}
+
 ui.scan.addEventListener("click", () => {
   void run("", async () => {
     status();
@@ -1112,40 +1180,7 @@ ui.scan.addEventListener("click", () => {
         );
       },
     );
-    let count = 0;
-    const errors: string[] = [];
-    for (const outcome of scan.clips) {
-      if (outcome.error) {
-        const clip = clips.get(outcome.id);
-        errors.push(`${clip?.relativePath ?? outcome.id}　${outcome.error}`);
-        continue;
-      }
-      count += outcome.ranges.length;
-      const existing = rangesFor(outcome.id);
-      const previousCaps = existing.filter((range) => range.kind === "cap");
-      if (
-        previousCaps.length === outcome.ranges.length &&
-        previousCaps.every(({ start, end }, index) => {
-          const range = outcome.ranges[index];
-          return range !== undefined && start === range.start && end === range.end;
-        })
-      )
-        continue;
-      exclusions.set(outcome.id, [
-        ...outcome.ranges.map((range): Exclusion => ({ ...range, kind: "cap" })),
-        ...existing.filter((range) => range.kind === "manual"),
-      ]);
-      markExclusionsEdited(outcome.id);
-    }
-    activeRange = -1;
-    renderRanges();
-    const summary = `${count}件のキャップ候補を検出しました。`;
-    if (errors.length) {
-      ui.progress.hidden = true;
-      status([summary, ...errors].join("\n"), true);
-    } else {
-      showProgress(summary, 100);
-    }
+    applyScanResults(scan);
   });
 });
 
@@ -1154,23 +1189,23 @@ ui.addRange.addEventListener("click", () => {
   if (!clip || !order.includes(clip.id)) return;
   const range: Exclusion = { ...addRange(currentTime(), clip.duration), kind: "manual" };
   const next = [...activeExclusions(), range];
-  exclusions.set(clip.id, next);
+  setExclusions(clip.id, next);
   activeRange = next.length - 1;
   revealTimelineTime(range.start, clip.duration);
-  markExclusionsEdited(clip.id);
   renderRanges();
   ui.rangeStart.focus({ preventScroll: true });
 });
-ui.rangePicker.addEventListener("change", () => {
-  const index = Number(ui.rangePicker.value);
+function selectRange(index: number): void {
   const range = activeExclusions()[index];
   const clip = activeClip();
   if (!clip || !range || busy) return;
   activeRange = index;
-  seekTo(range.start);
+  if (range.kind === "unscanned") editPreview(range.start);
+  else seekTo(range.start);
   revealTimelineTime(range.start, clip.duration);
   renderRanges();
-});
+}
+ui.rangePicker.addEventListener("change", () => selectRange(Number(ui.rangePicker.value)));
 ui.rangeReason.addEventListener("input", () => {
   const clip = activeClip();
   const range = activeExclusions()[activeRange];
@@ -1183,12 +1218,11 @@ ui.rangeReason.addEventListener("input", () => {
 });
 ui.removeRange.addEventListener("click", () => {
   if (activeId === null || activeRange < 0) return;
-  exclusions.set(
+  setExclusions(
     activeId,
     activeExclusions().filter((_, index) => index !== activeRange),
   );
   activeRange = -1;
-  markExclusionsEdited(activeId);
   renderRanges();
   ui.addRange.focus({ preventScroll: true });
 });

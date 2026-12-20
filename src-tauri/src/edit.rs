@@ -7,6 +7,7 @@ use crate::media::{Clip, Span};
 #[serde(rename_all = "camelCase")]
 enum ExclusionKind {
     Cap,
+    Unscanned,
     Manual,
     #[serde(skip_deserializing)]
     CorruptVideo,
@@ -102,6 +103,9 @@ impl Plan {
                 {
                     exclusion.reason = Some(
                         match exclusion.kind {
+                            ExclusionKind::Unscanned => {
+                                "レンズキャップ検出時に映像を検査できなかった区間"
+                            }
                             ExclusionKind::Cap => "プレビューで確認したレンズキャップ候補",
                             ExclusionKind::CorruptVideo | ExclusionKind::FrameBoundary => {
                                 return Err("自動除外区間は手動指定できません。".into());

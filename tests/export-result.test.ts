@@ -107,6 +107,13 @@ async function chooseTwoVideos(): Promise<void> {
   click(".clip-row:nth-child(2) input");
 }
 
+async function scanVideos(): Promise<void> {
+  const button = find<HTMLButtonElement>("#scan-caps");
+  expect(button.disabled).toBe(false);
+  button.click();
+  await vi.waitFor(() => expect(button.disabled).toBe(false));
+}
+
 beforeEach(async () => {
   vi.resetModules();
   invoke.mockReset();
@@ -183,18 +190,12 @@ describe("saving with exclusion edits", () => {
 
     let ranges: { start: number; end: number }[] = [];
     responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges }] }));
-    const scan = async (): Promise<void> => {
-      const button = find<HTMLButtonElement>("#scan-caps");
-      expect(button.disabled).toBe(false);
-      button.click();
-      await vi.waitFor(() => expect(button.disabled).toBe(false));
-    };
-    await scan();
+    await scanVideos();
     expect(find("#progress-label").textContent).toBe("0件のキャップ候補を検出しました。");
     expectSingleSaveBlocked();
 
     ranges = [{ start: 0, end: 1 }];
-    await scan();
+    await scanVideos();
     expect(find("#export-hint").hidden).toBe(true);
     expectApplyGuidance();
 
@@ -205,7 +206,7 @@ describe("saving with exclusion edits", () => {
     expectPreparation([{ id: 0, exclusions: [{ start: 0, end: 1, kind: "cap" }] }]);
 
     ranges = [];
-    await scan();
+    await scanVideos();
     expectSingleSaveBlocked();
   });
 
@@ -344,21 +345,121 @@ describe("saving with exclusion edits", () => {
     const cap = { start: 0, end: 1 };
     let ranges = [cap];
     responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges }] }));
-    const scan = async (): Promise<void> => {
-      click("#scan-caps");
-      await vi.waitFor(() => expect(find<HTMLButtonElement>("#scan-caps").disabled).toBe(false));
-    };
-
-    await scan();
+    await scanVideos();
     expectApplyGuidance();
     click("#apply-edits");
     await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
-    await scan();
+    await scanVideos();
     expect(find("#apply-state").textContent).toContain("除外適用済み");
 
     ranges = [];
-    await scan();
+    await scanVideos();
     expectApplyGuidance();
+  });
+
+  it("seeks to a short unscanned tail and only undoes that range, keeping overlapping edits", async () => {
+    click("#add-range");
+    const reason = find<HTMLInputElement>("#range-reason");
+    reason.value = "手ブレ";
+    reason.dispatchEvent(new Event("input"));
+    const cap = { start: 0, end: 1 };
+    const tail = { start: 1.966633, end: 2 };
+    responses.set("scan_caps", () => ({
+      clips: [
+        { id: 0, ranges: [cap], unscanned: [tail] },
+        { id: 1, ranges: [], unscanned: [] },
+      ],
+    }));
+    await scanVideos();
+    expect(find("#task-progress").hidden).toBe(true);
+    expect(find("#status").textContent).toContain("検査済みの範囲でキャップ候補を1件");
+    expect(find("#status").textContent).toContain("first.mp4　未検査 1区間");
+    for (const [kind, label] of [
+      ["cap", "レンズキャップ"],
+      ["unscanned", "未検査"],
+      ["manual", "手作業"],
+    ] as const) {
+      expect(find(`#range-picker option.${kind}`).textContent).toContain(label);
+      expect(find(`.exclusion.${kind} button`).getAttribute("aria-label")).toContain(label);
+    }
+    const picker = find<HTMLSelectElement>("#range-picker");
+    picker.value = find<HTMLOptionElement>("option.unscanned").value;
+    picker.dispatchEvent(new Event("change"));
+    expect(picker.className).toBe("unscanned");
+    expect(find("#range-kind").textContent).toBe("未検査");
+    expect(find<HTMLInputElement>("#range-start").valueAsNumber).toBe(tail.start);
+    expect(find("#editor-note").textContent).toContain("書き出せない場合");
+    const player = find<HTMLVideoElement>("#player");
+    player.dispatchEvent(new Event("loadedmetadata"));
+    expect(player.currentTime).toBe(tail.start);
+    expectApplyGuidance();
+    click("#apply-edits");
+    await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
+    const detected = { ...cap, kind: "cap" };
+    const manual = { start: 0, end: 2, kind: "manual", reason: "手ブレ" };
+    expect(invoke).toHaveBeenCalledWith("apply_edits", {
+      clips: [
+        { id: 0, exclusions: [detected, { ...tail, kind: "unscanned" }, manual] },
+        untrimmedClips[1],
+      ],
+    });
+    await scanVideos();
+    expect(find("#apply-state").textContent).toContain("除外適用済み");
+    player.currentTime = 0;
+    click(".exclusion.unscanned button");
+    expect(player.currentTime).toBe(tail.start);
+    click("#remove-range");
+    expect(document.querySelector("option.unscanned")).toBeNull();
+    expectApplyGuidance();
+    click("#apply-edits");
+    await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
+    expect(invoke).toHaveBeenLastCalledWith("apply_edits", {
+      clips: [{ id: 0, exclusions: [detected, manual] }, untrimmedClips[1]],
+    });
+  });
+
+  it("distinguishes a completely unscanned result and keeps exclusions after preview errors", async () => {
+    const full = { start: 0, end: 2 };
+    responses.set("scan_caps", () => ({
+      clips: [0, 1].map((id) => ({ id, ranges: [], unscanned: [full] })),
+    }));
+    await scanVideos();
+    expect(find("#status").textContent).toContain("まったく検査できませんでした");
+    expect(find("#status").textContent).not.toContain("0件");
+    click(".exclusion.unscanned button");
+    const player = find("#player");
+    player.dispatchEvent(new Event("error"));
+    player.dispatchEvent(new Event("error"));
+    expect(find("#preview-empty").textContent).toContain("プレビューできません");
+    expect(find("#range-kind").textContent).toBe("未検査");
+    click(".clip-row:nth-child(2) button");
+    expect(find("option.unscanned").textContent).toContain("00:00:00.00 – 00:00:02.00");
+  });
+
+  it("does not exclude a failed command or report normal zero results on an incomplete scan", async () => {
+    const failure = { id: 1, ranges: [], error: "FFmpeg を起動できません。" };
+    responses.set("scan_caps", () => ({
+      clips: [{ id: 0, ranges: [], unscanned: [{ start: 1, end: 2 }] }, failure],
+    }));
+    await scanVideos();
+    expect(find("#status").textContent).toContain("検査済みの範囲にキャップ候補はありません");
+    expect(find("#status").textContent).not.toContain("0件");
+    expect(find("#status").textContent).toContain(failure.error);
+    expect(find("option.unscanned").textContent).toContain("未検査");
+    click(".clip-row:nth-child(2) button");
+    expect(find("#range-picker").hidden).toBe(true);
+    responses.set("scan_caps", () => ({ clips: [{ ...failure, id: 0 }, failure] }));
+    await scanVideos();
+    expect(find("#status").textContent).not.toContain("0件");
+    expect(find("#status").textContent).not.toContain("追加しました");
+    click(".clip-row:first-child button");
+    expect(find("option.unscanned").textContent).toContain("未検査");
+    responses.set("scan_caps", () => ({
+      clips: [0, 1].map((id) => ({ id, ranges: [], unscanned: [] })),
+    }));
+    await scanVideos();
+    expect(find("#range-picker").hidden).toBe(true);
+    expect(find("#progress-label").textContent).toBe("0件のキャップ候補を検出しました。");
   });
 });
 
@@ -899,7 +1000,9 @@ describe("cancelling a running operation", () => {
   });
 
   it("waits for scan cleanup, keeps the applied exclusions, and allows a fresh scan", async () => {
-    responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges: [{ start: 0, end: 1 }] }] }));
+    responses.set("scan_caps", () => ({
+      clips: [{ id: 0, ranges: [{ start: 0, end: 1 }], unscanned: [{ start: 1.9, end: 2 }] }],
+    }));
     const scanButton = find<HTMLButtonElement>("#scan-caps");
     scanButton.click();
     await vi.waitFor(() => expect(scanButton.disabled).toBe(false));

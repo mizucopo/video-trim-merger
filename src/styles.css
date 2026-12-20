@@ -385,28 +385,34 @@ video {
   pointer-events: none;
 }
 .exclusion {
+  --min-range-width: 6px;
   position: absolute;
   top: 0;
   bottom: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  min-width: 3px;
+  min-width: var(--min-range-width);
   background: color-mix(in srgb, var(--range) 45%, transparent);
   border: 1px solid var(--range-edge);
   box-shadow: 0 0 0 1px #fff;
   border-radius: 4px;
   pointer-events: auto;
 }
-.exclusion.cap,
-.range-kind.cap {
+.editor .cap {
   --range: #ffca78;
   --range-edge: #995000;
 }
-.exclusion.manual,
-.range-kind.manual {
-  --range: #f7a7ae;
+.editor .unscanned {
+  --range: #90ccff;
+  --range-edge: #135595;
+}
+.editor .manual {
+  --range: #ffaacb;
   --range-edge: #b42149;
+}
+.exclusion.unscanned.narrow:not(.selected) {
+  z-index: 1;
 }
 .exclusion.selected {
   z-index: 2;
@@ -433,7 +439,7 @@ video {
 .range-kind {
   width: fit-content;
   background: var(--range);
-  color: #231a0e;
+  color: var(--gui-text);
   font-size: var(--gui-note);
   font-weight: 680;
   border-radius: 4px;
@@ -498,6 +504,16 @@ video {
   justify-content: space-between;
   margin-top: 9px;
   flex-wrap: wrap;
+}
+#range-picker {
+  max-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+#range-picker:is(.cap, .unscanned, .manual),
+#range-picker option:not(:disabled) {
+  background-color: var(--range);
+  color: var(--gui-text);
+  border-color: var(--range-edge);
 }
 .range-controls,
 .main-actions {
