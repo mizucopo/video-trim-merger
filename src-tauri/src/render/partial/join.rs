@@ -52,8 +52,11 @@ pub(super) fn verify(
     target: &Value,
     in_band: bool,
     operation: Option<&Operation>,
+    progress: &mut dyn FnMut(Progress),
+    detail: &str,
 ) -> Result<(), RenderError> {
     check_cancelled(operation)?;
+    progress(Progress::step("つなぎ目の映像設定を確認中", detail));
     let parent = left.parent().ok_or_else(invalid)?;
     let name = |path: &Path| {
         path.file_name()
@@ -120,8 +123,26 @@ pub(super) fn verify(
     if let Some((1, scale)) = target["time_base"].as_str().and_then(|v| ratio(v, '/')) {
         command.args(["-video_track_timescale", &scale.to_string()]);
     }
-    run_with_progress(command.arg(&path), operation, None, |_| {})?;
-    let staged = packet_tracks(&path, &[Some(0)], false, operation)?;
+    let duration = (tail + head) as f64 * step;
+    run_with_progress(
+        command.arg(&path),
+        operation,
+        None,
+        timed_progress(
+            progress,
+            "つなぎ目の検証用映像を連結中",
+            detail,
+            0.,
+            duration,
+        ),
+    )?;
+    let staged = packet_tracks_with_progress(
+        &path,
+        &[Some(0)],
+        false,
+        operation,
+        timed_progress(progress, "つなぎ目の時刻を検証中", detail, 0., duration),
+    )?;
     if staged[0].len() != tail + head
         || !staged[0][0].key
         || !staged[0][tail].key
@@ -138,7 +159,18 @@ pub(super) fn verify(
     // A decoder can skip pictures and still exit successfully. Count frames
     // both in continuous playback and on a direct seek to the new GOP.
     for (position, expected) in [(None, tail + head), (Some(join + step / 2.), head)] {
-        verify_decode(&path, position, expected, operation)?;
+        let label = if position.is_none() {
+            "つなぎ目の再生を検証中"
+        } else {
+            "つなぎ目のシークを検証中"
+        };
+        verify_decode(
+            &path,
+            position,
+            expected,
+            operation,
+            counted_progress(progress, label, detail, expected, "フレーム"),
+        )?;
     }
     Ok(())
 }
@@ -148,6 +180,7 @@ fn verify_decode(
     position: Option<f64>,
     expected: usize,
     operation: Option<&Operation>,
+    mut report: impl FnMut(usize),
 ) -> Result<(), RenderError> {
     let mut decode = output_command()?;
     decode.args([
@@ -172,12 +205,20 @@ fn verify_decode(
         "null",
         "-",
     ]);
-    let progress =
-        media::run_with_operation(&mut decode, operation).map_err(RenderError::verification)?;
-    let decoded = String::from_utf8_lossy(&progress)
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("frame=")?.trim().parse::<usize>().ok());
+    let decoded = media::run_streaming(&mut decode, operation, |reader| {
+        let mut decoded = None;
+        for line in reader.split(b'\n') {
+            if let Some(count) = String::from_utf8_lossy(&line?)
+                .strip_prefix("frame=")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+            {
+                decoded = Some(count);
+                report(count);
+            }
+        }
+        Ok(decoded)
+    })
+    .map_err(RenderError::verification)?;
     if decoded != Some(expected) {
         return Err(invalid());
     }
@@ -229,14 +270,14 @@ mod tests {
         fixture(&right, 1);
         let before = fs::read(&left).unwrap();
         let target = &media::probe(&left).unwrap().streams[0];
-        verify(&left, &right, target, false, None).unwrap();
-        verify(&right, &left, target, false, None).unwrap();
+        verify(&left, &right, target, false, None, &mut |_| {}, "").unwrap();
+        verify(&right, &left, target, false, None, &mut |_| {}, "").unwrap();
         // An avc1 track without in-band parameter sets cannot be safely
         // relabelled as avc3 for a switch to a different encoder.
         let mut switched = target.clone();
         switched["codec_tag_string"] = "avc3".into();
         assert!(matches!(
-            verify(&left, &right, &switched, true, None),
+            verify(&left, &right, &switched, true, None, &mut |_| {}, ""),
             Err(RenderError::Incompatible(_))
         ));
         assert_eq!(fs::read(&left).unwrap(), before);
@@ -261,11 +302,11 @@ mod tests {
         // Damage outside the sampled window remains the final verifier's job.
         wipe(&mut data, 12);
         fs::write(&left, &data).unwrap();
-        verify(&left, &right, target, false, None).unwrap();
+        verify(&left, &right, target, false, None, &mut |_| {}, "").unwrap();
         wipe(&mut data, 49);
         fs::write(&left, &data).unwrap();
         assert!(matches!(
-            verify(&left, &right, target, false, None),
+            verify(&left, &right, target, false, None, &mut |_| {}, ""),
             Err(RenderError::Invalid(_))
         ));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);

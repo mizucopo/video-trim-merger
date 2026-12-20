@@ -303,9 +303,16 @@ impl Partial {
                 && (matches!(part.video, Track::Encode { .. })
                     || matches!(self.parts[index - 1].video, Track::Encode { .. }))
             {
-                progress(Progress::step("区間のつなぎ目を検証中", detail));
                 let left = folder.join(part_name(index - 1));
-                if let Err(error) = join::verify(&left, &path, &target, self.in_band, operation) {
+                if let Err(error) = join::verify(
+                    &left,
+                    &path,
+                    &target,
+                    self.in_band,
+                    operation,
+                    &mut progress,
+                    &detail,
+                ) {
                     // The mismatch could be on either side of the transition.
                     checked.ready.remove(&(index - 1));
                     checked.ready.remove(&index);

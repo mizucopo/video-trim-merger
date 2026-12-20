@@ -1168,6 +1168,7 @@ fn packets(
     Ok([tracks.next().unwrap(), tracks.next().unwrap()])
 }
 
+#[cfg(test)]
 fn packet_tracks(
     path: &Path,
     indexes: &[Option<usize>],
@@ -1285,6 +1286,14 @@ fn parse_packets(
         let Some(track) = index.and_then(track_for) else {
             continue;
         };
+        // Only the first selected stream supplies the clock. A missing
+        // DTS may invalidate the copy without preventing measurement.
+        if track == 0
+            && !flags.contains('D')
+            && let Some(time) = pts.filter(|v| v.is_finite())
+        {
+            on_time(time);
+        }
         let (Some(pts), Some(dts), Some(length)) = (pts, dts, length) else {
             invalid = true;
             continue;
@@ -1296,11 +1305,6 @@ fn parse_packets(
             || last_dts[track].is_some_and(|last| dts <= last)
         {
             invalid = true;
-        }
-        // The first selected stream supplies the clock. Ignore leading
-        // audio, discarded packets and timestamps of unrelated streams.
-        if track == 0 && !flags.contains('D') && !invalid {
-            on_time(pts);
         }
         last_dts[track] = Some(dts);
         last_padding[track] = discard_padding;
@@ -1526,6 +1530,16 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn missing_dts_rejects_copy_but_does_not_hide_later_packet_times() {
+        let probe = b"packet|stream_index=0|pts_time=0|dts_time=N/A|duration_time=1\n\
+                      packet|stream_index=0|pts_time=1|dts_time=1|duration_time=1\n";
+        let mut times = Vec::new();
+        let (_, invalid) = parse_packets(&probe[..], &[Some(0)], |pts| times.push(pts)).unwrap();
+        assert!(invalid);
+        assert_eq!(times.last(), Some(&1.));
     }
 
     #[test]

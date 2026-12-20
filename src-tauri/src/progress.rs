@@ -136,7 +136,9 @@ pub(crate) fn counted_progress(
         Progress::step(label, detail)
     });
     move |completed| {
-        if completed <= total && clock.advance(completed as f64) {
+        if total > 0
+            && (completed == total || (completed < total && clock.advance(completed as f64)))
+        {
             progress(update(completed));
         }
     }

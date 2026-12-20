@@ -220,8 +220,19 @@ impl Section {
         let prepared = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
         let cut = prepared.path().join("cut.mp4");
         self.write_piece(edit, &cut, lead.clone(), false, operation, progress)?;
-        progress(Progress::step("切り口を検証中", &edit.clip.name));
-        let packets = packet_tracks(&cut, &[Some(0)], false, operation)?;
+        let packets = packet_tracks_with_progress(
+            &cut,
+            &[Some(0)],
+            false,
+            operation,
+            timed_progress(
+                progress,
+                "切り口を検証中",
+                &edit.clip.name,
+                0.,
+                self.time(lead.len()),
+            ),
+        )?;
         if packets[0].len() != lead.len()
             || packets[0].iter().enumerate().any(|(i, p)| {
                 p.discard
@@ -243,10 +254,17 @@ impl Section {
                 operation,
                 progress,
             )?;
-            progress(Progress::step("切り口のつなぎ目を検証中", &edit.clip.name));
             let mut target = edit.clip.video().clone();
             target["codec_tag_string"] = tag(edit.clip.video()).into();
-            super::join::verify(&cut, &copy, &target, true, operation)?;
+            super::join::verify(
+                &cut,
+                &copy,
+                &target,
+                true,
+                operation,
+                progress,
+                &edit.clip.name,
+            )?;
         }
         Ok(Some(prepared))
     }
@@ -509,13 +527,24 @@ mod tests {
                 let edit = &mut plan.edits[0];
                 let section = sections(edit, &packets[0]).unwrap().pop().unwrap();
                 assert_eq!(section.copy_from, 30);
+                let mut events = Vec::new();
                 let prepared = section
-                    .prepare(edit, input.path(), None, &mut |_| {})
+                    .prepare(edit, input.path(), None, &mut |event| events.push(event))
                     .unwrap()
                     .unwrap();
+                assert!(events.iter().any(|event| matches!(event,
+                    Progress::Timed { label: "切り口を検証中", duration, .. } if (*duration - time(1)).abs() < TICK
+                )));
                 let cut = prepared.path().join("cut.mp4");
                 let encoded = fs::read(&cut).unwrap();
                 if end > 30 {
+                    assert!(events.iter().any(|event| matches!(event,
+                        Progress::Timed { label: "つなぎ目の時刻を検証中", processed: Some(t), .. } if *t > 0.
+                    )));
+                    assert!(events.iter().any(|event| matches!(event,
+                        Progress::Counted { label: "つなぎ目の再生を検証中", completed, total, .. }
+                        if completed == total && *total == 1 + (end - 30).min(3)
+                    )));
                     let preview = prepared.path().join("copy.mp4");
                     let probe = packet_tracks(&preview, &[Some(0)], false, None).unwrap();
                     assert_eq!(probe[0].len(), (end - 30).min(3));
