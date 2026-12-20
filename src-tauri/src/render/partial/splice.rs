@@ -115,13 +115,135 @@ impl Section {
             .then(|| self.time(self.copy_from - self.frames.start))
     }
 
+    fn write_piece(
+        &self,
+        edit: &Edit,
+        path: &Path,
+        range: Range<usize>,
+        copy: bool,
+        operation: Option<&Operation>,
+    ) -> Result<(), RenderError> {
+        let clip = &edit.clip;
+        let mut command = output_command()?;
+        let start = self.time(range.start);
+        // Seek at or slightly after the key's timestamp for stream copy;
+        // rounding down by a microsecond can select the previous GOP.
+        let seek = if copy { start + 0.000_001 } else { start };
+        let _bounded;
+        if !copy && !edit.video_damage.is_empty() {
+            command.arg("-copyts");
+            let span = Span {
+                start,
+                end: self.time(range.end),
+            };
+            _bounded = damaged_video::bounded_input(
+                &mut command,
+                edit,
+                span,
+                start,
+                path.parent().unwrap(),
+            )?;
+            command.args(["-filter:v", "trim=start=0,setpts=PTS-STARTPTS"]);
+        } else {
+            media::input_options(&mut command)
+                .args(["-ss", &format!("{seek:.6}"), "-i"])
+                .arg(&clip.path);
+        }
+        command.args([
+            "-map",
+            &format!("0:{}", clip.video_index()),
+            "-frames:v",
+            &range.len().to_string(),
+        ]);
+        if copy {
+            let filter = match self.codec {
+                Codec::H264 => "h264_mp4toannexb",
+                Codec::Hevc => "hevc_mp4toannexb",
+            };
+            command.args(["-c:v", "copy", "-bsf:v", filter]);
+        } else {
+            configure_encoder(&mut command, clip.video());
+        }
+        let scale = clip.video()["time_base"]
+            .as_str()
+            .and_then(|v| ratio(v, '/'))
+            .filter(|&(n, _)| n == 1)
+            .ok_or_else(|| RenderError::Invalid(UNSAFE.into()))?
+            .1;
+        command
+            .args([
+                "-tag:v",
+                tag(clip.video()),
+                "-video_track_timescale",
+                &scale.to_string(),
+                "-movie_timescale",
+                "1000000",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+            ])
+            .arg(path);
+        run_with_progress(&mut command, operation, None, |_| {})?;
+        Ok(())
+    }
+
+    fn preview_end(&self) -> usize {
+        self.copy_from.saturating_add(3).min(self.frames.end)
+    }
+
+    // Test the actual handoff before copying the remainder of a long recording.
+    // Keep the encoded frames in the export's temporary directory for final muxing.
+    pub(super) fn prepare(
+        &self,
+        edit: &Edit,
+        parent: &Path,
+        operation: Option<&Operation>,
+    ) -> Result<Option<tempfile::TempDir>, RenderError> {
+        check_cancelled(operation)?;
+        let lead = self.frames.start..self.copy_from;
+        if lead.is_empty() {
+            return Ok(None);
+        }
+        let prepared = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+        let cut = prepared.path().join("cut.mp4");
+        self.write_piece(edit, &cut, lead.clone(), false, operation)?;
+        let packets = packet_tracks(&cut, &[Some(0)], false, operation)?;
+        if packets[0].len() != lead.len()
+            || packets[0].iter().enumerate().any(|(i, p)| {
+                p.discard
+                    || (p.pts - self.time(i)).abs() > TICK
+                    || (p.length - self.step).abs() > TICK
+            })
+        {
+            return Err(RenderError::Incompatible(UNSAFE.into()));
+        }
+        verify_encoded(&cut, edit.clip.video(), &packets[0], operation)
+            .map_err(RenderError::Incompatible)?;
+        if self.copies() {
+            let copy = prepared.path().join("copy.mp4");
+            self.write_piece(
+                edit,
+                &copy,
+                self.copy_from..self.preview_end(),
+                true,
+                operation,
+            )?;
+            let mut target = edit.clip.video().clone();
+            target["codec_tag_string"] = tag(edit.clip.video()).into();
+            super::join::verify(&cut, &copy, &target, true, operation)?;
+        }
+        Ok(Some(prepared))
+    }
+
     pub(super) fn stage(
         &self,
         edit: &Edit,
         folder: &Path,
         operation: Option<&Operation>,
+        prepared: Option<&Path>,
     ) -> Result<PathBuf, RenderError> {
-        let clip = &edit.clip;
+        check_cancelled(operation)?;
         let mut list = String::from("ffconcat version 1.0\n");
         for (range, name, copy) in [
             (self.frames.start..self.copy_from, "cut.mp4", false),
@@ -130,61 +252,13 @@ impl Section {
             if range.is_empty() {
                 continue;
             }
-            let mut command = output_command()?;
-            let start = self.time(range.start);
-            // Seek at or slightly after the key's timestamp for stream copy;
-            // rounding down by a microsecond can select the previous GOP.
-            let seek = if copy { start + 0.000_001 } else { start };
-            let _bounded;
-            if !copy && !edit.video_damage.is_empty() {
-                command.arg("-copyts");
-                let span = Span {
-                    start,
-                    end: self.time(range.end),
-                };
-                _bounded = damaged_video::bounded_input(&mut command, edit, span, start, folder)?;
-                command.args(["-filter:v", "trim=start=0,setpts=PTS-STARTPTS"]);
+            let path = folder.join(name);
+            if copy && (prepared.is_none() || self.preview_end() < self.frames.end) {
+                self.write_piece(edit, &path, range.clone(), true, operation)?;
             } else {
-                media::input_options(&mut command)
-                    .args(["-ss", &format!("{seek:.6}"), "-i"])
-                    .arg(&clip.path);
+                let prepared = prepared.ok_or("変換済みの切り口を確認できません。")?;
+                fs::rename(prepared.join(name), path).map_err(|e| e.to_string())?;
             }
-            command.args([
-                "-map",
-                &format!("0:{}", clip.video_index()),
-                "-frames:v",
-                &range.len().to_string(),
-            ]);
-            if copy {
-                let filter = match self.codec {
-                    Codec::H264 => "h264_mp4toannexb",
-                    Codec::Hevc => "hevc_mp4toannexb",
-                };
-                command.args(["-c:v", "copy", "-bsf:v", filter]);
-            } else {
-                configure_encoder(&mut command, clip.video());
-            }
-            let scale = clip.video()["time_base"]
-                .as_str()
-                .and_then(|v| ratio(v, '/'))
-                .filter(|&(n, _)| n == 1)
-                .ok_or_else(|| RenderError::Invalid(UNSAFE.into()))?
-                .1;
-            command
-                .args([
-                    "-tag:v",
-                    tag(clip.video()),
-                    "-video_track_timescale",
-                    &scale.to_string(),
-                    "-movie_timescale",
-                    "1000000",
-                    "-map_metadata",
-                    "-1",
-                    "-map_chapters",
-                    "-1",
-                ])
-                .arg(folder.join(name));
-            run_with_progress(&mut command, operation, None, |_| {})?;
             list.push_str(&format!(
                 "file {name}\nduration {:.6}\n",
                 self.time(range.len())
@@ -377,6 +451,75 @@ pub(super) fn matches(target: &Value, actual: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires local FFmpeg with H.264 and HEVC encoders"]
+    fn preflight_reuses_the_exact_encoded_cut_and_limits_the_copy_probe() {
+        let time = |n: usize| n as f64 * 1001.0 / 30000.0;
+        for codec in ["libx264", "libx265"] {
+            let input = tempfile::tempdir().unwrap();
+            let source = input.path().join("source.mp4");
+            let mut command = output_command().unwrap();
+            command.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x96:rate=30000/1001:duration=2",
+                "-c:v",
+                codec,
+                "-bf",
+                "0",
+                "-g",
+                "30",
+            ]);
+            if codec == "libx265" {
+                command.args(["-x265-params", "log-level=error:open-gop=0:scenecut=0"]);
+            } else {
+                command.args(["-sc_threshold", "0"]);
+            }
+            media::run(command.arg(&source)).unwrap();
+            let (clips, _) = media::discover(input.path()).unwrap();
+            let packets = packet_tracks(&source, &[Some(0)], true, None).unwrap();
+            for end in [30, 31, 50] {
+                let requests = serde_json::from_value(serde_json::json!([{
+                    "id": clips[0].id,
+                    "exclusions": [
+                        {"kind":"manual", "start":0.0, "end":time(29)},
+                        {"kind":"manual", "start":time(end), "end":clips[0].duration}
+                    ]
+                }]))
+                .unwrap();
+                let mut plan = Plan::for_export(&clips, requests, &[]).unwrap();
+                let edit = &mut plan.edits[0];
+                let section = sections(edit, &packets[0]).unwrap().pop().unwrap();
+                assert_eq!(section.copy_from, 30);
+                let prepared = section.prepare(edit, input.path(), None).unwrap().unwrap();
+                let cut = prepared.path().join("cut.mp4");
+                let encoded = fs::read(&cut).unwrap();
+                if end > 30 {
+                    let preview = prepared.path().join("copy.mp4");
+                    let probe = packet_tracks(&preview, &[Some(0)], false, None).unwrap();
+                    assert_eq!(probe[0].len(), (end - 30).min(3));
+                }
+                // For short tails all the packets have already been processed.
+                // Even a missing input here cannot trigger another encoding.
+                if end <= 31 {
+                    edit.clip.path = input.path().join("unavailable.mp4");
+                }
+                let stage = tempfile::tempdir_in(input.path()).unwrap();
+                section
+                    .stage(edit, stage.path(), None, Some(prepared.path()))
+                    .unwrap();
+                assert!(!cut.exists());
+                assert_eq!(fs::read(stage.path().join("cut.mp4")).unwrap(), encoded);
+                if end > 30 {
+                    let copy = stage.path().join("copy.mp4");
+                    let output = packet_tracks(&copy, &[Some(0)], false, None).unwrap();
+                    assert_eq!(output[0].len(), end - 30);
+                }
+            }
+        }
+    }
 
     // Exercise the packet framing only. The final decoder verifies the pictures.
     fn avc(types: &[u8]) -> Vec<u8> {

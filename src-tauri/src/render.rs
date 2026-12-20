@@ -18,7 +18,7 @@ mod partial;
 mod recovery;
 mod retained_audio;
 pub(crate) use encoder::{GpuMode, RenderError, Target, Video};
-pub(crate) use partial::Partial;
+pub(crate) use partial::{CheckedParts, Partial};
 
 const TICK: f64 = 0.001;
 const SAMPLE_RATE: u32 = 48_000;

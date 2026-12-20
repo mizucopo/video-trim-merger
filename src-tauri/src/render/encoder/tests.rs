@@ -447,3 +447,68 @@ fn pending_or_failed_probes_only_affect_video_conversion() {
         assert!(approval.changes[0].contains(reason));
     }
 }
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 encoder"]
+fn late_encoder_failure_keeps_both_checked_edges_for_the_cpu_retry() {
+    let input = tempfile::tempdir().unwrap();
+    let small = input.path().join("small.mp4");
+    let large = input.path().join("large.mp4");
+    partial::tests::video_fixture(&small, "testsrc2=size=160x96:rate=25:duration=6");
+    partial::tests::video_fixture(&large, "color=green:size=320x192:rate=25:duration=2");
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let id = |name| clips.iter().find(|clip| clip.name == name).unwrap().id;
+    let requests = serde_json::from_value(serde_json::json!([
+        {"id":id("small.mp4"),"exclusions":[]},
+        {"id":id("large.mp4"),"exclusions":[]}
+    ]))
+    .unwrap();
+    let mut plan = Plan::for_export(&clips, requests, &[]).unwrap();
+    let op = Operation::default();
+    let render = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let mut pending = Pending {
+        plan,
+        destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
+        render,
+        gpu_mode: GpuMode::Enabled,
+        // A hardware stand-in with the right headers, but unable to render
+        // more than the first 13 pictures. Only the middle piece will fail.
+        video: Video::Gpu(Hardware {
+            name: "libx264",
+            options: &["-pix_fmt", "yuv420p", "-crf", "18", "-frames:v", "13"],
+            ..NVENC
+        }),
+    };
+    let stage = tempfile::tempdir().unwrap();
+    let retained = std::cell::RefCell::new(Vec::new());
+    let result = pending
+        .render(stage.path(), &op, |event| {
+            if let Progress::GpuUnavailable { reason } = event {
+                assert!(reason.contains("再利用"), "{reason}");
+                assert!(!stage.path().join("part-1.mp4").exists());
+                for i in [0, 2, 3] {
+                    let input = stage.path().join(format!("part-{i}.mp4"));
+                    retained
+                        .borrow_mut()
+                        .push(packets(&input, None, true, None).unwrap()[0].clone());
+                }
+            }
+        })
+        .unwrap();
+    let ExportAttempt::Rendered(out) = result else {
+        panic!("expected verified CPU retry")
+    };
+    let retained = retained.into_inner();
+    assert_eq!(retained.len(), 3);
+    let final_packets = packets(&out.path, None, true, None).unwrap();
+    assert_eq!(final_packets[0].len(), 200);
+    for (original, at) in retained.iter().zip([0, 137, 150]) {
+        for (left, right) in original.iter().zip(&final_packets[0][at..]) {
+            assert_eq!(left.hash, right.hash);
+        }
+    }
+    let record: Value = serde_json::from_str(&out.record).unwrap();
+    assert_eq!(record["adopted"].as_array().unwrap().len(), 2);
+    assert_eq!(record["adopted"][0]["sourceRange"]["end"], 6.);
+    assert!(out.record.contains("再利用"));
+}

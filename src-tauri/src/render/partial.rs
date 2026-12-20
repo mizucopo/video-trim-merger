@@ -1,6 +1,10 @@
 use super::retained_audio::Suffix;
 use super::*;
 use crate::merge_audio::padding_filter;
+mod join;
+mod preflight;
+pub(crate) use preflight::CheckedParts;
+use preflight::{Piece, part_name};
 mod splice;
 use std::ops::Range;
 
@@ -77,6 +81,7 @@ struct Source<'a> {
 }
 
 struct Part {
+    piece: Piece,
     source: usize,
     span: Span,
     duration: f64,
@@ -113,7 +118,7 @@ impl Partial {
             .zip(&packets)
             .map(|(edit, tracks)| frame_step(edit, &tracks[0]))
             .collect::<Vec<_>>();
-        plan.align_cuts(steps.into_iter());
+        plan.align_cuts(steps.iter().copied());
         let sources = plan
             .adopted_edits()
             .zip(packets)
@@ -224,14 +229,22 @@ impl Partial {
                         audio_tracks.push(Track::Encode { audio_end });
                     }
                 }
-                parts.push(Part {
+                let part = Part {
+                    piece: Piece::Whole,
                     source,
                     span,
                     duration: merge_duration(video, clip.video(), span),
                     video: video_track,
                     splice,
                     audio: audio_tracks,
-                });
+                };
+                if sources.len() > 1
+                    && let Some(split) = part.split_for_join(steps[source], input, video, &audio)
+                {
+                    parts.extend(split);
+                } else {
+                    parts.push(part);
+                }
             }
             if let Some(suffix) = &input.input.suffix
                 && input.edit.kept.iter().any(|&span| suffix.affects(span))
@@ -661,10 +674,29 @@ impl Partial {
         folder: &Path,
         video: &Video,
         operation: Option<&Operation>,
+        progress: impl FnMut(Progress),
+    ) -> Result<Rendered, RenderError> {
+        self.render_reusing(
+            plan,
+            folder,
+            video,
+            operation,
+            progress,
+            &mut CheckedParts::default(),
+        )
+    }
+
+    pub(crate) fn render_reusing(
+        &self,
+        plan: &Plan,
+        folder: &Path,
+        video: &Video,
+        operation: Option<&Operation>,
         mut progress: impl FnMut(Progress),
+        checked: &mut CheckedParts,
     ) -> Result<Rendered, RenderError> {
         check_cancelled(operation)?;
-        let mut entries = Vec::new();
+        let mut entries: Vec<TimelineEntry<'_>> = Vec::new();
         let mut list = String::from("ffconcat version 1.0\n");
         let mut expected = vec![Vec::new(); 1 + self.audio.len()];
         let mut drop_priming = vec![Vec::new(); self.audio.len()];
@@ -672,12 +704,15 @@ impl Partial {
         let mut offset = 0.0_f64;
         let edits = plan.adopted_edits().collect::<Vec<_>>();
         let mut seek_points = Vec::new();
-        let mut staged_audio_format = Vec::new();
         let indexes = (0..expected.len()).map(Some).collect::<Vec<_>>();
+        self.prepare_parts(plan, folder, video, operation, &mut progress, checked)?;
+        // A final mux or validation failure cannot be traced to one specific
+        // part. Never carry a suspect assembly into an encoder retry.
+        let mut ready = std::mem::take(&mut checked.ready);
+        let staged_audio_format = std::mem::take(&mut ready.get_mut(&0).unwrap().audio);
         for (index, part) in self.parts.iter().enumerate() {
             check_cancelled(operation)?;
             let clip = &edits[part.source].clip;
-            let source_packets = &self.inputs[part.source].packets;
             if index > 0 {
                 seek_points.push(cursor);
             }
@@ -685,85 +720,10 @@ impl Partial {
                 seek_points.push(cursor + join);
             }
             let duration = part.duration;
-            let name = format!("part-{index}.mp4");
-            let path = folder.join(&name);
-            // A partial plan can mix encoded and copied parts in either order.
-            let part_error = |error: RenderError| match part.video {
-                Track::Copy(_) => error.independent_of_encoder(),
-                Track::Encode { .. } => error,
-            };
-            self.stage(
-                edits[part.source],
-                index,
-                &path,
-                video,
-                operation,
-                |elapsed| {
-                    let update = if self.approval.as_ref().is_some_and(|a| a.kind == "partial") {
-                        Progress::Encode {
-                            processed: Some(cursor + elapsed.min(duration)),
-                            duration: plan.duration,
-                        }
-                    } else {
-                        Progress::Concat {
-                            processed: Some(cursor + elapsed.min(duration)),
-                            duration: plan.duration,
-                        }
-                    };
-                    progress(update);
-                },
-            )
-            .map_err(part_error)?;
-            let probe = media::probe_with_operation(&path, operation)
-                .map_err(RenderError::verification)
-                .map_err(part_error)?;
-            self.check_streams(&probe, true).map_err(part_error)?;
-            if index == 0 {
-                staged_audio_format = probe.streams[1..].to_vec();
-            } else {
-                verify_audio_formats(&staged_audio_format, &probe.streams[1..])
-                    .map_err(RenderError::Incompatible)?;
-            }
-            let staged = packet_tracks(&path, &indexes, true, operation).map_err(part_error)?;
-            let source_start = clip.video_start() + part.span.start;
-            for (track, ((actual, expected), action)) in staged
-                .iter()
-                .zip(&mut expected)
-                .zip(std::iter::once(&part.video).chain(&part.audio))
-                .enumerate()
-            {
+            let name = part_name(index);
+            let staged = ready.remove(&index).unwrap().packets;
+            for (track, (actual, expected)) in staged.iter().zip(&mut expected).enumerate() {
                 check_cancelled(operation)?;
-                let complete = Span {
-                    start: 0.0,
-                    end: duration,
-                };
-                if copy_range(actual, complete, track == 0) != Some(0..actual.len()) {
-                    let reason = format!(
-                        "{} の採用区間で映像と音声の時刻を揃えられません。",
-                        clip.name
-                    );
-                    return Err(if track == 0 && matches!(action, Track::Encode { .. }) {
-                        RenderError::Invalid(reason)
-                    } else {
-                        RenderError::Incompatible(reason)
-                    });
-                }
-                if track == 0
-                    && let Some(section) = part.splice.as_ref()
-                {
-                    section
-                        .verify(&path, &source_packets[0], actual, operation)
-                        .map_err(RenderError::Incompatible)?;
-                } else if track == 0 && self.in_band {
-                    splice::verify_encoded(&path, &self.video, actual, operation)
-                        .map_err(RenderError::Incompatible)?;
-                } else if let Track::Copy(range) = action {
-                    let original = source_packets[track]
-                        .get(range.clone())
-                        .ok_or("コピー元の採用パケットを確認できません。")?;
-                    verify_packets(original, actual, -source_start)
-                        .map_err(RenderError::Incompatible)?;
-                }
                 let mut kept = actual.as_slice();
                 if track > 0 && actual.first().is_some_and(|packet| packet.discard) {
                     if index == 0 {
@@ -777,19 +737,25 @@ impl Partial {
                 }
                 expected.extend(kept.iter().map(|packet| packet.shifted(cursor)));
             }
-            entries.push(TimelineEntry {
-                source: &clip.relative_path,
-                source_range: part.span,
-                output_range: Span {
-                    start: cursor,
-                    end: cursor + duration,
-                },
-                audio: if self.audio.is_empty() {
-                    "none"
-                } else {
-                    "source"
-                },
-            });
+            if matches!(part.piece, Piece::Middle | Piece::Tail) {
+                let entry = entries.last_mut().unwrap();
+                entry.source_range.end = part.span.end;
+                entry.output_range.end = cursor + duration;
+            } else {
+                entries.push(TimelineEntry {
+                    source: &clip.relative_path,
+                    source_range: part.span,
+                    output_range: Span {
+                        start: cursor,
+                        end: cursor + duration,
+                    },
+                    audio: if self.audio.is_empty() {
+                        "none"
+                    } else {
+                        "source"
+                    },
+                });
+            }
             cursor += duration;
             list.push_str(&format!("file {name}\nduration {duration:.6}\n"));
         }
@@ -937,7 +903,7 @@ impl Partial {
         &self,
         edit: &Edit,
         index: usize,
-        path: &Path,
+        (path, prepared): (&Path, Option<&Path>),
         video: &Video,
         operation: Option<&Operation>,
         progress: impl FnMut(f64),
@@ -960,7 +926,7 @@ impl Partial {
         command.arg("-copyts");
         if stitched.is_none() || !part.audio.is_empty() {
             command.args(["-itsoffset", &format!("{:.6}", -start)]);
-            if stitched.is_some()
+            if (stitched.is_some() || part.piece != Piece::Whole)
                 && start > 3.0
                 && part.audio.iter().all(|t| matches!(t, Track::Encode { .. }))
             {
@@ -976,7 +942,7 @@ impl Partial {
         let _pieces;
         if let Some(section) = stitched {
             _pieces = tempfile::tempdir_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            let list = section.stage(edit, _pieces.path(), operation)?;
+            let list = section.stage(edit, _pieces.path(), operation, prepared)?;
             concat_input(&mut command, &list, true);
             command.args(["-map", &format!("{video_input}:v:0")]);
         } else if encoder.is_some() && !edit.video_damage.is_empty() {

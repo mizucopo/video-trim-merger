@@ -926,3 +926,106 @@ fn whole_clip_aac_padding_never_delays_the_next_tone() {
         assert!(phase > 1800., "{phase}");
     }
 }
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn staging_the_edges_first_preserves_the_picture_sequence_and_audio_clock() {
+    for (length, fps) in [(5.12_f64, 25.), (6., 25.), (6.12, 30.)] {
+        let input = tempfile::tempdir().unwrap();
+        let small = input.path().join("a.mp4");
+        let large = input.path().join("b.mp4");
+        for (path, size, duration, rate) in [
+            (&small, "160x96", length, 25.),
+            (&large, "320x192", 1.6, fps),
+        ] {
+            // Every other frame is bright. A single dropped or repeated
+            // picture at either internal cut will invert the pattern.
+            media::run(output_command().unwrap().args([
+                "-f","lavfi","-i",&format!("color=black:size={size}:rate={rate}:d={duration},drawbox=c=white:t=fill:enable='mod(n,2)'"),
+                "-f","lavfi","-i",&format!("sine=frequency=530:sample_rate=48000:duration={duration}"),
+                "-c:v","libx264","-bf","0","-g","8","-crf","18","-sc_threshold","0","-c:a","aac",
+            ]).arg(path)).unwrap();
+        }
+        let (clips, _) = media::discover(input.path()).unwrap();
+        let id = |path: &Path| clips.iter().find(|clip| clip.path == path).unwrap().id;
+        let requests = serde_json::from_value(serde_json::json!([
+            {"id":id(&small),"exclusions":[]},
+            {"id":id(&large),"exclusions":[]}
+        ]))
+        .unwrap();
+        let mut plan = Plan::for_export(&clips, requests, &[]).unwrap();
+        let op = Operation::default();
+        let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+        let ExportMethod::Partial(partial) = &method else {
+            panic!("must preserve large pictures")
+        };
+        assert_eq!(partial.parts.len(), 4);
+        assert_eq!(partial.continuous(0), length >= 6.);
+        let stage = tempfile::tempdir().unwrap();
+        let result = method
+            .render(&plan, stage.path(), &Video::Cpu, &op, |_| {})
+            .unwrap();
+        let frames = media::run(output_command().unwrap().arg("-i").arg(&result.path).args([
+            "-map",
+            "0:v:0",
+            "-vf",
+            "scale=1:1",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ]))
+        .unwrap();
+        let cut = (fps * length).round() as usize;
+        assert_eq!(frames.len(), cut + (fps * 1.6).round() as usize);
+        let reference = media::run(output_command().unwrap().arg("-i").arg(&small).args([
+            "-map",
+            "0:v:0",
+            "-vf",
+            &format!("fps={fps},scale=1:1"),
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ]))
+        .unwrap();
+        assert_eq!(reference.len(), cut);
+        for (i, &luma) in frames.iter().enumerate() {
+            let bright = if i < cut {
+                reference[i] > 127
+            } else {
+                (i - cut) % 2 == 1
+            };
+            assert_eq!(luma > 127, bright, "frame {i}");
+        }
+        let samples = media::run(
+            output_command()
+                .unwrap()
+                .arg("-i")
+                .arg(&result.path)
+                .args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"]),
+        )
+        .unwrap();
+        let samples = samples.as_chunks::<2>().0;
+        let join = (cut as f64 / fps * 48000.).round() as usize;
+        for (start, origin) in [(join - 18000, 0), (join + 2400, join)] {
+            let phase = samples[start..start + 12000]
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let time = (start - origin + i) as f64 / 48000.;
+                    f64::from(i16::from_le_bytes(*s)) * (std::f64::consts::TAU * 530. * time).sin()
+                })
+                .sum::<f64>()
+                / 12000.;
+            assert!(phase > 1800., "{length} {start} {phase}");
+        }
+        if !partial.continuous(0) {
+            let actual = packets(&result.path, None, true, None).unwrap();
+            let original = packets(&small, None, true, None).unwrap();
+            verify_packets(&original[1], &actual[1][..original[1].len()], 0.).unwrap();
+        }
+    }
+}

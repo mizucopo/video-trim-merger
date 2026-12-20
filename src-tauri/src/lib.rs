@@ -132,6 +132,7 @@ impl Pending {
         report: impl Fn(render::Progress),
     ) -> Result<ExportAttempt, String> {
         let mut folder = staging.to_owned();
+        let mut checked = render::CheckedParts::default();
         loop {
             operation.check_cancelled()?;
             let gpu = if matches!(self.video, Video::Gpu(_)) {
@@ -140,37 +141,51 @@ impl Pending {
                 None
             };
             let attempt = gpu.as_ref().map_or(folder.as_path(), TempDir::path);
-            let error =
-                match self
-                    .render
-                    .render(&self.plan, attempt, &self.video, operation, &report)
-                {
-                    Ok(rendered) => {
-                        self.plan.verify()?;
-                        if let Some(gpu) = gpu {
-                            // The enclosing staging directory now owns the verified output.
-                            let _ = gpu.keep();
-                        }
-                        operation.begin_finalizing()?;
-                        return Ok(ExportAttempt::Rendered(rendered));
+            let result = match &self.render {
+                ExportMethod::Partial(settings) => settings.render_reusing(
+                    &self.plan,
+                    attempt,
+                    &self.video,
+                    Some(operation),
+                    &report,
+                    &mut checked,
+                ),
+                other => other.render(&self.plan, attempt, &self.video, operation, &report),
+            };
+            let error = match result {
+                Ok(rendered) => {
+                    self.plan.verify()?;
+                    if let Some(gpu) = gpu {
+                        // The enclosing staging directory now owns the verified output.
+                        let _ = gpu.keep();
                     }
-                    Err(error) => error,
-                };
-            if let Some(gpu) = gpu {
-                close_staging(gpu)?;
-            }
+                    operation.begin_finalizing()?;
+                    return Ok(ExportAttempt::Rendered(rendered));
+                }
+                Err(error) => error,
+            };
             operation.check_cancelled()?;
-            if matches!(error, RenderError::Stop(_)) {
-                return Err(error.message());
-            }
             if let Video::Gpu(hw) = &self.video
-                && let Some(reason) = hw.fallback_reason(&error)
+                && let Some(mut reason) = hw.fallback_reason(&error)
             {
                 self.plan.verify()?;
                 self.destination.check()?;
+                if let Some(gpu) = gpu {
+                    let reused = checked.retain_for_retry(gpu.path(), &folder)?;
+                    if reused > 0 {
+                        reason.push_str(&format!(" 検証済みの {reused} 区間を再利用します。"));
+                    }
+                    close_staging(gpu)?;
+                }
                 self.video = Video::Fallback(reason.clone());
                 report(render::Progress::GpuUnavailable { reason });
                 continue;
+            }
+            if let Some(gpu) = gpu {
+                close_staging(gpu)?;
+            }
+            if matches!(error, RenderError::Stop(_)) {
+                return Err(error.message());
             }
             let reason = error.message();
             if matches!(self.render, ExportMethod::Encode(_)) {
