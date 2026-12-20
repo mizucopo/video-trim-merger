@@ -563,8 +563,6 @@ function handleFileDrag(event: DragDropEvent): void {
         title: "追加できなかったファイル",
         message: failures.map(({ name, reason }) => `${name}：${reason}`).join("\n"),
       });
-      const dismiss = notice.querySelector("button");
-      if (dismiss) dismiss.textContent = "閉じる";
       notice.addEventListener("close", refreshUpdater, { once: true });
     }
   });

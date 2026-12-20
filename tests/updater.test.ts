@@ -32,7 +32,7 @@ function getButton(label: string): HTMLButtonElement {
 const ipc = vi.mocked(invoke);
 const close = vi.mocked(Resource.prototype.close);
 const offer = { rid: 7, currentVersion: "1.2.2", version: "1.2.3" };
-const label = "ZIP をダウンロード";
+const label = "ダウンロード";
 const status = () => document.querySelector("[role=status]")?.textContent;
 
 async function start(isBusy = () => false, options = {}): Promise<() => void> {
@@ -57,6 +57,23 @@ describe("startup ZIP download", () => {
     expect(document.querySelector("dialog")).toBeNull();
   });
 
+  it.each(["あとで", "Escape"])("dismisses on %s without an update action", async (action) => {
+    const refresh = await start();
+    const dialog = document.querySelector("dialog")!;
+    expect([...dialog.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+      "あとで",
+      "このバージョンはスキップ",
+      label,
+    ]);
+    expect(getButton("あとで").autofocus).toBe(true);
+    if (action === "Escape") dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+    else getButton(action).click();
+    refresh();
+    expect(document.querySelector("dialog")).toBeNull();
+    expect(ipc.mock.calls).toEqual([["check_update", { legacySkip: null }]]);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it("defers while busy, reads legacy skips and persists only an explicit skip", async () => {
     localStorage.setItem("tauri-updater.skipped-version", "1.2.1");
     let busy = true;
@@ -68,6 +85,11 @@ describe("startup ZIP download", () => {
     const skip = getButton("このバージョンはスキップ");
     ipc.mockRejectedValueOnce("write failed");
     skip.click();
+    const dialog = document.querySelector("dialog")!;
+    expect(getButton("あとで").disabled).toBe(true);
+    dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+    expect(dialog.open).toBe(true);
+    expect(close).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(status()).toContain("保存できませんでした"));
     skip.click();
     expect(ipc).toHaveBeenLastCalledWith("skip_update", { rid: 7, version: "1.2.3" });

@@ -185,7 +185,7 @@ it("shows the filename and command error in a dismissible notice", async () => {
   expect(find(".gui-message").textContent).toContain("読み込み権限がありません。");
   expect(find("#status").hidden).toBe(true);
   const close = find(".gui-notice .gui-button");
-  expect(close.textContent).toBe("閉じる");
+  expect(close.textContent).toBe("OK");
   close.click();
   expect(document.querySelector("dialog[open], .clip-row")).toBeNull();
 });
