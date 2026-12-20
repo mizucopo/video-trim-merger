@@ -185,7 +185,8 @@ impl Partial {
             .collect::<Vec<_>>();
 
         let mut parts = Vec::new();
-        let mut changes = plan.video_changes();
+        let (mut changes, excluded_ranges) = plan.video_changes();
+        let mut silenced_ranges = 0;
         if retimed {
             changes.push("フレームレートの異なる素材は、採用区間の長さを出力フレーム単位に丸め、音声の末尾も合わせます。".into());
         }
@@ -258,11 +259,21 @@ impl Partial {
                         audio_tracks.push(Track::Encode { audio_end });
                     }
                 }
+                let duration = merge_duration(video, clip.video(), span);
+                let used = retained_audio::output_span(span, duration);
+                if let Some(suffix) = &input.input.suffix {
+                    silenced_ranges += suffix.gap_count(used);
+                } else if audio_tracks.iter().any(|track| {
+                    matches!(track, Track::Encode { audio_end: Some(end) } if *end < used.end - 0.000_001)
+                }) {
+                    // A short tail on several tracks still affects one interval.
+                    silenced_ranges += 1;
+                }
                 let part = Part {
                     piece: Piece::Whole,
                     source,
                     span,
-                    duration: merge_duration(video, clip.video(), span),
+                    duration,
                     video: video_track,
                     splice,
                     audio: audio_tracks,
@@ -341,6 +352,9 @@ impl Partial {
                 kind: if copy_only { "exclude" } else { "partial" },
                 reason,
                 changes,
+                excluded_ranges,
+                silenced_ranges,
+                unverified_audio_sources: Vec::new(),
             }),
             video: video.clone(),
             audio,

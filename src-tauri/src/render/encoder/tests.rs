@@ -451,6 +451,9 @@ fn pending_or_failed_probes_only_affect_video_conversion() {
             kind: "partial",
             reason: String::new(),
             changes: vec![],
+            excluded_ranges: 0,
+            silenced_ranges: 0,
+            unverified_audio_sources: vec![],
         });
         assert!(approval.changes[0].contains(reason));
     }

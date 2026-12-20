@@ -35,6 +35,53 @@ fn fixture(path: &Path, color: &str, tone: u32, rate: u32, audio_duration: f64) 
 
 #[test]
 #[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn full_approval_counts_padding_at_the_edges_of_an_unrepaired_track() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("short.mp4");
+    media::run(
+        output_command()
+            .unwrap()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=160x90:r=25:d=2",
+                "-itsoffset",
+                "0.25",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=r=44100:d=1",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&path),
+    )
+    .unwrap();
+    let (clips, _) = media::discover(folder.path()).unwrap();
+    for (start, end, count) in [(0., 2., 2), (0.5, 2., 1), (0.5, 1., 0)] {
+        let mut exclusions = Vec::new();
+        if start > 0. {
+            exclusions.push(serde_json::json!({"start":0.,"end":start,"kind":"manual"}));
+        }
+        if end < 2. {
+            exclusions.push(serde_json::json!({"start":end,"end":2.,"kind":"manual"}));
+        }
+        let edits = serde_json::from_value(serde_json::json!([
+            {"id":clips[0].id,"exclusions":exclusions}
+        ]))
+        .unwrap();
+        let plan = Plan::new(&clips, edits, &[]).unwrap();
+        let full = Encode::new(&plan, "test".into(), None, &mut |_| {}).unwrap();
+        assert!(!full.approval.blocked());
+        assert_eq!(full.approval.silenced_ranges, count);
+    }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
 fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     let input = tempfile::tempdir().unwrap();
     let first = input.path().join("z-short-audio.mp4");
@@ -55,6 +102,7 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
         Partial::new(&mut plan, "音声の部分変換テスト".into(), None, &mut |_| {}).unwrap();
     let approval = partial.approval.as_ref().unwrap();
     assert_eq!(approval.kind, "partial");
+    assert_eq!(approval.silenced_ranges, 1);
     assert_eq!(approval.changes.len(), 3);
     assert!(approval.changes[0].contains("z-short-audio.mp4 の音声トラック 1"));
     assert!(approval.changes[0].contains("48000 Hz"));

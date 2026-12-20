@@ -36,6 +36,15 @@ fn intersects(gap: &Range<u64>, span: Span) -> bool {
     gap.start < round_to_samples(span.end) && gap.end > round_to_samples(span.start)
 }
 
+// Count source gaps only where they reach the output. Frame-rate conversion
+// can trim a short tail or pad a frame without any missing source samples.
+pub(super) fn output_span(span: Span, duration: f64) -> Span {
+    Span {
+        start: span.start,
+        end: span.end.min(span.start + duration),
+    }
+}
+
 fn seconds(samples: u64) -> f64 {
     samples as f64 / f64::from(SAMPLE_RATE)
 }
@@ -53,6 +62,10 @@ impl Suffix {
     pub(super) fn affects(&self, span: Span) -> bool {
         self.stop.is_some_and(|s| s < round_to_samples(span.end))
             || (span.end > self.gap().start && self.gaps.iter().any(|g| intersects(g, span)))
+    }
+
+    pub(super) fn gap_count(&self, span: Span) -> usize {
+        self.gaps.iter().filter(|g| intersects(g, span)).count()
     }
 
     pub(super) fn description(&self, edit: &Edit) -> String {
@@ -171,6 +184,21 @@ pub(super) fn clock(
 
 fn declared_end(stream: &Value) -> Option<f64> {
     Some(number(stream, "start_time")? + number(stream, "duration")?)
+}
+
+// Without a repaired suffix, full conversion pads the edges of the original track.
+pub(super) fn full_padding_ranges(clip: &Clip, span: Span) -> usize {
+    let Some(stream) = clip.audio() else {
+        return 1;
+    };
+    if supported(clip, stream) {
+        // Sample coverage was already verified by repair::inspect.
+        return 0;
+    }
+    let origin = clip.video_start();
+    let leading = number(stream, "start_time").is_some_and(|s| s > origin + span.start + TICK);
+    let trailing = declared_end(stream).is_some_and(|e| e < origin + span.end - TICK);
+    usize::from(leading) + usize::from(trailing)
 }
 
 fn truncated(stream: &Value, packets: &[Packet], read_end: f64, origin: f64) -> bool {

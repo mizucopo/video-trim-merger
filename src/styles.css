@@ -719,9 +719,45 @@ video {
 .gui-message {
   white-space: pre-line;
 }
-.gui-confirm ul {
-  margin-top: var(--gui-gap);
+dialog.gui-dialog.export-approval {
+  width: 496px;
+}
+dialog.export-approval[open] {
+  display: flex;
+  flex-direction: column;
+  min-height: min(334px, 90dvh);
+}
+.export-approval .gui-heading {
+  font-size: var(--gui-title);
+}
+.export-approval ul {
+  margin-top: var(--gui-space);
   padding-left: 1.3em;
+}
+.export-approval li + li {
+  margin-top: var(--gui-gap);
+}
+.export-approval details {
+  margin-block: calc(2 * var(--gui-space));
+  font-size: var(--gui-note);
+}
+.export-approval summary {
+  color: var(--gui-muted);
+  cursor: pointer;
+}
+.export-approval details p {
+  margin-top: var(--gui-gap);
+  white-space: pre-line;
+}
+dialog.export-approval .gui-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: auto;
+  border-top: 1px solid var(--gui-line);
+  padding-top: var(--gui-space);
+}
+.export-approval .gui-actions button {
+  min-width: 82px;
 }
 .result-files {
   max-height: 30vh;

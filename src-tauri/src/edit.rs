@@ -264,16 +264,20 @@ impl Plan {
             .sum();
     }
 
-    pub(crate) fn video_changes(&self) -> Vec<String> {
+    pub(crate) fn video_changes(&self) -> (Vec<String>, usize) {
         let mut changes = Vec::new();
+        let mut excluded_ranges = 0;
         for edit in &self.edits {
             let mut aligned = false;
             for exclusion in &edit.exclusions {
                 match exclusion.kind {
-                    ExclusionKind::CorruptVideo => changes.push(format!(
-                        "{} の {:.6} ～ {:.6} 秒は映像を復号できないため、音声とともに自動除外します。",
-                        edit.clip.relative_path, exclusion.span.start, exclusion.span.end
-                    )),
+                    ExclusionKind::CorruptVideo => {
+                        excluded_ranges += 1;
+                        changes.push(format!(
+                            "{} の {:.6} ～ {:.6} 秒は映像を復号できないため、音声とともに自動除外します。",
+                            edit.clip.relative_path, exclusion.span.start, exclusion.span.end
+                        ));
+                    }
                     ExclusionKind::FrameBoundary => aligned = true,
                     _ => (),
                 }
@@ -282,7 +286,7 @@ impl Plan {
                 changes.push(format!("{} の映像と音声の切り位置を、除外した内容が入らない側のフレーム境界に合わせます。", edit.clip.relative_path));
             }
         }
-        changes
+        (changes, excluded_ranges)
     }
 
     pub(crate) fn verify(&self, mut on_clip: impl FnMut(usize, &Clip)) -> Result<(), String> {
