@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 const page = readFileSync("index.html", "utf8");
 
 afterEach(() => {
+  window.dispatchEvent(new Event("pagehide"));
   clearMocks();
   vi.unstubAllGlobals();
 });
@@ -23,7 +24,7 @@ it.each(["1.2.3", "1.3.0-rc.1"])(
     });
 
     await import("../src/main");
-    const footer = document.querySelector("#settings-dialog > :last-child");
-    expect(footer?.textContent).toBe(`バージョン ${version}`);
+    const footer = document.querySelector(".gui-settings-body > :last-child");
+    expect(footer?.textContent).toBe(`v${version}`);
   },
 );

@@ -23,7 +23,7 @@ repo-template 側を変更してから、専用ブランチで通常の `copier 
   入出力のパス、独自のオプションは製品側で管理する。
 - Vitest は既定で Node 環境（グローバル API 無効）を使う。DOM が必要な
   テストだけ先頭に `// @vitest-environment jsdom` を指定する。
-  Tauri Updater のテストには `jsdom` が付属する。それ以外の構成では
+  Tauri の更新画面のテストには `jsdom` が付属する。それ以外の構成では
   必要に応じて `npm install -D jsdom` で追加する。
 - 初期化処理は製品側の `tests/setup.ts` に置く。ファイルがあれば Vitest が
   自動で読み込む。複数の初期化処理はここから必要な順に import する。

@@ -1,4 +1,4 @@
-import { createApiKeyField, mountGui } from "../lib/tauri-gui.js";
+import { createApiKeyField, createPreviewVolume, mountGui } from "../lib/tauri-gui.js";
 
 const options = new URLSearchParams(location.search);
 const settings = document.querySelector<HTMLElement>("#settings")!;
@@ -9,6 +9,11 @@ const stop = document.querySelector<HTMLButtonElement>("#stop")!;
 const state = document.querySelector<HTMLElement>("#state")!;
 const progress = document.querySelector("progress")!;
 const percent = document.querySelector<HTMLElement>("#percent")!;
+
+if (options.has("preview")) {
+  const volume = createPreviewVolume(new Audio());
+  document.querySelector(".file")!.append(volume.element);
+}
 
 const key = createApiKeyField({
   id: "demo-key",
@@ -55,6 +60,16 @@ const gui = mountGui({
   header: document.querySelector("header")!,
   version: "1.2.3",
   ...(options.has("no-settings") ? {} : { settings }),
+});
+
+const about = settings.querySelector<HTMLButtonElement>("#about")!;
+about.addEventListener("click", () => {
+  // WebKit does not focus buttons on pointer clicks. Restore focus here on dismissal.
+  about.focus();
+  gui.notify({
+    title: "音声変換の見本",
+    message: "変換と疎通テストは模擬動作です。ファイル処理や外部通信は行いません。",
+  });
 });
 
 function showProgress() {

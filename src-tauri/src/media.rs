@@ -835,12 +835,73 @@ fn video_candidate(path: &Path) -> bool {
             })
 }
 
+#[derive(Serialize)]
+pub(crate) struct DroppedClips {
+    pub(crate) clips: Vec<Clip>,
+    failures: Vec<DropFailure>,
+}
+
+#[derive(Serialize)]
+struct DropFailure {
+    name: String,
+    reason: String,
+}
+
+fn dropped_clip(
+    path: &Path,
+    root: Option<&Path>,
+    id: usize,
+    seen: &HashSet<FileKey>,
+    allowed: &impl Fn(&Path) -> bool,
+) -> Result<Option<Clip>, String> {
+    if !path.is_absolute() || !allowed(path) {
+        return Err("ファイルへのアクセスが許可されていません。".into());
+    }
+    if path.is_dir() {
+        return Err("フォルダは追加できません。動画ファイルを選んでください。".into());
+    }
+    if !video_candidate(path) {
+        return Err("非対応のファイル形式です。".into());
+    }
+    // Inspect the original entry before canonicalizing to reject links.
+    let identity =
+        FileIdentity::read(path).map_err(|error| format!("ファイルを読み込めません。{error}"))?;
+    if seen.contains(&identity.file_key()) {
+        return Ok(None);
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|error| format!("ファイルの場所を確認できません。{error}"))?;
+    let parent = path.parent().ok_or("元動画のフォルダがありません。")?;
+    let in_root = root.filter(|root| path.starts_with(root));
+    let (mut video, _) = clip(in_root.unwrap_or(parent), path.clone(), id)
+        .map_err(|error| format!("動画を読み込めません。{error}"))?;
+    if video.identity != identity {
+        return Err("読み込み中にファイルが変更されました。".into());
+    }
+    // The display label is also written to the MP4 edit record. Keep it relative.
+    if in_root.is_none() {
+        let folder = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("ルート");
+        let prefix = if root.is_some() {
+            "別フォルダ/"
+        } else {
+            ""
+        };
+        video.relative_path = format!("{prefix}{folder}/{}", video.name);
+    }
+    Ok(Some(video))
+}
+
 pub(crate) fn dropped_clips(
-    root: &Path,
+    root: Option<&Path>,
     existing: &[Clip],
     first_id: usize,
-    paths: impl Iterator<Item = PathBuf>,
-) -> Vec<Clip> {
+    paths: impl IntoIterator<Item = PathBuf>,
+    allowed: impl Fn(&Path) -> bool,
+) -> DroppedClips {
     let mut seen: HashSet<_> = existing
         .iter()
         .map(|clip| clip.identity.file_key())
@@ -849,47 +910,32 @@ pub(crate) fn dropped_clips(
         .iter()
         .map(|clip| clip.relative_path.clone())
         .collect();
-    let mut added = Vec::new();
-    for path in paths.filter(|path| video_candidate(path)) {
-        // Check the original entry before canonicalizing so links and directories are skipped.
-        let Ok(identity) = FileIdentity::read(&path) else {
-            continue;
+    let mut clips = Vec::new();
+    let mut failures = Vec::new();
+    for path in paths {
+        let mut video = match dropped_clip(&path, root, first_id + clips.len(), &seen, &allowed) {
+            Ok(Some(video)) => video,
+            Ok(None) => continue,
+            Err(reason) => {
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                failures.push(DropFailure { name, reason });
+                continue;
+            }
         };
-        if seen.contains(&identity.file_key()) {
-            continue;
-        }
-        let Ok(path) = path.canonicalize() else {
-            continue;
-        };
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        let external = !path.starts_with(root);
-        let base = if external { parent } else { root };
-        let Ok((mut video, _)) = clip(base, path.clone(), first_id + added.len()) else {
-            continue;
-        };
-        if video.identity != identity {
-            continue;
-        }
-        // The display label is also written to the MP4 edit record. Keep it relative.
-        if external {
-            let folder = parent
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("ルート");
-            video.relative_path = format!("別フォルダ/{folder}/{}", video.name);
-        }
         let label = video.relative_path.clone();
         let mut number = 2;
         while !labels.insert(video.relative_path.clone()) {
             video.relative_path = format!("{label} ({number})");
             number += 1;
         }
-        seen.insert(identity.file_key());
-        added.push(video);
+        seen.insert(video.identity.file_key());
+        clips.push(video);
     }
-    added
+    DroppedClips { clips, failures }
 }
 
 pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> {
@@ -1334,18 +1380,49 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires local FFmpeg and its H.264 encoder"]
-    fn drops_only_new_videos_and_distinguishes_identical_names() {
+    fn drop_failures_identify_each_unsupported_unreadable_or_unauthorized_entry() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
-        let root = base.join("library");
-        let first = base.join("one").join("camera");
-        let second = base.join("two").join("camera");
-        let folder = base.join("folder.mp4");
-        for directory in [&root, &first, &second, &folder] {
-            fs::create_dir_all(directory).unwrap();
-        }
-        let original = root.join("clip.MP4");
+        let folder = base.join("directory.mp4");
+        fs::create_dir(&folder).unwrap();
+        let unsupported = base.join("notes.txt");
+        fs::write(&unsupported, "text").unwrap();
+        let denied = base.join("denied.mp4");
+        let paths = [
+            folder,
+            unsupported,
+            base.join("missing.mp4"),
+            denied.clone(),
+            PathBuf::from("relative.mp4"),
+        ];
+        let result = dropped_clips(None, &[], 0, paths, |path| path != denied);
+        assert!(result.clips.is_empty());
+        let failures: Vec<_> = result
+            .failures
+            .iter()
+            .map(|failure| failure.name.as_str())
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                "directory.mp4",
+                "notes.txt",
+                "missing.mp4",
+                "denied.mp4",
+                "relative.mp4"
+            ]
+        );
+        assert!(result.failures[0].reason.contains("フォルダ"));
+        assert!(result.failures[1].reason.contains("形式"));
+        assert!(result.failures[2].reason.contains("読み込めません"));
+        assert!(
+            result.failures[3..]
+                .iter()
+                .all(|failure| failure.reason.contains("許可"))
+        );
+    }
+
+    fn make_drop_video(path: &Path) {
         run(ffmpeg()
             .unwrap()
             .args([
@@ -1358,8 +1435,86 @@ mod tests {
                 "-c:v",
                 "libx264",
             ])
-            .arg(&original))
+            .arg(path))
         .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn drops_without_a_folder_use_the_first_adopted_video_for_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let other = base.join("camera");
+        fs::create_dir(&other).unwrap();
+        let first = base.join("clip.mp4");
+        let second = other.join("clip.mp4");
+        make_drop_video(&first);
+        fs::copy(&first, &second).unwrap();
+        let mut state = crate::AppState::default();
+        let rejected = state.add_dropped(vec![other.clone()], |_| true).unwrap();
+        assert_eq!(rejected.failures.len(), 1);
+        assert!(state.source.is_none());
+        let result = state
+            .add_dropped(
+                vec![first.clone(), base.join("missing.mp4"), second.clone()],
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(result.failures[0].name, "missing.mp4");
+        assert_eq!(result.clips.len(), 2);
+        assert_eq!(result.clips[1].relative_path, "camera/clip.mp4");
+        let duplicate = state.add_dropped(vec![first, second], |_| true).unwrap();
+        assert!(duplicate.clips.is_empty() && duplicate.failures.is_empty());
+        let source = state.source.unwrap();
+        let proxy = source.cache.path().join("preview.mp4");
+        preview(source.clip(0).unwrap(), &proxy).unwrap();
+        assert!(proxy.is_file());
+        let edits = serde_json::from_value(json!([
+            { "id": 1, "exclusions": [{ "start": 0.0, "end": 0.2, "kind": "manual" }] },
+            { "id": 0, "exclusions": [] }
+        ]))
+        .unwrap();
+        let plan = crate::Plan::for_export(&source.clips, edits, &source.warnings).unwrap();
+        assert_eq!(source.export_directory(&plan).unwrap(), other);
+        assert!((plan.duration - 1.8).abs() < 0.001);
+        assert!(source.warnings.is_empty());
+
+        // The cut is between keyframes, so exercise the approved re-encode path.
+        let method = crate::ExportMethod::full(&plan, "正確な切断".into()).unwrap();
+        let stage = tempfile::tempdir_in(&other).unwrap();
+        let rendered = method
+            .render(
+                &plan,
+                stage.path(),
+                &crate::Video::Cpu,
+                &Operation::default(),
+                |_| {},
+            )
+            .unwrap();
+        let output = probe(&rendered.path).unwrap();
+        let record = crate::destination::edit_record(&output.format).unwrap();
+        assert_eq!(record["adopted"][0]["source"], "camera/clip.mp4");
+        assert_eq!(
+            record["adopted"][1]["source"],
+            source.clips[0].relative_path
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn drops_only_new_videos_and_distinguishes_identical_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("library");
+        let first = base.join("one").join("camera");
+        let second = base.join("two").join("camera");
+        let folder = base.join("folder.mp4");
+        for directory in [&root, &first, &second, &folder] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let original = root.join("clip.MP4");
+        make_drop_video(&original);
         let a = first.join("clip.MP4");
         let b = second.join("clip.MP4");
         let unsupported = first.join("clip.txt");
@@ -1382,7 +1537,11 @@ mod tests {
             a.clone(),
             b.clone(),
         ];
-        let added = dropped_clips(&root, &existing, 4, paths.into_iter());
+        let result = dropped_clips(Some(&root), &existing, 4, paths, |_| true);
+        assert_eq!(result.failures.len(), 3);
+        assert_eq!(result.failures[2].name, "broken.mp4");
+        assert!(result.failures[2].reason.contains("読み込めません"));
+        let added = result.clips;
         assert_eq!(added.len(), 2);
         assert_eq!((added[0].id, added[1].id), (4, 5));
         assert_eq!(added[0].path, a);
@@ -1396,7 +1555,8 @@ mod tests {
             );
             video.verify().unwrap();
         }
-        assert!(dropped_clips(&root, &added, 6, [a, b].into_iter()).is_empty());
+        let duplicate = dropped_clips(Some(&root), &added, 6, [a, b], |_| true);
+        assert!(duplicate.clips.is_empty() && duplicate.failures.is_empty());
     }
 
     #[test]

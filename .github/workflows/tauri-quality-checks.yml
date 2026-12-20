@@ -205,6 +205,42 @@ jobs:
             "$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip"
           echo "path=$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip" >> "$GITHUB_OUTPUT"
 
+      - name: Create Linux distribution ZIP
+        if: runner.os == 'Linux'
+        id: linux-zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_target_dir="$(
+            cd src-tauri
+            cargo metadata --no-deps --format-version 1 |
+              node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).target_directory'
+          )"
+          release_dir="$cargo_target_dir/$RUST_TARGET/release"
+          shopt -s nullglob dotglob
+          applications=("$release_dir"/bundle/appimage/*.AppImage)
+          if [ "${#applications[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one executable in $release_dir."
+            exit 1
+          fi
+          executable="${applications[0]}"
+          test -f "$executable"
+          test ! -L "$executable"
+          header="$(LC_ALL=C readelf --file-header "$executable")"
+          if ! grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64$' <<< "$header"; then
+            echo "::error::Expected an x86_64 ELF executable."
+            exit 1
+          fi
+          staging="$(mktemp -d "$RUNNER_TEMP/tauri-stage.XXXXXX")"
+          trap 'rm -rf "$staging"' EXIT
+          install -m 755 "$executable" "$staging/"
+          artifact_dir="$RUNNER_TEMP/tauri-artifacts"
+          mkdir -p "$artifact_dir"
+          zip_path="$artifact_dir/$ZIP_PREFIX-$ARTIFACT_PLATFORM.zip"
+          zip -q -j "$zip_path" "$staging"/*
+          unzip -tq "$zip_path"
+          echo "path=$zip_path" >> "$GITHUB_OUTPUT"
+
       - name: Smoke test Windows distribution ZIP
         if: runner.os == 'Windows'
         id: windows-extracted
@@ -272,41 +308,46 @@ jobs:
             bash tests/gui-smoke.sh "$RUST_TARGET" "$application" "$ZIP_PATH"
           fi
 
-      - name: Stage Linux AppImage
-        if: runner.os == 'Linux'
-        id: updater-assets
-        run: python3 -I .github/scripts/tauri-updater.py stage-unsigned-appimage "$RUNNER_TEMP/tauri-artifacts"
-
-      - name: Smoke test Linux AppImage
+      - name: Smoke test Linux distribution ZIP
         if: runner.os == 'Linux'
         shell: bash
         timeout-minutes: 5
         env:
-          PACKAGE: ${{ steps.updater-assets.outputs.package }}
+          ZIP_PATH: ${{ steps.linux-zip.outputs.path }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
           WEBKIT_DISABLE_DMABUF_RENDERER: "1"
         run: |
           set -euo pipefail
-          header="$(LC_ALL=C readelf --file-header "$PACKAGE")"
-          grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64$' <<< "$header"
-          python3 -I .github/scripts/tauri-licenses.py appimage "$PACKAGE"
-          dbus-run-session -- xvfb-run -a bash -e -s -- "$PACKAGE" <<'BASH'
+          destination="$(mktemp -d "$RUNNER_TEMP/tauri-smoke.XXXXXX")"
+          unzip -q "$ZIP_PATH" -d "$destination"
+          applications=()
+          for candidate in "$destination"/*; do
+            if [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]]; then
+              applications+=("$candidate")
+            fi
+          done
+          if [ "${#applications[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one extracted Linux application."
+            exit 1
+          fi
+          python3 -I .github/scripts/tauri-licenses.py appimage "${applications[0]}"
+          dbus-run-session -- xvfb-run -a bash -e -s -- "${applications[0]}" <<'BASH'
+          cd "$(dirname "$1")"
           setsid "$1" &
           app_pid=$!
-          trap 'kill -- "-$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+          trap 'kill -KILL -- "-$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
           sleep 5
           if ! kill -0 "$app_pid" 2>/dev/null; then
-            echo "::error::Linux AppImage exited during startup."
+            echo "::error::Extracted Linux application exited during startup."
             exit 1
           fi
           BASH
           if [[ -f tests/gui-smoke.sh ]]; then
-            dbus-run-session -- xvfb-run -a bash tests/gui-smoke.sh "$RUST_TARGET" "$PACKAGE" "$PACKAGE"
+            dbus-run-session -- xvfb-run -a bash tests/gui-smoke.sh "$RUST_TARGET" "${applications[0]}" "$ZIP_PATH"
           fi
-
       - name: Retain verified Tauri PR distribution
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ steps.windows-zip.outputs.path || steps.macos-zip.outputs.path || steps.updater-assets.outputs.package }}
+          path: ${{ steps.windows-zip.outputs.path || steps.macos-zip.outputs.path || steps.linux-zip.outputs.path }}
           archive: false
           if-no-files-found: error

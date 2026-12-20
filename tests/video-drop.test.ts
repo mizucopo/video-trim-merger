@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { emit, TauriEvent } from "@tauri-apps/api/event";
 import { clearMocks, mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mockDialogs } from "./dialogs";
 
 const page = readFileSync("index.html", "utf8");
 const position = { x: 200, y: 320 };
-const paths = ["/a/clip.mp4", "/b/clip.mp4", "/b/notes.txt"];
+const paths = ["/a/clip.mp4", "/b/clip.mp4"];
 const clip = (id: number, relativePath: string) => ({
   id,
   relativePath,
@@ -18,9 +19,11 @@ const clip = (id: number, relativePath: string) => ({
   capturedAt: null,
 });
 const additions = [clip(5, "別フォルダ/a/clip.mp4"), clip(6, "別フォルダ/b/clip.mp4")];
-const add = vi.fn<(args: unknown) => typeof additions>(() => additions);
+type DropResult = { clips: typeof additions; failures: { name: string; reason: string }[] };
+const add = vi.fn<(args: unknown) => DropResult>(() => ({ clips: additions, failures: [] }));
 const preview = vi.fn<(args: unknown) => string>(() => "/preview.mp4");
 const apply = vi.fn<(args: unknown) => number>(() => 37);
+const prepare = vi.fn<(args: unknown) => { reencode: null }>(() => ({ reencode: null }));
 const hit = vi.fn<() => Element | null>();
 
 function find<T extends HTMLElement = HTMLElement>(selector: string): T {
@@ -33,6 +36,7 @@ beforeEach(async () => {
   vi.resetModules();
   vi.clearAllMocks();
   document.body.innerHTML = new DOMParser().parseFromString(page, "text/html").body.innerHTML;
+  mockDialogs();
   vi.stubGlobal(
     "IntersectionObserver",
     class {
@@ -62,6 +66,16 @@ beforeEach(async () => {
           return preview(args);
         case "apply_edits":
           return apply(args);
+        case "prepare_export":
+          return prepare(args);
+        case "export_video":
+          return {
+            path: "/a/merged.mp4",
+            videoProcessing: "映像は無劣化コピーしました。",
+            record: "{}",
+            sources: paths,
+            postExportActions: false,
+          };
         case "gpu_status":
           return { available: false, message: "" };
         default:
@@ -74,6 +88,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  window.dispatchEvent(new Event("pagehide"));
   clearMocks();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -86,14 +101,11 @@ async function openFolder(): Promise<void> {
   await vi.waitFor(() => expect(choose.disabled).toBe(false));
 }
 
-it("only offers a drop over the open library and clears it on exit, cancellation and drop", async () => {
+it("only offers a drop over the library and clears it on exit, cancellation and drop", async () => {
   const hint = find("#drop-hint");
-  await emit(TauriEvent.DRAG_DROP, { paths, position });
-  expect(add).not.toHaveBeenCalled();
-  await openFolder();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
   vi.stubGlobal("devicePixelRatio", 2);
-  hit.mockReturnValue(find(".clip-row strong"));
+  hit.mockReturnValue(find("#library-empty"));
   await emit(TauriEvent.DRAG_ENTER, { paths, position });
   expect(hit).toHaveBeenLastCalledWith(100, 160);
   expect(hint.hidden).toBe(false);
@@ -112,7 +124,73 @@ it("only offers a drop over the open library and clears it on exit, cancellation
   expect(add).not.toHaveBeenCalled();
 });
 
-it("appends unchecked clips without disturbing the active preview, order or edits", async () => {
+it("previews, trims and exports a batch dropped before choosing a folder", async () => {
+  await emit(TauriEvent.DRAG_DROP, { paths, position });
+  await vi.waitFor(() => expect(find<HTMLInputElement>(".clip-row input").disabled).toBe(false));
+  expect(document.querySelectorAll(".clip-row")).toHaveLength(2);
+  expect(add).toHaveBeenCalledWith({ paths });
+  expect(preview).toHaveBeenCalledWith({ id: 5, proxy: false });
+  expect(find("#library-empty").hidden).toBe(true);
+  expect(find("#status").hidden).toBe(true);
+  expect(find("#export-hint").hidden).toBe(true);
+  expect(document.querySelector("dialog[open], #clips input:checked")).toBeNull();
+
+  for (const check of document.querySelectorAll<HTMLInputElement>("#clips input")) check.click();
+  find("#add-range").click();
+  find("#apply-edits").click();
+  await vi.waitFor(() => expect(find("#apply-state").textContent).toContain("除外適用済み"));
+  const clips = [
+    { id: 5, exclusions: [{ kind: "manual", start: 0, end: 3 }] },
+    { id: 6, exclusions: [] },
+  ];
+  expect(apply).toHaveBeenCalledWith({ clips });
+  find("#export").click();
+  await vi.waitFor(() => expect(find("#result-path").textContent).toBe("/a/merged.mp4"));
+  expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ clips }));
+  find("#keep-sources").click();
+  await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
+});
+
+it("enables volume after a single drop loads and keeps it across clip changes", async () => {
+  const volume = find<HTMLInputElement>(".gui-volume-slider");
+  const mute = find<HTMLButtonElement>(".gui-volume button");
+  const player = find<HTMLVideoElement>("#player");
+  expect(volume.disabled && mute.disabled).toBe(true);
+  add.mockReturnValueOnce({ clips: additions.slice(0, 1), failures: [] });
+  await emit(TauriEvent.DRAG_DROP, { paths: paths.slice(0, 1), position });
+  await vi.waitFor(() => expect(player.hasAttribute("src")).toBe(true));
+  expect(document.querySelectorAll(".clip-row")).toHaveLength(1);
+  player.dispatchEvent(new Event("loadedmetadata"));
+  expect(volume.disabled || mute.disabled).toBe(false);
+  volume.value = "37";
+  volume.dispatchEvent(new Event("input"));
+  mute.click();
+  expect(player.muted).toBe(true);
+  expect(volume.value).toBe("0");
+  await openFolder();
+  expect(volume.disabled && mute.disabled).toBe(true);
+  player.dispatchEvent(new Event("loadedmetadata"));
+  mute.click();
+  expect(player.muted).toBe(false);
+  expect(player.volume).toBe(0.37);
+  expect(volume.value).toBe("37");
+});
+
+it("shows the filename and command error in a dismissible notice", async () => {
+  add.mockImplementationOnce(() => {
+    throw new Error("読み込み権限がありません。");
+  });
+  await emit(TauriEvent.DRAG_DROP, { paths: ["C:\\videos\\旅行.mp4"], position });
+  await vi.waitFor(() => expect(find(".gui-notice[open]").textContent).toContain("旅行.mp4"));
+  expect(find(".gui-message").textContent).toContain("読み込み権限がありません。");
+  expect(find("#status").hidden).toBe(true);
+  const close = find(".gui-notice .gui-button");
+  expect(close.textContent).toBe("閉じる");
+  close.click();
+  expect(document.querySelector("dialog[open], .clip-row")).toBeNull();
+});
+
+it("reports only failed files and preserves additions and existing edits after Esc", async () => {
   await openFolder();
   const selected = [...document.querySelectorAll<HTMLInputElement>("#clips input")];
   for (const check of selected) check.click();
@@ -125,11 +203,32 @@ it("appends unchecked clips without disturbing the active preview, order or edit
   reason.dispatchEvent(new Event("input"));
   const player = find<HTMLVideoElement>("#player");
   player.currentTime = 8;
-  await emit(TauriEvent.DRAG_ENTER, { paths, position });
-  await emit(TauriEvent.DRAG_DROP, { paths, position });
+  const mixed = [...paths, "/b/notes.txt", "/b/broken.mp4"];
+  add.mockReturnValueOnce({
+    clips: additions,
+    failures: [
+      { name: "notes.txt", reason: "非対応の形式です。" },
+      { name: "broken.mp4", reason: "動画を読み込めません。" },
+    ],
+  });
+  hit.mockReturnValue(find(".clip-row strong"));
+  await emit(TauriEvent.DRAG_ENTER, { paths: mixed, position });
+  await emit(TauriEvent.DRAG_DROP, { paths: mixed, position });
   expect(find("#drop-hint").hidden).toBe(true);
-  await vi.waitFor(() => expect(document.querySelectorAll(".clip-row")).toHaveLength(4));
-  expect(add).toHaveBeenCalledWith({ paths });
+  await vi.waitFor(() => expect(document.querySelectorAll(".gui-notice[open]")).toHaveLength(1));
+  expect(add).toHaveBeenCalledWith({ paths: mixed });
+  const message = find(".gui-notice .gui-message").textContent;
+  expect(message).toMatch(/notes\.txt.*非対応の形式/);
+  expect(message).toMatch(/broken\.mp4.*動画を読み込めません/);
+  expect(message).not.toContain("clip.mp4");
+  expect(find("#status").hidden).toBe(true);
+  await emit(TauriEvent.DRAG_DROP, { paths, position });
+  expect(add).toHaveBeenCalledOnce();
+  find(".gui-notice .gui-button").dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+  );
+  expect(document.querySelector("dialog[open]")).toBeNull();
+  expect(document.querySelectorAll(".clip-row")).toHaveLength(4);
   expect(selected.every((check) => check.isConnected && check.checked)).toBe(true);
   expect(document.querySelectorAll("#clips input:checked")).toHaveLength(2);
   expect(find(".order-card").dataset.clip).toBe("1");
@@ -147,10 +246,12 @@ it("appends unchecked clips without disturbing the active preview, order or edit
     ],
   });
   const applied = find("#apply-state").textContent;
-  add.mockReturnValueOnce([]);
+  add.mockReturnValueOnce({ clips: [], failures: [] });
   await emit(TauriEvent.DRAG_DROP, { paths, position });
   await vi.waitFor(() => expect(find<HTMLButtonElement>("#choose-folder").disabled).toBe(false));
   expect(find("#apply-state").textContent).toBe(applied);
+  expect(find("#status").hidden).toBe(true);
+  expect(document.querySelector("dialog[open]")).toBeNull();
   find(".clip-row:last-child input").click();
   find(".clip-row:last-child button").click();
   expect(find("#preview-name").textContent).toBe("別フォルダ/b/clip.mp4");

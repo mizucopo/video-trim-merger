@@ -1,16 +1,10 @@
 :root {
   color-scheme: only light;
-  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", sans-serif;
-  color: #182340;
-  background: #f3f6fb;
-  font-size: 14px;
-  --panel: #fff;
-  --surface: #edf2f9;
-  --edge: #d7e0ef;
-  --muted: #536383;
-  --accent: #2c53cb;
-  --accent-hover: #203f9f;
-  --selected: #e8eeff;
+  font-family: var(--gui-font);
+  color: var(--gui-text);
+  background: var(--gui-background);
+  font-size: var(--gui-body);
+  --selected: color-mix(in srgb, var(--gui-primary) 10%, var(--gui-background));
 }
 
 *,
@@ -31,25 +25,21 @@ ul,
 ol {
   margin: 0;
 }
-h2 {
-  font-size: 1.16rem;
-  letter-spacing: 0.01em;
-}
 small {
-  color: var(--muted);
+  color: var(--gui-muted);
 }
 button,
 input,
 select {
   font: inherit;
 }
-button,
+button:where(:not(.gui-button)),
 select,
 input:not([type="range"], [type="checkbox"]) {
   min-height: 34px;
-  border: 1px solid #8292b0;
+  border: 1px solid var(--gui-control-line);
   border-radius: 7px;
-  background: var(--panel);
+  background: var(--gui-background);
   color: inherit;
   padding: 0.36rem 0.7rem;
 }
@@ -60,40 +50,29 @@ select {
 button {
   cursor: pointer;
 }
-button:hover:not(:disabled),
+button:where(:not(.gui-button)):hover:enabled,
 select:hover:not(:disabled) {
   background: var(--selected);
 }
-button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-  font-weight: 700;
-}
-button.primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-}
-button:disabled,
-button.primary:disabled,
+button:where(:not(.gui-button)):disabled,
 input:not([type="range"], [type="checkbox"]):disabled,
 select:disabled {
-  background: var(--surface);
-  border-color: var(--edge);
-  color: var(--muted);
+  background: var(--gui-surface);
+  border-color: var(--gui-line);
+  color: var(--gui-disabled);
   opacity: 1;
   cursor: default;
 }
 input::placeholder {
-  color: var(--muted);
+  color: var(--gui-muted);
 }
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--gui-focus);
   outline-offset: 2px;
 }
 input[type="range"],
 input[type="checkbox"] {
-  accent-color: var(--accent);
+  accent-color: var(--gui-primary);
 }
 input[type="checkbox"] {
   width: 18px;
@@ -104,10 +83,10 @@ input[type="range"] {
   margin: 0;
 }
 
-.app-shell {
-  height: 100vh;
-  display: flex;
-  flex-direction: column;
+.app-shell.gui-main {
+  height: 100dvh;
+  padding: 0;
+  gap: 0;
 }
 .app-content {
   flex: 1 1 auto;
@@ -115,25 +94,15 @@ input[type="range"] {
   overflow: auto;
   padding-bottom: 10px;
 }
-.app-header {
-  display: flex;
+.app-header.gui-header {
   flex: none;
-  align-items: center;
-  gap: clamp(12px, 2vw, 28px);
+  gap: var(--gui-space);
   min-height: 64px;
-  padding: 10px 18px;
-  border-bottom: 1px solid var(--edge);
-  background: var(--panel);
+  padding: 10px var(--gui-space);
+  border-bottom: 1px solid var(--gui-line);
 }
 #choose-folder {
   flex-shrink: 0;
-}
-#open-settings {
-  margin-inline-start: auto;
-  flex: 0 0 34px;
-  display: grid;
-  place-items: center;
-  padding: 0;
 }
 .folder-info {
   display: grid;
@@ -162,8 +131,8 @@ input[type="range"] {
 }
 .panel {
   min-width: 0;
-  background: var(--panel);
-  border: 1px solid var(--edge);
+  background: var(--gui-background);
+  border: 1px solid var(--gui-line);
   border-radius: 10px;
 }
 .panel-heading {
@@ -174,8 +143,8 @@ input[type="range"] {
   padding: 11px 14px;
 }
 .panel-heading > span {
-  color: var(--muted);
-  font-size: 0.86rem;
+  color: var(--gui-muted);
+  font-size: var(--gui-note);
   min-width: 0;
 }
 .library {
@@ -185,7 +154,7 @@ input[type="range"] {
   min-height: 0;
 }
 .library .panel-heading {
-  border-bottom: 1px solid var(--edge);
+  border-bottom: 1px solid var(--gui-line);
 }
 .library-body {
   flex: 1 1 0;
@@ -202,10 +171,10 @@ input[type="range"] {
   place-items: center;
   margin: 10px 10px 0;
   padding: 8px;
-  border: 2px dashed #2475ed;
+  border: 2px dashed var(--gui-primary);
   border-radius: 8px;
-  background: #deeeff;
-  color: #103b89;
+  background: var(--selected);
+  color: var(--gui-primary-hover);
   font-weight: 700;
   text-align: center;
   pointer-events: none;
@@ -215,7 +184,7 @@ input[type="range"] {
 }
 .empty {
   padding: 12px 14px;
-  color: var(--muted);
+  color: var(--gui-muted);
   line-height: 1.55;
 }
 .clip-list,
@@ -227,12 +196,12 @@ input[type="range"] {
   padding: 7px 8px;
   display: flex;
   align-items: center;
-  gap: 7px;
-  border-bottom: 1px solid var(--edge);
+  gap: var(--gui-gap);
+  border-bottom: 1px solid var(--gui-line);
 }
 .clip-row.current {
   background: var(--selected);
-  box-shadow: inset 3px 0 var(--accent);
+  box-shadow: inset 3px 0 var(--gui-primary);
 }
 .clip-target {
   flex: 1;
@@ -240,7 +209,7 @@ input[type="range"] {
   display: flex;
   align-items: center;
   justify-content: start;
-  gap: 8px;
+  gap: var(--gui-gap);
   text-align: start;
   padding: 4px;
   border: 0;
@@ -266,7 +235,7 @@ input[type="range"] {
   white-space: nowrap;
 }
 .clip-info small {
-  font-size: 0.78rem;
+  font-size: var(--gui-note);
   font-variant-numeric: tabular-nums;
 }
 .library-actions {
@@ -283,7 +252,7 @@ input[type="range"] {
 .player-screen {
   position: relative;
   margin: 0 10px;
-  height: clamp(160px, 31vh, 510px);
+  height: clamp(160px, 29vh, 510px);
   background: #0f1318;
   border-radius: 7px;
   overflow: hidden;
@@ -307,9 +276,9 @@ video {
 }
 .transport {
   display: grid;
-  grid-template-columns: auto auto minmax(28px, 1fr) auto auto minmax(30px, 70px);
+  grid-template-columns: auto auto minmax(28px, 1fr) auto auto clamp(150px, 17vw, 225px);
   align-items: center;
-  gap: 7px;
+  gap: var(--gui-gap);
   padding: 9px 10px;
 }
 .transport .play {
@@ -317,8 +286,8 @@ video {
 }
 .timestamp {
   font-variant-numeric: tabular-nums;
-  color: var(--muted);
-  font-size: 0.85rem;
+  color: var(--gui-muted);
+  font-size: var(--gui-note);
   white-space: nowrap;
 }
 
@@ -326,7 +295,7 @@ video {
   grid-area: editor;
 }
 .editor .panel-heading {
-  border-bottom: 1px solid var(--edge);
+  border-bottom: 1px solid var(--gui-line);
 }
 .timeline-body {
   padding: 9px 12px 11px;
@@ -334,11 +303,11 @@ video {
 .timeline-tools {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--gui-gap);
   margin-bottom: 6px;
 }
 .timeline-tools label {
-  font-size: 0.83rem;
+  font-size: var(--gui-note);
 }
 .timeline-tools input {
   width: min(11rem, 40%);
@@ -346,7 +315,7 @@ video {
 .timeline-tools button {
   min-height: 26px;
   padding: 0.15rem 0.55rem;
-  font-size: 0.83rem;
+  font-size: var(--gui-note);
 }
 .timeline-scroll {
   overflow-x: auto;
@@ -356,9 +325,9 @@ video {
 .ruler {
   position: relative;
   overflow: hidden;
-  height: 22px;
-  color: var(--muted);
-  font-size: 0.76rem;
+  height: 26px;
+  color: var(--gui-muted);
+  font-size: var(--gui-note);
   font-variant-numeric: tabular-nums;
 }
 .ruler span {
@@ -380,7 +349,7 @@ video {
   bottom: 0;
   height: 4px;
   width: 1px;
-  background: var(--muted);
+  background: var(--gui-muted);
 }
 .ruler span[data-start]::after {
   left: 0;
@@ -392,8 +361,8 @@ video {
   height: 77px;
   position: relative;
   overflow: clip;
-  background: var(--surface);
-  outline: 1px solid var(--edge);
+  background: var(--gui-surface);
+  outline: 1px solid var(--gui-line);
   outline-offset: -1px;
   cursor: crosshair;
 }
@@ -465,7 +434,7 @@ video {
   width: fit-content;
   background: var(--range);
   color: #231a0e;
-  font-size: 0.75rem;
+  font-size: var(--gui-note);
   font-weight: 680;
   border-radius: 4px;
   padding: 0.2rem 0.32rem;
@@ -476,7 +445,7 @@ video {
 .exclusion.narrow:has(:focus-visible) {
   box-shadow:
     0 0 0 2px #fff,
-    0 0 0 5px var(--accent),
+    0 0 0 5px var(--gui-primary),
     0 0 0 6px #fff;
 }
 .exclusion .handle {
@@ -508,7 +477,7 @@ video {
   width: 2px;
   top: 0;
   bottom: 0;
-  background: var(--accent);
+  background: var(--gui-primary);
   box-shadow: 0 0 0 1px #fff;
   transform: translateX(-50%);
 }
@@ -519,12 +488,12 @@ video {
   top: 0;
   border-left: 5px solid transparent;
   border-right: 5px solid transparent;
-  border-top: 7px solid var(--accent);
+  border-top: 7px solid var(--gui-primary);
   filter: drop-shadow(0 1px 0 #fff);
 }
 .editor-actions {
   display: flex;
-  gap: 8px;
+  gap: var(--gui-gap);
   align-items: center;
   justify-content: space-between;
   margin-top: 9px;
@@ -544,7 +513,7 @@ video {
   display: flex;
   align-items: center;
   gap: 3px;
-  font-size: 0.83rem;
+  font-size: var(--gui-note);
 }
 .range-controls input[type="number"] {
   width: 8rem;
@@ -560,7 +529,7 @@ video {
 .order-list {
   display: flex;
   align-items: stretch;
-  gap: 8px;
+  gap: var(--gui-gap);
   padding: 0 10px 11px;
   overflow-x: auto;
 }
@@ -575,9 +544,9 @@ video {
   align-items: center;
   gap: 6px;
   padding: 7px;
-  border: 1px solid var(--edge);
+  border: 1px solid var(--gui-line);
   border-radius: 7px;
-  background: var(--panel);
+  background: var(--gui-background);
   cursor: grab;
   user-select: none;
   touch-action: none;
@@ -588,19 +557,19 @@ video {
 }
 .order-card:not(:last-child)::after {
   content: "→";
-  color: var(--muted);
+  color: var(--gui-muted);
   position: absolute;
   left: calc(100% + 3px);
 }
 .order-card[aria-current="true"] {
-  border-color: var(--accent);
+  border-color: var(--gui-primary);
   background: var(--selected);
 }
 .order-card:focus-visible {
   outline-offset: -4px;
 }
 .order-card.drop-target {
-  box-shadow: inset 3px 0 var(--accent);
+  box-shadow: inset 3px 0 var(--gui-primary);
 }
 .order-card.dragging {
   opacity: 0.45;
@@ -609,7 +578,7 @@ video {
   width: 48px;
 }
 .order-number {
-  color: var(--muted);
+  color: var(--gui-muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -620,50 +589,61 @@ video {
   align-items: center;
   flex-wrap: wrap;
   padding: 10px 14px;
-  border-top: 1px solid var(--edge);
-  background: var(--panel);
+  border-top: 1px solid var(--gui-line);
+  background: var(--gui-background);
 }
 .apply-state {
   margin-inline-start: auto;
-  color: var(--muted);
-  background: var(--surface);
+  color: var(--gui-muted);
+  background: var(--gui-surface);
   border-radius: 5px;
   padding: 4px 7px;
   white-space: nowrap;
-  font-size: 0.85rem;
+  font-size: var(--gui-note);
 }
 .apply-state.applied {
-  color: var(--accent-hover);
+  color: var(--gui-primary-hover);
   background: var(--selected);
 }
 .gpu-option {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
+  justify-content: space-between;
   cursor: pointer;
-  white-space: nowrap;
 }
 .gpu-option:has(:disabled) {
-  color: var(--muted);
+  color: var(--gui-disabled);
   cursor: default;
 }
-#gpu-description {
-  line-height: 1.6;
-  color: var(--muted);
+#settings-use-gpu {
+  appearance: none;
+  width: 44px;
+  height: 24px;
+  border-radius: 12px;
+  margin: 0;
+  background: var(--gui-control-line);
+  cursor: inherit;
 }
-#gpu-status {
-  overflow-wrap: anywhere;
-  padding: 10px;
-  border-radius: 6px;
-  background: var(--surface);
-}
-#settings-version {
+#settings-use-gpu::before {
+  content: "";
   display: block;
-  margin-top: 12px;
-  text-align: right;
-  white-space: nowrap;
-  overflow-x: auto;
+  width: 18px;
+  height: 18px;
+  margin: 3px;
+  border-radius: 50%;
+  background: var(--gui-on-color);
+}
+#settings-use-gpu:checked {
+  background: var(--gui-primary);
+}
+#settings-use-gpu:checked::before {
+  transform: translateX(20px);
+}
+#settings-use-gpu:disabled {
+  background: var(--gui-disabled);
+}
+@media (forced-colors: active) {
+  #settings-use-gpu {
+    appearance: auto;
+  }
 }
 .task-progress {
   display: grid;
@@ -681,16 +661,16 @@ video {
 .task-progress progress {
   width: 100%;
   height: 0.55rem;
-  accent-color: var(--accent);
+  accent-color: var(--gui-primary);
 }
 .progress-detail {
-  color: var(--muted);
-  font-size: 0.85rem;
+  color: var(--gui-muted);
+  font-size: var(--gui-note);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 .status {
-  color: var(--muted);
+  color: var(--gui-muted);
   width: 100%;
   max-height: 4.5rem;
   overflow: auto;
@@ -698,41 +678,26 @@ video {
   overflow-wrap: anywhere;
 }
 .error {
-  color: #b42332;
+  color: var(--gui-error);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-dialog {
-  width: min(510px, calc(100vw - 30px));
-  max-height: calc(100vh - 30px);
-  overflow: auto;
-  padding: 19px;
-  border: 1px solid var(--edge);
-  border-radius: 12px;
-  background: var(--panel);
-  color: inherit;
+#result-dialog {
+  width: 510px;
 }
-dialog::backdrop {
-  background: #18234066;
+#result-dialog p {
+  margin: var(--gui-gap) 0;
 }
-dialog h2 {
-  margin-bottom: 12px;
-}
-dialog p {
-  margin: 8px 0;
-}
-.dialog-actions {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: flex-end;
+#result-dialog .gui-actions {
   flex-wrap: wrap;
-  margin-top: 15px;
 }
-#confirm-changes {
+.gui-message {
+  white-space: pre-line;
+}
+.gui-confirm ul {
+  margin-top: var(--gui-gap);
   padding-left: 1.3em;
-  line-height: 1.5;
 }
 .result-files {
   max-height: 30vh;
@@ -750,17 +715,23 @@ pre {
   max-height: 45vh;
   overflow: auto;
   white-space: pre-wrap;
-  background: var(--surface);
+  background: var(--gui-surface);
   padding: 8px;
   border-radius: 6px;
 }
 
 @media (max-width: 940px) {
   .transport {
-    grid-template-columns: auto auto minmax(20px, 1fr) auto auto;
+    grid-template-columns: auto auto minmax(24px, 1fr) auto;
   }
-  #volume {
-    display: none;
+  #speed {
+    grid-column: 1 / span 2;
+    justify-self: start;
+  }
+  .transport .gui-volume {
+    grid-column: 3 / -1;
+    width: min(100%, 225px);
+    justify-self: end;
   }
 }
 @media (max-width: 680px) {

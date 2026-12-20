@@ -7,8 +7,8 @@ Linux 品質ジョブに加えて、対象 OS ごとに配布物を自動検証�
 既存の Linux 品質ジョブも動作します。
 コミット済みの `package-lock.json` と `src-tauri/Cargo.lock` を用意し、
 `npm ci`、frontend build、`cargo clippy --locked` と `cargo test --locked` でネイティブの Rust 回帰を検証します。
-配布物を作り、ZIP から展開したアプリまたは Linux の AppImage を起動してから
-検証用 artifact を保持します。公開を有効にした場合も同じ対象を使います。
+各環境で配布 ZIP を作成し、展開したアプリの起動を確認してから
+ZIP を検証用 artifact として保持します。公開を有効にした場合も同じ対象を使います。
 
 ## 製品固有の拡張
 

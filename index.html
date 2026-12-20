@@ -8,57 +8,33 @@
     <script type="module" src="/src/main.ts"></script>
   </head>
   <body>
-    <main class="app-shell">
-      <header class="app-header">
-        <button id="choose-folder" class="primary" type="button">フォルダを選択</button>
+    <main class="app-shell gui-main" id="main">
+      <header class="app-header gui-header" id="header">
+        <button id="choose-folder" class="gui-button gui-primary" type="button">
+          フォルダを選択
+        </button>
         <p class="folder-info" id="folder-guide">
-          結合したい動画が入っているフォルダを選んでください（サブフォルダも対象）
+          フォルダを選択するか、動画一覧に動画をドロップしてください（サブフォルダも検索）
         </p>
         <div class="folder-info" id="folder-info" hidden>
           <strong id="folder-path" tabindex="0"></strong>
           <small>サブフォルダを含む</small>
         </div>
-        <button
-          id="open-settings"
-          type="button"
-          aria-label="設定"
-          title="設定"
-          aria-haspopup="dialog"
-        >
-          <svg
-            width="20"
-            height="20"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path
-              d="M10.5 2 H13.5 L14.2 4.3 15.9 5 18 3.9 20.1 6 19 8.1 19.7 9.8 22 10.5
-                 V13.5 L19.7 14.2 19 15.9 20.1 18 18 20.1 15.9 19 14.2 19.7 13.5 22
-                 H10.5 L9.8 19.7 8.1 19 6 20.1 3.9 18 5 15.9 4.3 14.2 2 13.5
-                 V10.5 L4.3 9.8 5 8.1 3.9 6 6 3.9 8.1 5 9.8 4.3 Z"
-            />
-            <circle cx="12" cy="12" r="3.4" />
-          </svg>
-        </button>
       </header>
 
       <div class="app-content">
         <div class="workspace">
           <section class="panel library" aria-labelledby="library-heading">
-            <header class="panel-heading"><h2 id="library-heading">動画一覧</h2></header>
+            <header class="panel-heading">
+              <h2 class="gui-heading" id="library-heading">動画一覧</h2>
+            </header>
             <div class="library-body" id="library-body">
-              <p class="empty" id="library-empty">
-                フォルダを選択すると、ここに動画が表示されます。
-              </p>
+              <p class="empty" id="library-empty">ここに動画をドロップして追加できます。</p>
               <ul id="clips" class="clip-list" aria-label="動画一覧"></ul>
               <p id="drop-hint" hidden>ここに動画をドロップして追加</p>
             </div>
             <footer class="library-actions">
-              <button id="scan-caps" class="primary" type="button" disabled>
+              <button id="scan-caps" class="gui-button gui-primary" type="button" disabled>
                 選択した動画から不要な区間を探す
               </button>
             </footer>
@@ -66,7 +42,7 @@
 
           <section class="panel preview" aria-labelledby="preview-heading">
             <header class="panel-heading">
-              <h2 id="preview-heading">プレビュー</h2>
+              <h2 class="gui-heading" id="preview-heading">プレビュー</h2>
               <span id="preview-name"></span>
             </header>
             <div class="player-screen">
@@ -92,22 +68,12 @@
                 <option value="1.5">1.5×</option>
                 <option value="2">2.0×</option>
               </select>
-              <input
-                id="volume"
-                type="range"
-                min="0"
-                max="1"
-                step="0.05"
-                value="1"
-                aria-label="音量"
-                title="音量"
-              />
             </div>
           </section>
 
           <section class="panel editor" aria-labelledby="editor-heading">
             <header class="panel-heading">
-              <h2 id="editor-heading">除外区間</h2>
+              <h2 class="gui-heading" id="editor-heading">除外区間</h2>
               <span id="editor-note"></span>
             </header>
             <div class="timeline-body">
@@ -170,7 +136,7 @@
                 </div>
                 <div class="main-actions">
                   <button id="add-range" type="button" disabled>区間を追加</button>
-                  <button id="apply-edits" class="primary" type="button" disabled>
+                  <button id="apply-edits" class="gui-button gui-primary" type="button" disabled>
                     除外区間を適用
                   </button>
                 </div>
@@ -181,17 +147,19 @@
 
         <section class="panel ordering" aria-labelledby="order-heading">
           <header class="panel-heading">
-            <h2 id="order-heading">結合順</h2>
+            <h2 class="gui-heading" id="order-heading">結合順</h2>
             <span id="reorder-hint" hidden>ドラッグ、または ⌥ + ← / → で並べ替え</span>
           </header>
-          <p class="empty" id="order-empty">結合する動画にチェックを入れてください。</p>
+          <p class="empty" id="order-empty">選択した動画がここに並びます。</p>
           <ol id="order" class="order-list" aria-label="結合順"></ol>
         </section>
       </div>
 
       <footer class="app-footer">
         <span class="apply-state" id="apply-state">除外区間なし</span>
-        <button id="export" class="primary" type="button" disabled>名前を付けて保存…</button>
+        <button id="export" class="gui-button gui-primary" type="button" disabled>
+          名前を付けて保存…
+        </button>
         <p id="export-hint" class="status" hidden></p>
         <div id="task-progress" class="task-progress" hidden>
           <div class="progress-heading">
@@ -200,6 +168,7 @@
           </div>
           <progress
             id="progress-bar"
+            tabindex="-1"
             max="100"
             aria-labelledby="progress-label"
             aria-describedby="progress-detail"
@@ -210,59 +179,17 @@
       </footer>
     </main>
 
-    <dialog id="settings-dialog" aria-labelledby="settings-heading">
-      <h2 id="settings-heading">設定</h2>
-      <label class="gpu-option">
-        <input
-          id="settings-use-gpu"
-          type="checkbox"
-          aria-describedby="gpu-description gpu-status"
-          disabled
-        />
+    <section id="settings" class="gui-section" hidden>
+      <label class="gpu-option gui-label">
         GPU支援を使う
+        <input id="settings-use-gpu" type="checkbox" role="switch" disabled />
       </label>
-      <p id="gpu-description">
-        無劣化コピーを優先し、書き出し時に映像の再エンコードが必要な区間だけでGPUを使います。利用できない場合はCPUで処理します。
-      </p>
-      <p id="gpu-status" role="status"></p>
-      <div class="dialog-actions">
-        <button id="reset-gpu" type="button" disabled>初期値に戻す</button>
-        <button id="recheck-gpu" type="button" disabled>再確認</button>
-        <button id="close-settings" class="primary" type="button" autofocus>閉じる</button>
-      </div>
-      <small id="settings-version"></small>
-    </dialog>
+    </section>
 
-    <dialog id="confirm-dialog" aria-labelledby="confirm-heading">
-      <form method="dialog">
-        <h2 id="confirm-heading"></h2>
-        <p id="confirm-message"></p>
-        <ul id="confirm-changes"></ul>
-        <div class="dialog-actions">
-          <button value="cancel" autofocus>キャンセル</button>
-          <button id="confirm-action" class="primary" value="confirm"></button>
-        </div>
-      </form>
-    </dialog>
-
-    <dialog
-      id="cancel-operation-dialog"
-      aria-labelledby="cancel-operation-heading"
-      aria-describedby="cancel-operation-name"
-    >
-      <h2 id="cancel-operation-heading">処理を中止しますか？</h2>
-      <p id="cancel-operation-name"></p>
-      <div class="dialog-actions">
-        <button id="continue-operation" class="primary" type="button" autofocus>
-          処理を続ける
-        </button>
-        <button id="cancel-operation" type="button">処理を中止</button>
-      </div>
-    </dialog>
-
-    <dialog id="result-dialog" aria-labelledby="result-heading">
-      <h2 id="result-heading">書き出し完了</h2>
+    <dialog id="result-dialog" class="gui-dialog" aria-labelledby="result-heading">
+      <h2 class="gui-heading" id="result-heading">書き出し完了</h2>
       <p id="result-path" class="path"></p>
+      <button id="open-result" type="button" class="gui-button">動画を確認する</button>
       <p id="result-video-processing"></p>
       <details>
         <summary>編集記録</summary>
@@ -278,11 +205,10 @@
         <ul id="result-trash-failures" class="result-files error"></ul>
       </div>
       <p id="result-error" class="error" role="alert" hidden></p>
-      <div class="dialog-actions">
-        <button id="keep-sources" class="primary" type="button" autofocus>元動画を残す</button>
-        <button id="open-result" type="button">動画を確認する</button>
-        <button id="trash-sources" type="button">ゴミ箱に移す</button>
-      </div>
+      <footer class="gui-actions">
+        <button id="keep-sources" class="gui-button" type="button" autofocus>元動画を残す</button>
+        <button id="trash-sources" class="gui-button gui-danger" type="button">ゴミ箱に移す</button>
+      </footer>
     </dialog>
   </body>
 </html>

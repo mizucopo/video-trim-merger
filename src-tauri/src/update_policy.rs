@@ -2,15 +2,13 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use semver::Version;
-use tauri::{AppHandle, Manager, async_runtime::RwLock};
+use tauri::{AppHandle, Manager};
 
 const SAVE_FAILED: &str = "スキップするバージョンを保存できませんでした。";
 
-/// Keep this with the app's pending release, whether it opens a page or installs a package.
 pub struct UpdateOffer {
     version: String,
     path: Option<PathBuf>,
@@ -69,30 +67,9 @@ impl UpdateOffer {
     }
 }
 
-/// One per running app. Owned guards can move into a task and are released on drop.
-#[derive(Default)]
-pub struct UpdateGate(Arc<RwLock<()>>);
-
-impl UpdateGate {
-    pub fn begin_work(&self) -> Result<impl Send + use<>, &'static str> {
-        self.0
-            .clone()
-            .try_read_owned()
-            .map_err(|_| "アップデート中です。")
-    }
-
-    pub fn begin_update(&self) -> Result<impl Send + use<>, &'static str> {
-        self.0
-            .clone()
-            .try_write_owned()
-            .map_err(|_| "作業または別の更新が終わってから、もう一度更新を選んでください。")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Barrier, thread};
 
     fn offer(dir: &Path, version: &str, legacy: Option<&str>) -> Option<UpdateOffer> {
         UpdateOffer::for_app(&Version::new(1, 2, 2), version, Some(dir), legacy)
@@ -145,67 +122,5 @@ mod tests {
         fs::remove_dir(path).unwrap();
         pending.skip("1.2.3").unwrap();
         assert!(offer(dir, "1.2.3", None).is_none());
-    }
-
-    #[test]
-    fn all_work_must_finish_before_an_exclusive_update() {
-        let gate = UpdateGate::default();
-        let first = gate.begin_work().unwrap();
-        let last = gate.begin_work().unwrap();
-        assert!(gate.begin_update().is_err());
-        drop(first);
-        assert!(gate.begin_update().is_err());
-        drop(last);
-        let update = gate.begin_update().unwrap();
-        assert!(gate.begin_work().is_err());
-        assert!(gate.begin_update().is_err());
-        drop(update);
-        assert!(gate.begin_work().is_ok());
-    }
-
-    #[test]
-    fn simultaneous_starts_have_exactly_one_winner() {
-        let gate = UpdateGate::default();
-        let barrier = Barrier::new(2);
-        thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                barrier.wait();
-                let work = gate.begin_work();
-                barrier.wait();
-                work.is_ok()
-            });
-            barrier.wait();
-            let update = gate.begin_update();
-            // Both attempts must finish before either guard is dropped.
-            barrier.wait();
-            assert_ne!(worker.join().unwrap(), update.is_ok());
-        });
-    }
-
-    #[test]
-    fn failure_cancellation_and_unwinding_release_guards() {
-        let gate = UpdateGate::default();
-        let fail = || {
-            let _update = gate.begin_update()?;
-            Err::<(), _>("install failed")
-        };
-        assert_eq!(fail(), Err("install failed"));
-        let guard = gate.begin_update().unwrap();
-        let cancelled = async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        };
-        drop(cancelled);
-        let work = gate.begin_work().unwrap();
-        assert!(
-            thread::spawn(move || {
-                let _work = work;
-                panic!("work aborted");
-            })
-            .join()
-            .is_err()
-        );
-        assert!(gate.begin_update().is_ok());
-        assert!(gate.begin_work().is_ok());
     }
 }
