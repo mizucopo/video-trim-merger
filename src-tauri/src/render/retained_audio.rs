@@ -10,6 +10,7 @@ pub(super) struct Suffix {
     file: NamedTempFile,
     missing: u64,
     resume: u64,
+    file_start: u64,
 }
 
 impl Suffix {
@@ -67,8 +68,8 @@ impl Suffix {
         if end > resume {
             inputs.push(format!(
                 "[1:a]atrim=start_sample={}:end_sample={},asetpts=PTS-STARTPTS",
-                start.saturating_sub(resume),
-                end - resume
+                start.max(resume) - self.file_start,
+                end - self.file_start
             ));
         }
         let mut graph = String::new();
@@ -81,7 +82,25 @@ impl Suffix {
     }
 }
 
-pub(super) fn clock(packets: &[Packet], span: Span) -> Result<Option<f64>, &'static str> {
+pub(super) fn clock(
+    stream: &Value,
+    packets: &[Packet],
+    span: Span,
+) -> Result<Option<f64>, &'static str> {
+    // MP4 can encode a missing AAC access unit as extra duration on its
+    // predecessor. Its decoder still emits only one frame of samples.
+    if stream["codec_name"] == "aac"
+        && stream["profile"] == "LC"
+        && let Some(rate) = number(stream, "sample_rate").filter(|&rate| rate > 0.)
+        && packets.iter().any(|p| {
+            !p.discard
+                && (p.length * rate).round() > AAC_FRAME as f64
+                && p.pts + AAC_FRAME as f64 / rate < span.end - 0.000_001
+                && p.pts + p.length > span.start + 0.000_001
+        })
+    {
+        return Err("採用区間の AAC パケットの長さとサンプル数が一致しません。");
+    }
     // A cut can bisect either end packet. Check the intersection without
     // moving a later packet back to fill an internal hole.
     let inside = packets.iter().filter_map(|packet| {
@@ -117,6 +136,19 @@ pub(super) fn for_full(
     if !truncated(stream, &packets, read_end, clip.video_start())
         || clip.video_start() + edit.kept.last().unwrap().end <= read_end + 0.000_001
     {
+        // A complete last packet does not rule out a gap in the middle.
+        // Leave leading/trailing offsets to the existing full-conversion policy.
+        let first = packets
+            .iter()
+            .find(|p| !p.discard)
+            .ok_or("有効な音声がありません。")?;
+        for span in &edit.kept {
+            let start = (clip.video_start() + span.start).max(first.pts);
+            let end = (clip.video_start() + span.end).min(read_end);
+            if start < end && clock(stream, &packets, Span { start, end })?.is_some() {
+                return Err("採用区間の途中で音声が途切れています。".into());
+            }
+        }
         return Ok(None);
     }
     inspect(edit, stream, &packets, operation).map(|(_, suffix)| suffix)
@@ -147,7 +179,7 @@ pub(super) fn inspect(
             absolute.end
         };
         if end > absolute.start {
-            let gap = clock(packets, Span { end, ..absolute })?;
+            let gap = clock(stream, packets, Span { end, ..absolute })?;
             if gap.is_some() {
                 if truncated || span.end != clip.duration {
                     return Err("採用区間の途中で音声が途切れています。".into());
@@ -179,6 +211,7 @@ pub(super) fn inspect(
         None,
         Some(Suffix {
             resume: file.first as u64 * AAC_FRAME,
+            file_start: file.file_start as u64 * AAC_FRAME,
             file: file.file,
             missing,
         }),
@@ -201,10 +234,11 @@ mod tests {
             skip_samples: 0,
         });
         for (start, end) in [(0.003, 0.033), (0.065, 0.1)] {
-            assert_eq!(clock(&packets, Span { start, end }), Ok(None));
+            assert_eq!(clock(&Value::Null, &packets, Span { start, end }), Ok(None));
         }
         assert!(
             clock(
+                &Value::Null,
                 &packets,
                 Span {
                     start: 0.003,

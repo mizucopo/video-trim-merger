@@ -519,6 +519,7 @@ pub(crate) fn copy(
                 if track == 1
                     && !matches!(
                         retained_audio::clock(
+                            clip.audio().unwrap(),
                             source,
                             Span {
                                 start: abs_start,

@@ -71,7 +71,7 @@ fn uses_independent_chunk_offsets_and_stops_at_requested_end() {
     let mut input = fixture();
     let (first, packets) = samples(&mut input, 1, 4).unwrap();
     assert_eq!(first, 1);
-    assert_eq!(packets.len(), 3);
+    assert_eq!(packets.len(), 4);
     let mut recovered = Vec::new();
     for packet in &packets {
         write_adts(&mut input, &mut recovered, packet, 2).unwrap();
@@ -79,6 +79,7 @@ fn uses_independent_chunk_offsets_and_stops_at_requested_end() {
     assert_eq!(
         recovered,
         [
+            0xff, 0xf1, 0x4c, 0x80, 1, 0x7f, 0xfc, 16, 17, 18, 19, // decoder preroll
             0xff, 0xf1, 0x4c, 0x80, 1, 0x7f, 0xfc, 24, 25, 26, 27, 0xff, 0xf1, 0x4c, 0x80, 1, 0x7f,
             0xfc, 32, 33, 34, 35, 0xff, 0xf1, 0x4c, 0x80, 1, 0x7f, 0xfc, 40, 41, 42, 43,
         ]

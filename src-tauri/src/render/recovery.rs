@@ -19,6 +19,7 @@ const MAX_PAYLOAD: u64 = 8191 - ADTS_HEADER as u64;
 pub(super) struct Recovered {
     pub(super) file: NamedTempFile,
     pub(super) first: usize,
+    pub(super) file_start: usize,
 }
 
 // ADTS cannot carry arbitrary MPEG-4 AudioSpecificConfig extensions. Accept
@@ -73,8 +74,16 @@ pub(super) fn recover(
     let (first, packets) = samples(&mut input, first_missing, end_exclusive)
         .map_err(|error| format!("{INVALID} ({error})"))?;
     check_cancelled(operation)?;
+    // AAC LC reconstructs a frame using overlap from the preceding frame.
+    // Supply that frame to the fresh decoder only if it was readable.
+    let file_start = end_exclusive - packets.len();
     if first == first_missing {
-        verify_boundary(&mut input, &packets[0], channels, operation)?;
+        verify_boundary(
+            &mut input,
+            &packets[first - file_start],
+            channels,
+            operation,
+        )?;
     }
     let mut output = NamedTempFile::with_suffix(".aac").map_err(|error| error.to_string())?;
     for packet in &packets {
@@ -110,6 +119,7 @@ pub(super) fn recover(
     }
     Ok(Recovered {
         file: output,
+        file_start,
         first,
     })
 }
@@ -284,7 +294,12 @@ fn selected_chunks(
     }
     require(first < end_exclusive)?;
     audio.truncate(end_exclusive);
-    Ok((first, audio.split_off(first)))
+    let file_start = if first == first_missing {
+        first.saturating_sub(1)
+    } else {
+        first
+    };
+    Ok((first, audio.split_off(file_start)))
 }
 
 struct Atom {

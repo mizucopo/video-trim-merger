@@ -115,9 +115,7 @@ impl Partial {
             .map(|track| match choose_audio(&sources, track) {
                 Some(stream) => AudioTarget {
                     stream: stream.clone(),
-                    reuse_config: sources.iter().any(|s| {
-                        (0..s.edit.kept.len()).any(|i| s.audio_copy(stream, track, i).is_some())
-                    }),
+                    reuse_config: can_reuse_audio(&sources, stream, track),
                 },
                 None => AudioTarget::normalized(first.audio[track]),
             })
@@ -420,6 +418,25 @@ fn choose_audio<'a>(sources: &[Source<'a>], track: usize) -> Option<&'a Value> {
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, target)| target)
+}
+
+fn can_reuse_audio(sources: &[Source<'_>], stream: &Value, track: usize) -> bool {
+    // Even if a later span is copyable, a partial AAC frame before it would
+    // put encoder padding in the middle of the track. Encode across that cut.
+    let mut copied = false;
+    for source in sources {
+        for (i, span) in source.edit.kept.iter().enumerate() {
+            if source.audio_copy(stream, track, i).is_some() {
+                copied = true;
+            } else if i + 1 < source.edit.kept.len()
+                && let Some((rate, _)) = aac_settings(stream)
+                && !((span.length() * f64::from(rate)).round() as u64).is_multiple_of(1024)
+            {
+                return false;
+            }
+        }
+    }
+    copied
 }
 
 fn aac_settings(target: &Value) -> Option<(u32, &str)> {
