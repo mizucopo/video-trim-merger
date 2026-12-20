@@ -514,6 +514,16 @@ pub(crate) fn read_process<T, E: From<String>>(
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
     failed: impl FnOnce(&str, &[u8]) -> E,
 ) -> Result<T, E> {
+    read_with_diagnostics(command, operation, timeout, read, failed).map(|(data, _)| data)
+}
+
+pub(crate) fn read_with_diagnostics<T, E: From<String>>(
+    command: &mut Command,
+    operation: Option<&Operation>,
+    timeout: Option<Duration>,
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
+    failed: impl FnOnce(&str, &[u8]) -> E,
+) -> Result<(T, Vec<u8>), E> {
     check_cancelled(operation)?;
     let child = command
         .stdout(Stdio::piped())
@@ -546,7 +556,7 @@ pub(crate) fn read_process<T, E: From<String>>(
     if !status.success() {
         return Err(failed(tool, &stderr));
     }
-    Ok(data.map_err(|error| error.to_string())?)
+    Ok((data.map_err(|error| error.to_string())?, stderr))
 }
 
 fn wait_for_child(

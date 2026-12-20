@@ -1,0 +1,207 @@
+use super::*;
+
+#[test]
+fn distinguishes_packet_loss_from_missing_frames_and_invalid_decoder_output() {
+    let input =
+        "packet|pos=3|size=4\nframe|pkt_pos=3|nb_samples=1024|channels=2\npacket|pos=8|size=5\n";
+    let parse =
+        |text: &str| match_frames(text.as_bytes(), [Some((3, 4)), Some((8, 5))].into_iter(), 2);
+    assert_eq!(parse(input).unwrap(), [1024, 0]);
+    for value in [
+        input.replace("packet|pos=8|size=5\n", ""),
+        input.replace("size=5", "size=6"),
+        input.replace("pkt_pos=3", "pkt_pos=4"),
+        input.replace("channels=2", "channels=1"),
+        input.replace("nb_samples=1024", "nb_samples=2048"),
+        format!(
+            "{input}frame|pkt_pos=8|nb_samples=1024|channels=2\nframe|pkt_pos=8|nb_samples=1024|channels=2"
+        ),
+    ] {
+        assert!(parse(&value).is_err());
+    }
+}
+
+fn fixture(path: &Path, audio_duration: &str, no_edit_list: bool) {
+    let mut command = output_command().unwrap();
+    let video = if no_edit_list { "2.56" } else { "2" };
+    command.args([
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("color=s=96x64:r=50:d={video}"),
+    ]);
+    if no_edit_list {
+        command.args(["-itsoffset", "0.021333"]);
+    }
+    command.args([
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("sine=f=530:r=48000:d={audio_duration}"),
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-c:a",
+        "aac",
+        "-movie_timescale",
+        "48000",
+    ]);
+    if no_edit_list {
+        command.args(["-use_editlist", "0", "-ac", "2"]);
+    }
+    media::run(command.arg(path)).unwrap();
+}
+
+fn damaged(path: &Path, broken_table: bool, damage: impl Fn(usize) -> bool) -> Vec<u8> {
+    fixture(path, if broken_table { "2.56" } else { "2" }, broken_table);
+    let packets = packet_tracks(path, &[Some(1)], false, None).unwrap();
+    let mut data = fs::read(path).unwrap();
+    for (i, packet) in packets[0].iter().enumerate() {
+        if damage(i) {
+            let (pos, len) = packet.location.unwrap();
+            data[pos as usize..pos as usize + len].fill(255);
+        }
+    }
+    if broken_table {
+        let bad = data.windows(4).rposition(|v| v == b"stsz").unwrap() + 16 + 4 * 40;
+        data[bad..bad + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    }
+    fs::write(path, &data).unwrap();
+    data
+}
+
+fn plan(path: &Path) -> Plan {
+    let (clips, warnings) = media::discover(path.parent().unwrap()).unwrap();
+    let edits = serde_json::from_value(serde_json::json!([
+        {"id": clips[0].id,"exclusions":[]}
+    ]))
+    .unwrap();
+    Plan::new(&clips, edits, &warnings).unwrap()
+}
+
+fn read_repaired(edit: &Edit, suffix: &Suffix) -> Vec<i16> {
+    let mut command = output_command().unwrap();
+    command.args(["-copyts", "-i"]).arg(&edit.clip.path);
+    suffix.input(&mut command);
+    let graph = suffix.filter(edit.kept[0], 1, "mono", 0.);
+    let pcm = media::run(command.args([
+        "-filter_complex",
+        &format!("{graph}[out]"),
+        "-map",
+        "[out]",
+        "-ac",
+        "1",
+        "-f",
+        "s16le",
+        "-",
+    ]))
+    .unwrap();
+    assert_eq!(pcm.len(), round_to_samples(edit.clip.duration) as usize * 2);
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
+        .collect()
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn fills_only_proven_missing_samples_including_sub_millisecond_and_long_tails() {
+    for (duration, start) in [("1.9995", 95_976), ("1.25", 60_000)] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("tail.mp4");
+        fixture(&path, duration, false);
+        let plan = plan(&path);
+        let edit = &plan.edits[0];
+        let suffix = super::super::for_full(edit, None).unwrap().unwrap();
+        assert_eq!(suffix.gaps.len(), 1);
+        assert_eq!(suffix.gaps[0], start..96_000);
+        let pcm = read_repaired(edit, &suffix);
+        let start = start as usize;
+        assert!(
+            pcm[start - 1000..start]
+                .iter()
+                .any(|s| s.unsigned_abs() > 1000)
+        );
+        assert!(pcm[start..].iter().all(|&s| s == 0));
+    }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn preserves_timing_after_unreadable_mp4_and_recovered_adts_packets() {
+    for broken_table in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("damaged.mp4");
+        let priming = usize::from(!broken_table);
+        let data = damaged(&path, broken_table, |i| {
+            matches!(i.checked_sub(priming), Some(52..=55 | 78))
+        });
+        let plan = plan(&path);
+        let edit = &plan.edits[0];
+        let suffix = super::super::for_full(edit, None).unwrap().unwrap();
+        assert_eq!(suffix.gaps, [52 * 1024..56 * 1024, 78 * 1024..79 * 1024]);
+        assert!(!suffix.affects(Span {
+            start: 0.,
+            end: 0.6
+        }));
+        assert!(suffix.affects(Span {
+            start: 1.1,
+            end: 1.3
+        }));
+        assert!(suffix.description(edit).contains("1.109333 ～ 1.194667"));
+        let pcm = read_repaired(edit, &suffix);
+        assert!(pcm[52 * 1024..56 * 1024].iter().all(|&s| s == 0));
+        assert!(pcm[78 * 1024..79 * 1024].iter().all(|&s| s == 0));
+        for range in [
+            46 * 1024..51 * 1024,
+            59 * 1024..76 * 1024,
+            82 * 1024..91 * 1024,
+        ] {
+            let correlation = range
+                .clone()
+                .map(|i| {
+                    let time = (i - usize::from(broken_table) * 1024) as f64 / 48000.;
+                    f64::from(pcm[i]) * (std::f64::consts::TAU * 530. * time).sin()
+                })
+                .sum::<f64>()
+                / range.len() as f64;
+            assert!(correlation > 900., "correlation={correlation}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), data);
+    }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn handles_loss_at_both_edges_all_frames_and_the_entire_recovered_suffix() {
+    for (whole, broken_table) in [(false, false), (true, false), (false, true)] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("edges.mp4");
+        damaged(&path, broken_table, |i| {
+            whole
+                || if broken_table {
+                    i >= 40
+                } else {
+                    !(4..90).contains(&i)
+                }
+        });
+        let plan = plan(&path);
+        let edit = &plan.edits[0];
+        let suffix = super::super::for_full(edit, None).unwrap().unwrap();
+        let pcm = read_repaired(edit, &suffix);
+        let original = |samples: &[i16]| samples.iter().any(|s| s.unsigned_abs() > 1000);
+        if whole {
+            assert!(pcm.iter().all(|&s| s == 0));
+        } else if broken_table {
+            assert!(original(&pcm[32 * 1024..40 * 1024]));
+            assert!(pcm[40 * 1024..].iter().all(|&s| s == 0));
+        } else {
+            assert!(pcm[..3 * 1024].iter().all(|&s| s == 0));
+            assert!(original(&pcm[4 * 1024..89 * 1024]));
+            assert!(pcm[89 * 1024..].iter().all(|&s| s == 0));
+        }
+    }
+}

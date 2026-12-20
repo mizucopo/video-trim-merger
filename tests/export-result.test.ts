@@ -585,6 +585,27 @@ describe("save destination", () => {
 });
 
 describe("partial conversion approval", () => {
+  it("shows automatic cuts for approval even when both tracks can be copied", async () => {
+    const change = "映像を復号できないため、音声とともに自動除外します。";
+    responses.set("prepare_export", () => ({
+      reencode: { kind: "exclude", reason: "映像に破損があります。", changes: [change] },
+    }));
+    responses.set("export_video", () => result);
+    await beginSave();
+    await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+    expect(find(".gui-confirm[open] .gui-heading").textContent).toBe("自動除外の確認");
+    expect(find(".gui-confirm[open] li").textContent).toBe(change);
+    expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
+    click(".gui-confirm[open] .gui-primary");
+    await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+    expect(invoke).toHaveBeenCalledWith(
+      "export_video",
+      expect.objectContaining({ partial: true, reencode: false }),
+    );
+    click("#keep-sources");
+    await expectKept();
+  });
+
   it.each(["confirm", "cancel"])(
     "waits for a separate fallback decision (%s)",
     async (decision) => {

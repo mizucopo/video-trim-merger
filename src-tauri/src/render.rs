@@ -11,6 +11,8 @@ use crate::edit::{Edit, Plan, TimelineEntry};
 use crate::media::{self, Clip, Span, number};
 use crate::operation::{Operation, check_cancelled};
 
+mod damaged_video;
+pub(crate) use damaged_video::exclude_bad_video;
 mod encoder;
 mod partial;
 mod recovery;
@@ -327,12 +329,15 @@ impl Encode {
         if !assumptions.is_empty() {
             changes.push(format!("色の記録がない項目は BT.709 と素材のピクセル形式の標準レンジとして扱います（{}）。", assumptions.join("、")));
         }
+        changes.extend(plan.video_changes());
         let mut recovered = std::collections::HashMap::new();
         for edit in plan.adopted_edits() {
             match retained_audio::for_full(edit, operation) {
                 Ok(None) => (),
                 Ok(Some(suffix)) => {
-                    changes.push(suffix.description(edit));
+                    if edit.kept.iter().any(|&span| suffix.affects(span)) {
+                        changes.push(suffix.description(edit));
+                    }
                     recovered.insert(edit.clip.id, Ok(suffix));
                 }
                 Err(error) => {
@@ -702,7 +707,7 @@ pub(crate) fn encode(
             total_frames += frames;
             let name = format!("part-{index}.mov");
             let output = encode_part(
-                &edit.clip,
+                edit,
                 &timeline[index],
                 &folder.join(&name),
                 settings,
@@ -835,7 +840,7 @@ fn round_to_samples(seconds: f64) -> u64 {
 }
 
 fn encode_part(
-    clip: &Clip,
+    edit: &Edit,
     section: &(TimelineEntry<'_>, u64),
     path: &Path,
     settings: &Encode,
@@ -843,6 +848,7 @@ fn encode_part(
     operation: Option<&Operation>,
     progress: impl FnMut(f64),
 ) -> Result<media::Probe, RenderError> {
+    let clip = &edit.clip;
     let (entry, frames) = section;
     let span = entry.source_range;
     let samples =
@@ -857,19 +863,23 @@ fn encode_part(
     let abs_end = clip.video_start() + span.end;
     let fps = format!("{}/{}", settings.fps.0, settings.fps.1);
     let color = color_options(clip)?.filters(w, h);
+    let suffix = settings
+        .recovered
+        .get(&clip.id)
+        .and_then(|s| s.as_ref().ok());
+    let input = if edit.video_damage.is_empty() {
+        0
+    } else {
+        1 + usize::from(suffix.is_some())
+    };
     let video = format!(
-        "[0:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
+        "[{input}:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
         clip.video_index(),
         settings.width,
         settings.height,
         encoding.upload(),
     );
     let mut filter = video;
-    let suffix = settings
-        .recovered
-        .get(&clip.id)
-        .and_then(|s| s.as_ref().ok())
-        .filter(|s| span.end > s.gap().start);
     if settings.audio {
         if let Some(suffix) = suffix {
             let layout = clip.audio().unwrap()["channel_layout"].as_str().unwrap();
@@ -899,6 +909,11 @@ fn encode_part(
     media::input_options(&mut command).arg("-i").arg(&clip.path);
     if let Some(suffix) = suffix {
         suffix.input(&mut command);
+    }
+    let _bounded;
+    if input > 0 {
+        _bounded =
+            damaged_video::bounded_input(&mut command, edit, span, 0., path.parent().unwrap())?;
     }
     command.args(["-filter_complex", &filter, "-map", "[v]"]);
     if settings.audio {
@@ -1519,10 +1534,10 @@ mod tests {
             { "id": clips[0].id, "exclusions": [] },
         ]))
         .unwrap();
-        let plan = Plan::for_export(&clips, requests, &warnings).unwrap();
+        let mut plan = Plan::for_export(&clips, requests, &warnings).unwrap();
         assert_eq!(plan.date.as_deref(), Some("2025-11-19"));
         let operation = Operation::default();
-        let method = ExportMethod::prepare(&plan, &operation).unwrap();
+        let method = ExportMethod::prepare(&mut plan, &operation).unwrap();
         assert!(matches!(method, ExportMethod::Copy));
         let stage = tempfile::tempdir_in(directory.path()).unwrap();
         let path = directory.path().canonicalize().unwrap().join("merged.mp4");

@@ -95,10 +95,11 @@ impl Section {
 
     pub(super) fn stage(
         &self,
-        clip: &Clip,
+        edit: &Edit,
         folder: &Path,
         operation: Option<&Operation>,
     ) -> Result<PathBuf, RenderError> {
+        let clip = &edit.clip;
         let mut list = String::from("ffconcat version 1.0\n");
         for (range, name, copy) in [
             (self.frames.start..self.copy_from, "cut.mp4", false),
@@ -112,15 +113,26 @@ impl Section {
             // Seek at or slightly after the key's timestamp for stream copy;
             // rounding down by a microsecond can select the previous GOP.
             let seek = if copy { start + 0.000_001 } else { start };
-            media::input_options(&mut command)
-                .args(["-ss", &format!("{seek:.6}"), "-i"])
-                .arg(&clip.path)
-                .args([
-                    "-map",
-                    &format!("0:{}", clip.video_index()),
-                    "-frames:v",
-                    &range.len().to_string(),
-                ]);
+            let _bounded;
+            if !copy && !edit.video_damage.is_empty() {
+                command.arg("-copyts");
+                let span = Span {
+                    start,
+                    end: self.time(range.end),
+                };
+                _bounded = damaged_video::bounded_input(&mut command, edit, span, start, folder)?;
+                command.args(["-filter:v", "trim=start=0,setpts=PTS-STARTPTS"]);
+            } else {
+                media::input_options(&mut command)
+                    .args(["-ss", &format!("{seek:.6}"), "-i"])
+                    .arg(&clip.path);
+            }
+            command.args([
+                "-map",
+                &format!("0:{}", clip.video_index()),
+                "-frames:v",
+                &range.len().to_string(),
+            ]);
             if copy {
                 command.args(["-c:v", "copy", "-bsf:v", "hevc_mp4toannexb"]);
             } else {

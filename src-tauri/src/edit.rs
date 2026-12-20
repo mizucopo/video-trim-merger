@@ -8,6 +8,8 @@ use crate::media::{Clip, Span};
 enum ExclusionKind {
     Cap,
     Manual,
+    #[serde(skip_deserializing)]
+    CorruptVideo,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -28,6 +30,7 @@ pub(crate) struct Edit {
     pub(crate) clip: Clip,
     pub(crate) kept: Vec<Span>,
     exclusions: Vec<Exclusion>,
+    pub(crate) video_damage: Vec<Span>,
 }
 
 pub(crate) struct Plan {
@@ -98,6 +101,9 @@ impl Plan {
                     exclusion.reason = Some(
                         match exclusion.kind {
                             ExclusionKind::Cap => "プレビューで確認したレンズキャップ候補",
+                            ExclusionKind::CorruptVideo => {
+                                return Err("自動除外区間は手動指定できません。".into());
+                            }
                             ExclusionKind::Manual => "手動で指定した除外区間",
                         }
                         .into(),
@@ -110,6 +116,7 @@ impl Plan {
                 clip: clip.clone(),
                 kept,
                 exclusions,
+                video_damage: Vec::new(),
             });
         }
         let duration = plan
@@ -147,6 +154,68 @@ impl Plan {
 
     pub(crate) fn adopted_edits(&self) -> impl Iterator<Item = &Edit> {
         self.edits.iter().filter(|edit| !edit.kept.is_empty())
+    }
+
+    pub(crate) fn exclude_bad_video(
+        &mut self,
+        mut inspect: impl FnMut(&Edit) -> Result<Vec<Span>, String>,
+    ) -> Result<(), String> {
+        for edit in self.edits.iter_mut().filter(|e| !e.kept.is_empty()) {
+            edit.video_damage = inspect(edit)?;
+            if edit.video_damage.is_empty() {
+                continue;
+            }
+            for damage in &edit.video_damage {
+                for kept in &edit.kept {
+                    let span = Span {
+                        start: if damage.start - kept.start < 0.000_001 {
+                            kept.start
+                        } else {
+                            damage.start
+                        },
+                        end: if kept.end - damage.end < 0.000_001 {
+                            kept.end
+                        } else {
+                            damage.end
+                        },
+                    };
+                    if span.start < span.end {
+                        edit.exclusions.push(Exclusion {
+                            span,
+                            kind: ExclusionKind::CorruptVideo,
+                            reason: Some("映像を復号できないため音声とともに自動除外".into()),
+                        });
+                    }
+                }
+            }
+            edit.exclusions
+                .sort_by(|a, b| a.span.start.total_cmp(&b.span.start));
+            edit.kept = complement(edit.clip.duration, &edit.exclusions);
+        }
+        self.duration = self
+            .edits
+            .iter()
+            .flat_map(|e| &e.kept)
+            .map(|s| s.length())
+            .sum();
+        if self.duration <= 0.0 {
+            return Err("破損した映像を除くと、保存できる区間がありません。".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn video_changes(&self) -> Vec<String> {
+        self.edits
+            .iter()
+            .flat_map(|edit| {
+                edit.exclusions.iter()
+                .filter(|e| matches!(e.kind, ExclusionKind::CorruptVideo))
+                .map(|e| format!(
+                    "{} の {:.6} ～ {:.6} 秒は映像を復号できないため、音声とともに自動除外します。",
+                    edit.clip.relative_path, e.span.start, e.span.end
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn verify(&self) -> Result<(), String> {

@@ -24,10 +24,10 @@ type ScanProgress = {
   scanned: number | null;
   total: number;
 };
-type Reencode = { kind?: "partial" | "full"; reason: string; changes: string[] };
+type Reencode = { kind?: "partial" | "full" | "exclude"; reason: string; changes: string[] };
 type GpuMode = "enabled" | "off" | "checking" | "unavailable";
 type GpuStatus = { available: boolean };
-type ExportMode = "copy" | "partial" | "full";
+type ExportMode = "copy" | "partial" | "full" | "exclude";
 type ExportPlan = { reencode: Reencode | null };
 type SavedExport = {
   path: string;
@@ -1230,9 +1230,11 @@ function fillList(list: HTMLUListElement, items: string[]): void {
 function approveReencode(reencode: Reencode, fallback = false): Promise<boolean> {
   const title = fallback
     ? "追加の再エンコードの確認"
-    : reencode.kind === "partial"
-      ? "部分再エンコードの確認"
-      : "再エンコードの確認";
+    : reencode.kind === "exclude"
+      ? "自動除外の確認"
+      : reencode.kind === "partial"
+        ? "部分再エンコードの確認"
+        : "再エンコードの確認";
   return confirmExport(
     `${title}待ちです。`,
     () =>
@@ -1256,6 +1258,7 @@ function approveReencode(reencode: Reencode, fallback = false): Promise<boolean>
 async function exportVideo(mode: ExportMode): Promise<ExportResult> {
   const name = {
     copy: "再エンコードなしの連結",
+    exclude: "自動除外後の連結",
     partial: "部分再エンコード",
     full: "全体の再エンコード",
   }[mode];
@@ -1265,7 +1268,7 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
   return invokeWithProgress<ExportResult, ExportProgress>(
     "export_video",
     name,
-    { partial: mode === "partial", reencode: mode === "full" },
+    { partial: mode === "partial" || mode === "exclude", reencode: mode === "full" },
     (update) => {
       switch (update.stage) {
         case "preparing":

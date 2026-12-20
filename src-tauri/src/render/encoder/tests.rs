@@ -71,9 +71,9 @@ fn trimmed(folder: &Path, gpu_mode: GpuMode) -> Pending {
         { "id": clips[1].id, "exclusions": [] },
     ]))
     .unwrap();
-    let plan = Plan::for_export(&clips, edits, &warnings).unwrap();
+    let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
     assert!(matches!(render, ExportMethod::Encode(_)));
     let video = render.select_video(gpu_mode, &operation).unwrap();
     let destination = Destination::confirmed(&folder.join("result.mp4"), None).unwrap();
@@ -290,9 +290,9 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
         { "id": clips.iter().find(|clip| clip.name == "large.mp4").unwrap().id, "exclusions": [] },
     ]))
     .unwrap();
-    let plan = Plan::for_export(&clips, edits, &warnings).unwrap();
+    let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
     assert!(matches!(render, ExportMethod::Partial(_)));
     assert!(matches!(
         render.select_video(GpuMode::Off, &operation).unwrap(),
@@ -379,9 +379,9 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
         { "id": id("small.mp4"), "exclusions": [] },
     ]))
     .unwrap();
-    let plan = Plan::for_export(&clips, edits, &warnings).unwrap();
+    let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
     let mut pending = Pending {
         plan,
         destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),

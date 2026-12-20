@@ -122,7 +122,7 @@ impl Partial {
             .collect::<Vec<_>>();
 
         let mut parts = Vec::new();
-        let mut changes = Vec::new();
+        let mut changes = plan.video_changes();
         let mut copies = hevc.iter().any(hevc::Section::copies);
         if !hevc.is_empty() {
             changes.extend(hevc.iter().filter_map(hevc::Section::change));
@@ -172,7 +172,9 @@ impl Partial {
                     audio: audio_tracks,
                 });
             }
-            if let Some(suffix) = &input.input.suffix {
+            if let Some(suffix) = &input.input.suffix
+                && input.edit.kept.iter().any(|&span| suffix.affects(span))
+            {
                 changes.push(suffix.description(input.edit));
             }
             if video_count > 0 && hevc.is_empty() {
@@ -216,12 +218,19 @@ impl Partial {
         if !copies {
             return Err("再エンコードせずに維持できるトラックがありません。".into());
         }
+        let copy_only = parts.iter().all(|part| {
+            matches!(part.video, Track::Copy(_))
+                && part
+                    .audio
+                    .iter()
+                    .all(|track| matches!(track, Track::Copy(_)))
+        });
         if !changes.is_empty() {
             changes.push("上記以外の映像と音声はストリームコピーします。".into());
         }
         Ok(Self {
             approval: (!changes.is_empty()).then_some(Approval {
-                kind: "partial",
+                kind: if copy_only { "exclude" } else { "partial" },
                 reason,
                 changes,
             }),
@@ -281,7 +290,13 @@ impl<'a> Source<'a> {
                 Ok(packets
                     .iter()
                     .enumerate()
-                    .map(|(track, packets)| copy_range(packets, absolute, track == 0))
+                    .map(|(track, packets)| {
+                        if track > 0 && suffix.as_ref().is_some_and(|s| s.affects(*span)) {
+                            None
+                        } else {
+                            copy_range(packets, absolute, track == 0)
+                        }
+                    })
                     .collect())
             })
             .collect::<Result<_, String>>()?;
@@ -546,20 +561,27 @@ impl Partial {
                 Track::Copy(_) => error.independent_of_encoder(),
                 Track::Encode { .. } => error,
             };
-            self.stage(clip, index, &path, video, operation, |elapsed| {
-                let update = if self.approval.is_some() {
-                    Progress::Encode {
-                        processed: Some(cursor + elapsed.min(duration)),
-                        duration: plan.duration,
-                    }
-                } else {
-                    Progress::Concat {
-                        processed: Some(cursor + elapsed.min(duration)),
-                        duration: plan.duration,
-                    }
-                };
-                progress(update);
-            })
+            self.stage(
+                edits[part.source],
+                index,
+                &path,
+                video,
+                operation,
+                |elapsed| {
+                    let update = if self.approval.as_ref().is_some_and(|a| a.kind == "partial") {
+                        Progress::Encode {
+                            processed: Some(cursor + elapsed.min(duration)),
+                            duration: plan.duration,
+                        }
+                    } else {
+                        Progress::Concat {
+                            processed: Some(cursor + elapsed.min(duration)),
+                            duration: plan.duration,
+                        }
+                    };
+                    progress(update);
+                },
+            )
             .map_err(part_error)?;
             let probe = media::probe_with_operation(&path, operation)
                 .map_err(RenderError::verification)
@@ -637,12 +659,17 @@ impl Partial {
             cursor += duration;
             list.push_str(&format!("file {name}\nduration {duration:.6}\n"));
         }
-        let (mode, changes) = self
-            .approval
-            .as_ref()
-            .map_or(("streamCopy", [].as_slice()), |approval| {
-                ("partialReencode", approval.changes.as_slice())
-            });
+        let (mode, changes) =
+            self.approval
+                .as_ref()
+                .map_or(("streamCopy", [].as_slice()), |approval| {
+                    let mode = if approval.kind == "exclude" {
+                        "streamCopy"
+                    } else {
+                        "partialReencode"
+                    };
+                    (mode, approval.changes.as_slice())
+                });
         let record = plan.record(mode, &entries, &video.settings(changes))?;
         let bindings = folder.join("partial.ffconcat");
         fs::write(&bindings, list).map_err(|error| error.to_string())?;
@@ -774,13 +801,14 @@ impl Partial {
 
     fn stage(
         &self,
-        clip: &Clip,
+        edit: &Edit,
         index: usize,
         path: &Path,
         video: &Video,
         operation: Option<&Operation>,
         progress: impl FnMut(f64),
     ) -> Result<(), RenderError> {
+        let clip = &edit.clip;
         let part = &self.parts[index];
         let mut command = output_command()?;
         let stitched = self.hevc.get(index);
@@ -793,7 +821,7 @@ impl Partial {
         let suffix = self.inputs[part.source]
             .suffix
             .as_ref()
-            .filter(|s| part.span.end > s.gap().start);
+            .filter(|_| matches!(part.audio.as_slice(), [Track::Encode { .. }]));
         let mut video_input = 0;
         command.arg("-copyts");
         if stitched.is_none() || !part.audio.is_empty() {
@@ -814,9 +842,18 @@ impl Partial {
         let _pieces;
         if let Some(section) = stitched {
             _pieces = tempfile::tempdir_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            let list = section.stage(clip, _pieces.path(), operation)?;
+            let list = section.stage(edit, _pieces.path(), operation)?;
             concat_input(&mut command, &list, true);
             command.args(["-map", &format!("{video_input}:v:0")]);
+        } else if encoder.is_some() && !edit.video_damage.is_empty() {
+            _pieces = damaged_video::bounded_input(
+                &mut command,
+                edit,
+                part.span,
+                start,
+                path.parent().unwrap(),
+            )?;
+            command.args(["-map", &format!("{video_input}:{}", clip.video_index())]);
         } else {
             command.args(["-map", &format!("0:{}", clip.video_index())]);
         }
@@ -1154,10 +1191,10 @@ pub(super) mod tests {
             { "id": clips[1].id, "exclusions": [] },
         ]))
         .unwrap();
-        let plan = Plan::new(&clips, requests, &warnings).unwrap();
+        let mut plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(needs_encoding(&plan).is_none());
         let operation = Operation::default();
-        let render = crate::ExportMethod::prepare(&plan, &operation).unwrap();
+        let render = crate::ExportMethod::prepare(&mut plan, &operation).unwrap();
         let mut pending = crate::Pending {
             plan,
             destination: crate::destination::Destination::confirmed(

@@ -142,7 +142,7 @@ fn only_accepts_a_complete_aac_frame_without_trailing_padding() {
         size: (length - ADTS_HEADER) as u64,
     };
     let mut input = Cursor::new(encoded[..length].to_vec());
-    verify_boundary(&mut input, &packet, 2, None).unwrap();
+    assert!(verify_boundary(&mut input, &packet, 2, None).unwrap());
     input.get_mut().push(0);
     packet.size += 1;
     assert!(verify_boundary(&mut input, &packet, 2, None).is_err());

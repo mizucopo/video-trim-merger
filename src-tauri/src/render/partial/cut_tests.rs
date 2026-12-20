@@ -126,8 +126,8 @@ fn excluded_damage_does_not_force_video_conversion_and_ambiguous_audio_requires_
     partial
         .render(&plan, folder.path(), &Video::Copy, None, |_| {})
         .unwrap();
-    let plan = cut(input.path(), &[(1.2, 1.7)]);
-    let next = ExportMethod::after_copy(&plan, "cut".into(), &Operation::default()).unwrap();
+    let mut plan = cut(input.path(), &[(1.2, 1.7)]);
+    let next = ExportMethod::after_copy(&mut plan, "cut".into(), &Operation::default()).unwrap();
     assert!(matches!(next, ExportMethod::Encode(_)));
     assert!(next.approval().unwrap().reason.contains("音声"));
     let stage = tempfile::tempdir().unwrap();
@@ -149,9 +149,9 @@ fn excluded_damage_does_not_force_video_conversion_and_ambiguous_audio_requires_
 fn wider_conversion_keeps_verified_audio_when_a_cut_is_between_frames() {
     let input = tempfile::tempdir().unwrap();
     fixture(&input.path().join("source.mp4"), &[140]);
-    let plan = cut(input.path(), &[(1.207, 1.707)]);
+    let mut plan = cut(input.path(), &[(1.207, 1.707)]);
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&plan, "cut".into(), &op).unwrap();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
     let approval = method.approval().unwrap();
     assert_eq!(approval.kind, "full");
     assert!(approval.reason.contains("HEVC"));
@@ -236,7 +236,7 @@ fn never_inserts_aac_padding_before_a_copyable_section() {
 
 #[test]
 #[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
-fn a_missing_aac_frame_cannot_be_hidden_by_extending_the_preceding_packet() {
+fn a_missing_aac_frame_is_silent_without_shifting_later_audio() {
     let input = tempfile::tempdir().unwrap();
     let path = input.path().join("gap.mp4");
     media::run(
@@ -259,24 +259,238 @@ fn a_missing_aac_frame_cannot_be_hidden_by_extending_the_preceding_packet() {
                 "libx264",
                 "-bf",
                 "0",
+                "-g",
+                "10",
             ])
             .arg(&path),
     )
     .unwrap();
-    let plan = cut(input.path(), &[(0.4, 0.8)]);
+    let mut plan = cut(input.path(), &[(0.4, 0.8)]);
     let audio = packet_tracks(&path, &[Some(1)], false, None).unwrap();
     assert!(audio[0].iter().any(|p| p.length > 0.04));
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&plan, "cut".into(), &op).unwrap();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
     assert!(
         method
             .approval()
             .unwrap()
             .changes
             .iter()
-            .any(|s| s.contains("中止"))
+            .any(|s| s.contains("無音"))
+    );
+    let stage = tempfile::tempdir().unwrap();
+    let video = method.select_video(GpuMode::Off, &op).unwrap();
+    let rendered = method
+        .render(&plan, stage.path(), &video, &op, |_| {})
+        .unwrap();
+    let pcm = media::run(
+        output_command()
+            .unwrap()
+            .arg("-i")
+            .arg(&rendered.path)
+            .args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"]),
+    )
+    .unwrap();
+    let samples = pcm.as_chunks::<2>().0;
+    let missing = audio[0].iter().find(|p| p.length > 0.04).unwrap();
+    let start = round_to_samples(missing.pts - 0.4) as usize + 1024;
+    let peak = |range: std::ops::Range<usize>| {
+        samples[range]
+            .iter()
+            .map(|s| i16::from_le_bytes(*s).unsigned_abs())
+            .max()
+            .unwrap()
+    };
+    assert!(peak(start - 2048..start - 1024) > 2000);
+    assert!(peak(start + 256..start + 768) < 300);
+    assert!(peak(start + 2048..start + 3072) > 2000);
+    assert_eq!(
+        packet_tracks(&rendered.path, &[Some(0)], false, None).unwrap()[0].len(),
+        90
     );
     let trimmed = cut(input.path(), &[(2.0, 4.0)]);
     let result = Partial::new(&trimmed, "cut".into(), None).unwrap();
     assert!(result.target().is_none());
+}
+
+fn break_packet(path: &Path, track: usize, indices: std::ops::Range<usize>) {
+    let packets = packet_tracks(path, &[Some(track)], false, None).unwrap();
+    let mut bytes = fs::read(path).unwrap();
+    for packet in &packets[0][indices] {
+        let (pos, size) = packet.location.unwrap();
+        bytes[pos as usize..pos as usize + size].fill(0xff);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC and AAC encoders"]
+fn preserves_good_frames_and_removes_unreadable_video_with_or_without_audio() {
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.mp4");
+    fixture(&path, &[]);
+    // Lose one reference and its dependants, then a tail with both streams damaged.
+    break_packet(&path, 0, 60..61);
+    break_packet(&path, 0, 218..224);
+    break_packet(&path, 1, 205..210);
+    let original = fs::read(&path).unwrap();
+    let mut plan = cut(input.path(), &[(0.32, 0.64)]);
+    let op = Operation::default();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let expected = [
+        Span {
+            start: 0.,
+            end: 0.32,
+        },
+        Span {
+            start: 0.64,
+            end: 1.2,
+        },
+        Span {
+            start: 1.28,
+            end: 4.36,
+        },
+    ];
+    assert_eq!(plan.edits[0].kept, expected);
+    assert!((plan.duration - 3.96).abs() < 1e-6);
+    let changes = &method.approval().unwrap().changes;
+    assert_eq!(
+        changes
+            .iter()
+            .filter(|line| line.contains("自動除外"))
+            .count(),
+        2
+    );
+    let stage = tempfile::tempdir().unwrap();
+    let output = method
+        .render(&plan, stage.path(), &Video::Copy, &op, |_| {})
+        .unwrap();
+    let record: Value = serde_json::from_str(&output.record).unwrap();
+    assert_eq!(record["excluded"][0]["ranges"][1]["kind"], "corruptVideo");
+    assert_eq!(record["adopted"][2]["sourceRange"]["start"], 1.28);
+    let packets = packet_tracks(&output.path, &[Some(0)], true, None).unwrap();
+    let source = packet_tracks(&path, &[Some(0)], true, None).unwrap();
+    assert_eq!(packets[0].len(), 198);
+    assert_eq!(packets[0][43].hash, source[0][59].hash);
+    assert_eq!(packets[0][44].hash, source[0][64].hash);
+    assert_eq!(packets[0][197].hash, source[0][217].hash);
+    verify_audio(&output.path, 0.4, 198 * 960);
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC, H.264 and AAC encoders"]
+fn wider_conversion_does_not_decode_excluded_damage() {
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.mp4");
+    fixture(&path, &[]);
+    break_packet(&path, 0, 60..64);
+    break_packet(&path, 0, 218..224);
+    let mut plan = cut(input.path(), &[(0.307, 0.627), (1.21, 1.24)]);
+    let op = Operation::default();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    assert_eq!(method.approval().unwrap().kind, "full");
+    assert!((plan.duration - 3.96).abs() < 1e-6);
+    let stage = tempfile::tempdir().unwrap();
+    let output = method
+        .render(&plan, stage.path(), &Video::Cpu, &op, |_| {})
+        .unwrap();
+    assert_eq!(
+        packet_tracks(&output.path, &[Some(0)], false, None).unwrap()[0].len(),
+        198
+    );
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC and AAC encoders"]
+fn refuses_to_export_if_all_retained_video_is_bad() {
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.mp4");
+    fixture(&path, &[]);
+    break_packet(&path, 0, 218..224);
+    let mut plan = cut(input.path(), &[(0., 4.36)]);
+    assert!(ExportMethod::after_copy(&mut plan, "cut".into(), &Operation::default()).is_err());
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC and AAC encoders"]
+fn automatic_exclusions_alone_do_not_require_reencoding() {
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.mp4");
+    fixture(&path, &[]);
+    break_packet(&path, 0, 48..64);
+    let mut plan = cut(input.path(), &[(0.32, 0.64)]);
+    let op = Operation::default();
+    let render = ExportMethod::prepare(&mut plan, &op).unwrap();
+    assert!(matches!(render, ExportMethod::Copy));
+    let mut pending = crate::Pending {
+        plan,
+        destination: crate::destination::Destination::confirmed(
+            &input.path().join("output.mp4"),
+            None,
+        )
+        .unwrap(),
+        render,
+        video: Video::Copy,
+        gpu_mode: GpuMode::Off,
+    };
+    let attempt = tempfile::tempdir().unwrap();
+    let crate::ExportAttempt::Retry(approval) =
+        pending.render(attempt.path(), &op, |_| {}).unwrap()
+    else {
+        panic!("damaged frames require approval before exclusion");
+    };
+    assert_eq!(approval.kind, "exclude");
+    let stage = tempfile::tempdir().unwrap();
+    let crate::ExportAttempt::Rendered(output) = pending
+        .render(stage.path(), &Operation::default(), |_| {})
+        .unwrap()
+    else {
+        panic!("remaining packets should be copyable");
+    };
+    let record: Value = serde_json::from_str(&output.record).unwrap();
+    assert_eq!(record["mode"], "streamCopy");
+    assert_eq!(record["excluded"][0]["ranges"][1]["start"], 0.96);
+    assert_eq!(record["excluded"][0]["ranges"][1]["end"], 1.28);
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn fractional_rate_damaged_tail_does_not_leave_a_sub_frame_sliver() {
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.mp4");
+    media::run(
+        output_command()
+            .unwrap()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x96:r=30000/1001:d=2",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-g",
+                "10",
+                "-frames:v",
+                "58",
+            ])
+            .arg(&path),
+    )
+    .unwrap();
+    break_packet(&path, 0, 56..58);
+    let mut plan = cut(input.path(), &[(0., 10010. / 30000.)]);
+    let op = Operation::default();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    assert_eq!(plan.edits[0].kept.len(), 1);
+    assert_eq!(method.approval().unwrap().kind, "exclude");
+    let stage = tempfile::tempdir().unwrap();
+    let output = method
+        .render(&plan, stage.path(), &Video::Copy, &op, |_| {})
+        .unwrap();
+    assert_eq!(
+        packet_tracks(&output.path, &[Some(0)], false, None).unwrap()[0].len(),
+        46
+    );
 }

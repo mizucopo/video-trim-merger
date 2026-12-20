@@ -181,7 +181,7 @@ impl Pending {
             self.destination.check()?;
             self.render = if matches!(self.render, ExportMethod::Copy) {
                 ExportMethod::after_copy(
-                    &self.plan,
+                    &mut self.plan,
                     format!("無劣化コピーを検証できませんでした。{reason}"),
                     operation,
                 )?
@@ -214,14 +214,15 @@ enum ExportMethod {
 }
 
 impl ExportMethod {
-    fn prepare(plan: &Plan, operation: &Operation) -> Result<Self, String> {
+    fn prepare(plan: &mut Plan, operation: &Operation) -> Result<Self, String> {
         match render::needs_encoding(plan) {
             None => Ok(Self::Copy),
             Some(reason) => Self::after_copy(plan, reason, operation),
         }
     }
 
-    fn after_copy(plan: &Plan, reason: String, operation: &Operation) -> Result<Self, String> {
+    fn after_copy(plan: &mut Plan, reason: String, operation: &Operation) -> Result<Self, String> {
+        render::exclude_bad_video(plan, operation)?;
         match Partial::new(plan, reason.clone(), Some(operation)) {
             Ok(settings) => Ok(Self::Partial(settings)),
             Err(error) => {
@@ -559,7 +560,7 @@ async fn prepare_export(
         state.pending = None;
         state.saved = None;
         let source = state.source.as_ref().ok_or("動画を追加してください。")?;
-        let plan = Plan::for_export(&source.clips, clips, &source.warnings)?;
+        let mut plan = Plan::for_export(&source.clips, clips, &source.warnings)?;
         let root = source.export_directory(&plan)?;
         let name = suggested_name(&root, plan.date.as_deref())
             .map_err(|error| format!("保存ファイルの初期名を決められません。{error}"))?;
@@ -572,7 +573,7 @@ async fn prepare_export(
             let _ = progress.send(render::Progress::Preparing);
             plan.verify()?;
             destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
-            let render = ExportMethod::prepare(&plan, operation)?;
+            let render = ExportMethod::prepare(&mut plan, operation)?;
             let video = render.select_video(gpu_mode, operation)?;
             let pending = Pending {
                 plan,

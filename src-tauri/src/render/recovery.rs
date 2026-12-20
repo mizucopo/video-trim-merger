@@ -20,12 +20,13 @@ pub(super) struct Recovered {
     pub(super) file: NamedTempFile,
     pub(super) first: usize,
     pub(super) file_start: usize,
+    pub(super) locations: Vec<(u64, usize)>,
 }
 
 // ADTS cannot carry arbitrary MPEG-4 AudioSpecificConfig extensions. Accept
 // only AAC LC at 48 kHz with 1024 samples, optionally zero-padded or followed
 // by the explicit "SBR absent" sync extension written by FFmpeg.
-fn matches_adts(channels: u8, hash: &str) -> bool {
+pub(super) fn matches_adts(channels: u8, hash: &str) -> bool {
     let config = [0x11, 0x80 | channels << 3];
     [&[][..], &[0, 0, 0], &[0x56, 0xe5, 0]]
         .iter()
@@ -59,7 +60,7 @@ pub(super) fn recover(
     if !simple_tracks(clip)
         || audio["codec_name"] != "aac"
         || audio["codec_tag_string"] != "mp4a"
-        || audio["profile"] != "LC"
+        || !matches!(audio["profile"].as_str(), None | Some("LC" | "unknown"))
         || audio["sample_rate"] != "48000"
         || audio["time_base"] != "1/48000"
         || number(audio, "start_time") != Some(0.0)
@@ -71,56 +72,47 @@ pub(super) fn recover(
     }
 
     let mut input = BufReader::new(File::open(&clip.path).map_err(|error| error.to_string())?);
-    let (first, packets) = samples(&mut input, first_missing, end_exclusive)
+    let (mut first, packets) = samples(&mut input, first_missing, end_exclusive)
         .map_err(|error| format!("{INVALID} ({error})"))?;
     check_cancelled(operation)?;
     // AAC LC reconstructs a frame using overlap from the preceding frame.
     // Supply that frame to the fresh decoder only if it was readable.
-    let file_start = end_exclusive - packets.len();
-    if first == first_missing {
-        verify_boundary(
+    let mut file_start = end_exclusive - packets.len();
+    let mut packets = packets.as_slice();
+    if first == first_missing
+        && !verify_boundary(
             &mut input,
             &packets[first - file_start],
             channels,
             operation,
-        )?;
+        )?
+    {
+        // Both the size entry and its payload failed. Resume only at the
+        // next independent offset, without using the failed unit as preroll.
+        first += 1;
+        packets = &packets[first - file_start..];
+        file_start = first;
     }
     let mut output = NamedTempFile::with_suffix(".aac").map_err(|error| error.to_string())?;
-    for packet in &packets {
+    let mut locations = Vec::with_capacity(packets.len());
+    let mut position = 0;
+    for packet in packets {
         check_cancelled(operation)?;
         write_adts(&mut input, &mut output, packet, channels)
             .map_err(|error| format!("後続音声の読み出しに失敗しました。({error})"))?;
+        let size = ADTS_HEADER + packet.size as usize;
+        locations.push((position, size));
+        position += size as u64;
     }
     clip.verify()?;
 
-    // A successful exit alone doesn't rule out an early EOF.
-    let mut decode = media::ffmpeg()?;
-    decode
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-xerror",
-            "-err_detect",
-            "explode",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            "aac",
-            "-i",
-        ])
-        .arg(output.path())
-        .args(["-map", "0:a:0", "-f", "s16le", "-"]);
-    let bytes = media::run_streaming(&mut decode, operation, |mut stdout| {
-        io::copy(&mut stdout, &mut io::sink())
-    })?;
-    if bytes != packets.len() as u64 * 1024 * u64::from(channels) * 2 {
-        return Err("回収した AAC 音声のサンプル数が元の時刻と一致しません。".into());
-    }
+    // As for ordinary MP4, the caller checks each packet and its decoded
+    // frame. A bad unit must not make us discard all later units.
     Ok(Recovered {
         file: output,
         file_start,
         first,
+        locations,
     })
 }
 
@@ -128,12 +120,13 @@ pub(super) fn recover(
 // the stsz entry is corrupt, require an exact one-frame decode and show that
 // removing even the last byte prevents that decode. Both probes must succeed
 // and report reading the complete packet, including its ADTS header.
+// Return false only on positive decoder evidence for a failed payload.
 fn verify_boundary(
     input: &mut (impl Read + Seek),
     packet: &Chunk,
     channels: u8,
     operation: Option<&Operation>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     for size in [packet.size, packet.size - 1] {
         let mut test = NamedTempFile::with_suffix(".aac").map_err(|error| error.to_string())?;
         write_adts(input, &mut test, &Chunk { size, ..*packet }, channels)
@@ -158,19 +151,35 @@ fn verify_boundary(
                 "-i",
             ])
             .arg(test.path());
-        let result = media::run_with_operation(&mut probe, operation)?;
+        let (result, diagnostics) = media::read_with_diagnostics(
+            &mut probe,
+            operation,
+            None,
+            |mut reader| {
+                let mut result = String::new();
+                reader.read_to_string(&mut result)?;
+                Ok(result)
+            },
+            media::command_error,
+        )?;
         let mut expected = format!("packet|size={}", size as usize + ADTS_HEADER);
         if size == packet.size {
+            if result.lines().eq(expected.lines()) && decoder_error(&diagnostics) {
+                return Ok(false);
+            }
             expected.push_str("\nframe|nb_samples=1024");
         }
-        if !String::from_utf8_lossy(&result)
-            .lines()
-            .eq(expected.lines())
-        {
+        if !result.lines().eq(expected.lines()) {
             return Err("破損したサイズ表に対応する AAC の境界を検証できません。".into());
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+pub(super) fn decoder_error(diagnostics: &[u8]) -> bool {
+    String::from_utf8_lossy(diagnostics)
+        .lines()
+        .any(|line| line.starts_with("[aac @"))
 }
 
 fn write_adts(
