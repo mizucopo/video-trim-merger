@@ -1,6 +1,7 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
+import { createPreviewVolume, mountGui } from "./lib/tauri-gui.js";
 import { startUpdater } from "./lib/updater.js";
 import {
   addRange,
@@ -25,22 +26,20 @@ type ScanProgress = {
 };
 type Reencode = { kind?: "partial" | "full"; reason: string; changes: string[] };
 type GpuMode = "enabled" | "off" | "checking" | "unavailable";
-type GpuStatus = { available: boolean; message: string };
-type GpuReport = { gpuUnavailable?: string | null };
+type GpuStatus = { available: boolean };
 type ExportMode = "copy" | "partial" | "full";
-type ExportPlan = GpuReport & { reencode: Reencode | null };
-type SavedExport = GpuReport & {
+type ExportPlan = { reencode: Reencode | null };
+type SavedExport = {
   path: string;
   videoProcessing: string;
   record: string;
   sources: string[];
   postExportActions: boolean;
 };
-type ExportResult = SavedExport | (GpuReport & { retry: Reencode });
-type TrashResult = {
-  movedIds: number[];
-  failures: { name: string; reason: string }[];
-};
+type ExportResult = SavedExport | { retry: Reencode };
+type FileFailure = { name: string; reason: string };
+type DropResult = { clips: Clip[]; failures: FileFailure[] };
+type TrashResult = { movedIds: number[]; failures: FileFailure[] };
 type ExportProgress =
   | { stage: "preparing" | "verify" | "save" }
   | { stage: "gpu_unavailable"; reason: string }
@@ -72,14 +71,7 @@ function element<K extends keyof HTMLElementTagNameMap>(
 
 const ui = {
   chooseFolder: element("button", "choose-folder"),
-  openSettings: element("button", "open-settings"),
-  settings: element("dialog", "settings-dialog"),
   settingsUseGpu: element("input", "settings-use-gpu"),
-  gpuStatus: element("p", "gpu-status"),
-  resetGpu: element("button", "reset-gpu"),
-  recheckGpu: element("button", "recheck-gpu"),
-  closeSettings: element("button", "close-settings"),
-  settingsVersion: element("small", "settings-version"),
   folderGuide: element("p", "folder-guide"),
   folderInfo: element("div", "folder-info"),
   folderPath: element("strong", "folder-path"),
@@ -96,7 +88,6 @@ const ui = {
   seek: element("input", "seek"),
   duration: element("output", "duration"),
   speed: element("select", "speed"),
-  volume: element("input", "volume"),
   editorNote: element("span", "editor-note"),
   timelineZoom: element("input", "timeline-zoom"),
   timelineFit: element("button", "timeline-fit"),
@@ -128,15 +119,6 @@ const ui = {
   progressPercent: element("span", "progress-percent"),
   progressBar: element("progress", "progress-bar"),
   progressDetail: element("p", "progress-detail"),
-  confirm: element("dialog", "confirm-dialog"),
-  confirmHeading: element("h2", "confirm-heading"),
-  confirmMessage: element("p", "confirm-message"),
-  confirmChanges: element("ul", "confirm-changes"),
-  confirmAction: element("button", "confirm-action"),
-  cancelDialog: element("dialog", "cancel-operation-dialog"),
-  cancelOperationName: element("p", "cancel-operation-name"),
-  continueOperation: element("button", "continue-operation"),
-  cancelOperation: element("button", "cancel-operation"),
   result: element("dialog", "result-dialog"),
   resultPath: element("p", "result-path"),
   resultVideoProcessing: element("p", "result-video-processing"),
@@ -153,6 +135,32 @@ const ui = {
   openResult: element("button", "open-result"),
   trashSources: element("button", "trash-sources"),
 };
+
+const volume = createPreviewVolume(ui.player);
+element("div", "transport").append(volume.element);
+const settings = element("section", "settings");
+const gui = mountGui({
+  main: element("main", "main"),
+  header: element("header", "header"),
+  settings,
+  version: await getVersion().catch(() => "—"),
+  translate(message) {
+    if (message === "OK") return "閉じる";
+    if (message === "処理を中止しますか？" && activeOperation)
+      return `${activeOperation.name}を中止しますか？`;
+    return message;
+  },
+});
+settings.hidden = false;
+window.addEventListener(
+  "pagehide",
+  (event) => {
+    if (event.persisted) return;
+    gui.dispose();
+    volume.dispose();
+  },
+  { once: true },
+);
 
 let folder: Folder | null = null;
 let clips = new Map<number, Clip>();
@@ -241,7 +249,7 @@ function progressTime(processed: number | null, duration: number): string {
 
 function showFinalizing(operation: Operation): void {
   operation.phase = "finalizing";
-  ui.cancelDialog.close();
+  gui.setStopAction(undefined);
   ui.progress.hidden = true;
   status("出力を確定中…");
 }
@@ -260,42 +268,32 @@ async function invokeWithProgress<Result, Update extends ScanProgress | ExportPr
   activeOperation = operation;
   const progress = new Channel<Update>((value) => {
     // The first update confirms that the backend has registered this invocation.
-    if (operation.phase === "starting") operation.phase = "running";
-    if ("stage" in value && value.stage === "gpu_unavailable") reportGpuFallback(value.reason);
+    const starting = operation.phase === "starting";
+    if (starting) {
+      operation.phase = "running";
+      gui.setStopAction(cancelOperation);
+    }
     if ("stage" in value && value.stage === "save") showFinalizing(operation);
-    else if (operation.phase === "running") update(value);
+    else if (operation.phase === "running") {
+      update(value);
+      // The initiating button is disabled. Give the stop dialog a focus target to return to.
+      if (starting) ui.progressBar.focus({ preventScroll: true });
+    }
   });
   try {
     return await invoke<Result>(command, { ...args, operationId: operation.id, progress });
   } finally {
     progress.onmessage = () => {};
     activeOperation = null;
-    ui.cancelDialog.close();
+    gui.setStopAction(undefined);
     status();
   }
 }
 
-document.addEventListener("keydown", (event) => {
+async function cancelOperation(): Promise<void> {
   const operation = activeOperation;
-  if (event.key !== "Escape" || event.defaultPrevented || operation?.phase !== "running") return;
-  event.preventDefault();
-  if (event.repeat) return;
-  if (ui.cancelDialog.open) {
-    ui.cancelDialog.close();
-  } else {
-    ui.cancelOperationName.textContent = operation.name;
-    ui.cancelDialog.showModal();
-    ui.continueOperation.focus();
-  }
-});
-
-ui.continueOperation.addEventListener("click", () => ui.cancelDialog.close());
-
-ui.cancelOperation.addEventListener("click", async () => {
-  const operation = activeOperation;
-  if (!ui.cancelDialog.open || operation?.phase !== "running") return;
+  if (operation?.phase !== "running") return;
   operation.phase = "cancelling";
-  ui.cancelDialog.close();
   ui.progress.hidden = true;
   status("中止中…");
   try {
@@ -310,10 +308,11 @@ ui.cancelOperation.addEventListener("click", async () => {
   } catch (error) {
     if (activeOperation !== operation || operation.phase !== "cancelling") return;
     operation.phase = "running";
+    gui.setStopAction(cancelOperation);
     ui.progress.hidden = false;
     status(`中止を要求できませんでした。\n${String(error)}`, true);
   }
-});
+}
 
 function setBusy(value: boolean): void {
   busy = value;
@@ -363,9 +362,8 @@ function renderButtons(): void {
   renderGpuControls();
   ui.export.disabled = busy || order.length === 0 || needsExclusion;
   let exportHint = "";
-  if (order.length === 0) exportHint = "結合する動画にチェックを入れてください。";
-  else if (needsExclusion) exportHint = "動画を1本だけ保存するには、除外区間を設定してください";
-  else if (!unapplied && !hasExclusions)
+  if (needsExclusion) exportHint = "動画を1本だけ保存するには、除外区間を設定してください";
+  else if (order.length > 1 && !unapplied && !hasExclusions)
     exportHint = "選んだ動画はスキャンせずに結合・保存できます。";
   ui.exportHint.textContent = exportHint;
   ui.exportHint.hidden = busy || !exportHint;
@@ -482,7 +480,7 @@ function renderLibrary(): void {
   ui.libraryEmpty.hidden = clips.size > 0;
   ui.libraryEmpty.textContent = folder
     ? "このフォルダに対応する動画はありません。"
-    : "フォルダを選択すると、ここに動画が表示されます。";
+    : "ここに動画をドロップして追加できます。";
   clearThumbnails(ui.clips);
   appendRows(clips.values());
 }
@@ -537,7 +535,6 @@ function handleFileDrag(event: DragDropEvent): void {
   const scale = navigator.platform.startsWith("Win") ? window.devicePixelRatio : 1;
   const { x, y } = event.position;
   const inside =
-    folder !== null &&
     !busy &&
     !document.querySelector("dialog[open]") &&
     ui.libraryBody.contains(document.elementFromPoint(x / scale, y / scale));
@@ -547,14 +544,27 @@ function handleFileDrag(event: DragDropEvent): void {
   const { paths } = event;
   if (!inside || paths.length === 0) return;
   void run("動画を追加しています…", async () => {
-    const added = await invoke<Clip[]>("add_dropped_videos", { paths });
+    const { clips: added, failures } = await invoke<DropResult>("add_dropped_videos", {
+      paths,
+    }).catch((error: unknown) => ({
+      clips: [],
+      failures: paths.map((path) => ({
+        name: path.split(/[\\/]/).at(-1) || path,
+        reason: String(error),
+      })),
+    }));
     for (const clip of added) clips.set(clip.id, clip);
     appendRows(added);
     ui.libraryEmpty.hidden = clips.size > 0;
     if (activeId === null && added[0]) selectClip(added[0].id);
-    status(
-      added.length ? `動画を${added.length}本追加しました。` : "追加できる新しい動画はありません。",
-    );
+    status();
+    if (failures.length) {
+      const notice = gui.notify({
+        title: "追加できなかったファイル",
+        message: failures.map(({ name, reason }) => `${name}：${reason}`).join("\n"),
+      });
+      notice.addEventListener("close", refreshUpdater, { once: true });
+    }
   });
 }
 
@@ -932,7 +942,8 @@ function renderTransport(): void {
   ui.play.setAttribute("aria-label", ui.play.title);
   ui.seek.max = String(clip?.duration ?? 1);
   ui.duration.value = formatTime(clip?.duration ?? 0, true);
-  for (const input of [ui.play, ui.seek, ui.volume]) input.disabled = !mediaReady;
+  for (const input of [ui.play, ui.seek]) input.disabled = !mediaReady;
+  volume.setDisabled(!mediaReady);
   ui.speed.disabled = !clip;
   renderPosition();
 }
@@ -1017,7 +1028,6 @@ ui.player.addEventListener("loadedmetadata", () => {
   mediaReady = true;
   previewMessage("");
   ui.player.playbackRate = Number(ui.speed.value);
-  ui.player.volume = ui.volume.valueAsNumber;
   seekTo(wantedTime);
   if (resumePlayer) void ui.player.play().catch((error: unknown) => status(String(error), true));
   renderTransport();
@@ -1054,9 +1064,6 @@ ui.play.addEventListener("click", () => {
 ui.seek.addEventListener("input", () => seekTo(ui.seek.valueAsNumber));
 ui.speed.addEventListener("change", () => {
   ui.player.playbackRate = Number(ui.speed.value);
-});
-ui.volume.addEventListener("input", () => {
-  ui.player.volume = ui.volume.valueAsNumber;
 });
 
 ui.chooseFolder.addEventListener("click", () => {
@@ -1218,34 +1225,29 @@ function fillList(list: HTMLUListElement, items: string[]): void {
   }
 }
 
-function confirm(
-  title: string,
-  message: string,
-  action: string,
-  changes: string[] = [],
-): Promise<boolean> {
-  ui.confirmHeading.textContent = title;
-  ui.confirmMessage.textContent = message;
-  ui.confirmAction.textContent = action;
-  fillList(ui.confirmChanges, changes);
-  ui.confirmChanges.hidden = changes.length === 0;
-  ui.confirm.returnValue = "";
-  ui.confirm.showModal();
-  return new Promise((resolve) =>
-    ui.confirm.addEventListener("close", () => resolve(ui.confirm.returnValue === "confirm"), {
-      once: true,
-    }),
-  );
-}
-
 function approveReencode(reencode: Reencode, fallback = false): Promise<boolean> {
   const title = fallback
     ? "追加の再エンコードの確認"
     : reencode.kind === "partial"
       ? "部分再エンコードの確認"
       : "再エンコードの確認";
-  return confirmExport(`${title}待ちです。`, () =>
-    confirm(title, reencode.reason, "承認して書き出す", reencode.changes),
+  return confirmExport(
+    `${title}待ちです。`,
+    () =>
+      new Promise<boolean>((resolve) => {
+        const dialog = gui.confirm({
+          title,
+          message: reencode.reason,
+          confirmLabel: "承認して書き出す",
+          onConfirm: () => resolve(true),
+        });
+        if (reencode.changes.length) {
+          const list = document.createElement("ul");
+          fillList(list, reencode.changes);
+          dialog.querySelector("footer")?.before(list);
+        }
+        dialog.addEventListener("close", () => resolve(false), { once: true });
+      }),
   );
 }
 
@@ -1258,7 +1260,7 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
   status();
   showProgress("書き出しを準備中");
   let cpuFallback = false;
-  const result = await invokeWithProgress<ExportResult, ExportProgress>(
+  return invokeWithProgress<ExportResult, ExportProgress>(
     "export_video",
     name,
     { partial: mode === "partial", reencode: mode === "full" },
@@ -1292,8 +1294,6 @@ async function exportVideo(mode: ExportMode): Promise<ExportResult> {
       }
     },
   );
-  if (result.gpuUnavailable) reportGpuFallback(result.gpuUnavailable);
-  return result;
 }
 
 async function confirmExport(message: string, approve: () => Promise<boolean>): Promise<boolean> {
@@ -1344,7 +1344,8 @@ async function showExportResult(result: SavedExport): Promise<void> {
   ui.resultSources.hidden = false;
   ui.resultTrashPrompt.hidden = !result.postExportActions;
   ui.resultTrashReport.hidden = true;
-  ui.keepSources.textContent = result.postExportActions ? "元動画を残す" : "閉じる";
+  ui.result.classList.toggle("gui-notice", !result.postExportActions);
+  ui.keepSources.textContent = result.postExportActions ? "元動画を残す" : "OK";
   ui.keepSources.disabled = false;
   ui.openResult.hidden = !result.postExportActions;
   ui.openResult.disabled = false;
@@ -1411,7 +1412,8 @@ async function showExportResult(result: SavedExport): Promise<void> {
         ui.resultSources.hidden = true;
         ui.trashSources.hidden = true;
         ui.resultTrashReport.hidden = false;
-        ui.keepSources.textContent = "閉じる";
+        ui.result.classList.add("gui-notice");
+        ui.keepSources.textContent = "OK";
       } catch (error) {
         resultError(`ゴミ箱に移せませんでした。\n${String(error)}`);
       } finally {
@@ -1449,17 +1451,6 @@ function readGpuPreference(): boolean | null {
 
 let gpuPreference = readGpuPreference();
 let gpuStatus: GpuStatus | null = null;
-let lastGpuFallback: string | null = null;
-
-function setGpuPreference(requested: boolean | null): void {
-  gpuPreference = requested;
-  try {
-    if (requested === null) window.localStorage.removeItem(gpuPreferenceKey);
-    else window.localStorage.setItem(gpuPreferenceKey, String(requested));
-  } catch {
-    status("GPU支援の設定を保存できませんでした。今回の起動中のみ適用します。", true);
-  }
-}
 
 function exportGpuMode(): GpuMode {
   if (gpuPreference === false) return "off";
@@ -1468,59 +1459,28 @@ function exportGpuMode(): GpuMode {
 }
 
 function renderGpuControls(): void {
-  const checked = gpuPreference ?? !!gpuStatus?.available;
-  ui.settingsUseGpu.checked = checked;
+  ui.settingsUseGpu.checked = gpuPreference ?? !!gpuStatus?.available;
   ui.settingsUseGpu.disabled = busy || !gpuStatus?.available;
-  ui.openSettings.disabled = busy;
-  ui.recheckGpu.disabled = busy || gpuStatus === null;
-  ui.resetGpu.disabled = ui.recheckGpu.disabled;
-  const choice = `${gpuPreference === null ? "初期" : "設定は"}${checked ? "オン" : "オフ"}`;
-  const message = !gpuStatus
-    ? "GPU支援を確認しています… 確認中の映像変換にはCPUを使います。"
-    : gpuStatus.available
-      ? `利用可能・${choice}（${gpuStatus.message}）`
-      : `利用不可・${choice}。映像変換にはCPUを使います。${gpuStatus.message}`;
-  ui.gpuStatus.textContent = lastGpuFallback
-    ? `${message} 前回の書き出しでGPUを使えなかった理由：${lastGpuFallback}`
-    : message;
-}
-
-function reportGpuFallback(reason: string): void {
-  lastGpuFallback = reason;
-  renderGpuControls();
-}
-
-async function showAppVersion(): Promise<void> {
-  try {
-    ui.settingsVersion.textContent = `バージョン ${await getVersion()}`;
-  } catch {
-    ui.settingsVersion.textContent = "バージョンを取得できませんでした";
-  }
+  if (gui.settingsButton) gui.settingsButton.disabled = busy;
 }
 
 async function checkGpu(): Promise<void> {
-  gpuStatus = null;
-  lastGpuFallback = null;
-  renderGpuControls();
-  try {
-    gpuStatus = await invoke<GpuStatus>("gpu_status");
-  } catch (error) {
-    gpuStatus = { available: false, message: `確認に失敗しました。${String(error)}` };
-  }
+  gpuStatus = await invoke<GpuStatus>("gpu_status").catch(() => ({ available: false }));
   renderGpuControls();
 }
 
-ui.resetGpu.addEventListener("click", () => {
-  setGpuPreference(null);
-  void checkGpu();
-});
 ui.settingsUseGpu.addEventListener("change", () => {
-  if (!ui.settingsUseGpu.disabled) setGpuPreference(ui.settingsUseGpu.checked);
-  renderGpuControls();
+  if (ui.settingsUseGpu.disabled) return;
+  gpuPreference = ui.settingsUseGpu.checked;
+  try {
+    window.localStorage.setItem(gpuPreferenceKey, String(gpuPreference));
+  } catch {
+    gui.notify({
+      title: "GPU支援の設定を保存できませんでした",
+      message: "今回の起動中のみ適用します。",
+    });
+  }
 });
-ui.openSettings.addEventListener("click", () => ui.settings.showModal());
-ui.closeSettings.addEventListener("click", () => ui.settings.close());
-ui.recheckGpu.addEventListener("click", checkGpu);
 
 ui.export.addEventListener("click", () => {
   if (busy || order.length === 0 || needsExclusionToSave()) return;
@@ -1530,7 +1490,6 @@ ui.export.addEventListener("click", () => {
     return;
   }
   void run("保存の準備をしています…", async () => {
-    lastGpuFallback = null;
     const plan = await invokeWithProgress<ExportPlan | null, ExportProgress>(
       "prepare_export",
       "書き出しの準備",
@@ -1545,7 +1504,6 @@ ui.export.addEventListener("click", () => {
       status("書き出しを取り消しました。");
       return;
     }
-    if (plan.gpuUnavailable) reportGpuFallback(plan.gpuUnavailable);
     if (plan.reencode && !(await approveReencode(plan.reencode))) return;
     ui.player.pause();
     let mode: ExportMode = plan.reencode ? (plan.reencode.kind ?? "full") : "copy";
@@ -1565,10 +1523,13 @@ ui.export.addEventListener("click", () => {
 });
 
 const refreshUpdater = startUpdater(
-  () => busy || ui.settings.open || order.length > 0 || exclusions.size > 0,
+  () =>
+    busy ||
+    !!document.querySelector("dialog.gui-dialog[open]") ||
+    order.length > 0 ||
+    exclusions.size > 0,
 );
-ui.settings.addEventListener("close", refreshUpdater);
-void showAppVersion();
+gui.settingsDialog?.addEventListener("close", refreshUpdater);
 void checkGpu();
 renderTransport();
 renderButtons();

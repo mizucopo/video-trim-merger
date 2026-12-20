@@ -32,8 +32,36 @@ struct AppState {
     saved: Option<SavedExport>,
 }
 
+impl AppState {
+    fn add_dropped(
+        &mut self,
+        paths: Vec<PathBuf>,
+        allowed: impl Fn(&Path) -> bool,
+    ) -> Result<media::DroppedClips, String> {
+        let (root, existing, next_id) = match &self.source {
+            Some(source) => (
+                source.root.as_deref(),
+                source.clips.as_slice(),
+                source.next_id,
+            ),
+            None => {
+                media::check_tools()?;
+                (None, &[][..], 0)
+            }
+        };
+        let added = media::dropped_clips(root, existing, next_id, paths, allowed);
+        if let Some(source) = &mut self.source {
+            source.next_id += added.clips.len();
+            source.clips.extend_from_slice(&added.clips);
+        } else if !added.clips.is_empty() {
+            self.source = Some(Source::new(None, added.clips.clone(), Vec::new())?);
+        }
+        Ok(added)
+    }
+}
+
 struct Source {
-    root: PathBuf,
+    root: Option<PathBuf>,
     clips: Vec<Clip>,
     // Trashing originals can leave gaps. Preview and thumbnail caches use these IDs.
     next_id: usize,
@@ -44,6 +72,31 @@ struct Source {
 }
 
 impl Source {
+    fn new(root: Option<PathBuf>, clips: Vec<Clip>, warnings: Vec<String>) -> Result<Self, String> {
+        let cache = tempfile::Builder::new()
+            .prefix("video-trim-preview-")
+            .tempdir()
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            root,
+            next_id: clips.len(),
+            clips,
+            warnings,
+            cache,
+            previews: HashMap::new(),
+            thumbnails: HashMap::new(),
+        })
+    }
+
+    fn export_directory(&self, plan: &Plan) -> Result<PathBuf, String> {
+        let root = self
+            .root
+            .as_deref()
+            .or_else(|| plan.adopted_edits().next()?.clip.path.parent())
+            .ok_or("元動画のフォルダがありません。")?;
+        directory(root).map_err(|error| format!("入力フォルダを確認できません。{error}"))
+    }
+
     fn clip(&self, id: usize) -> Result<&Clip, String> {
         self.clips
             .iter()
@@ -272,10 +325,6 @@ async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
         let root = directory(&picked.into_path().map_err(|error| error.to_string())?)?;
         media::check_tools()?;
         let (clips, warnings) = media::discover(&root)?;
-        let cache = tempfile::Builder::new()
-            .prefix("video-trim-preview-")
-            .tempdir()
-            .map_err(|error| error.to_string())?;
         let response = Folder {
             name: root
                 .file_name()
@@ -287,15 +336,7 @@ async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
             warnings: warnings.clone(),
         };
         *state = AppState {
-            source: Some(Source {
-                root,
-                next_id: clips.len(),
-                clips,
-                warnings,
-                cache,
-                previews: HashMap::new(),
-                thumbnails: HashMap::new(),
-            }),
+            source: Some(Source::new(Some(root), clips, warnings)?),
             ..AppState::default()
         };
         Ok(Some(response))
@@ -304,25 +345,14 @@ async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
 }
 
 #[tauri::command]
-async fn add_dropped_videos(app: AppHandle, paths: Vec<PathBuf>) -> Result<Vec<Clip>, String> {
+async fn add_dropped_videos(
+    app: AppHandle,
+    paths: Vec<PathBuf>,
+) -> Result<media::DroppedClips, String> {
     task(app, move |app, state| {
-        let source = state
-            .source
-            .as_mut()
-            .ok_or("入力フォルダを選択してください。")?;
         // Tauri grants the dropped paths to the asset scope before dispatching the drop.
         let scope = app.asset_protocol_scope();
-        let added = media::dropped_clips(
-            &source.root,
-            &source.clips,
-            source.next_id,
-            paths
-                .into_iter()
-                .filter(|path| path.is_absolute() && scope.is_allowed(path)),
-        );
-        source.next_id += added.len();
-        source.clips.extend_from_slice(&added);
-        Ok(added)
+        state.add_dropped(paths, |path| scope.is_allowed(path))
     })
     .await
 }
@@ -359,10 +389,7 @@ async fn scan_caps(
     progress: Channel<ScanProgress>,
 ) -> Result<Scan, String> {
     operation_task(app, operation_id, move |state, operation| {
-        let source = state
-            .source
-            .as_ref()
-            .ok_or("入力フォルダを選択してください。")?;
+        let source = state.source.as_ref().ok_or("動画を追加してください。")?;
         let mut seen = HashSet::new();
         let clips = ids
             .into_iter()
@@ -423,10 +450,7 @@ async fn scan_caps(
 #[tauri::command]
 async fn preview_path(app: AppHandle, id: usize, proxy: bool) -> Result<PathBuf, String> {
     task(app, move |app, state| {
-        let source = state
-            .source
-            .as_mut()
-            .ok_or("入力フォルダを選択してください。")?;
+        let source = state.source.as_mut().ok_or("動画を追加してください。")?;
         let clip = source.clip(id)?;
         clip.verify()?;
         let path = if !proxy {
@@ -450,10 +474,7 @@ async fn preview_path(app: AppHandle, id: usize, proxy: bool) -> Result<PathBuf,
 #[tauri::command]
 async fn thumbnail(app: AppHandle, id: usize, time: f64) -> Result<PathBuf, String> {
     task(app, move |app, state| {
-        let source = state
-            .source
-            .as_mut()
-            .ok_or("入力フォルダを選択してください。")?;
+        let source = state.source.as_mut().ok_or("動画を追加してください。")?;
         let clip = source.clip(id)?;
         if !time.is_finite() || time < 0.0 || time > clip.duration {
             return Err("サムネイルの時刻が動画の範囲外です。".into());
@@ -489,10 +510,7 @@ async fn apply_edits(app: AppHandle, clips: Vec<ClipEdits>) -> Result<f64, Strin
     task(app, move |_, state| {
         state.pending = None;
         state.saved = None;
-        let source = state
-            .source
-            .as_ref()
-            .ok_or("入力フォルダを選択してください。")?;
+        let source = state.source.as_ref().ok_or("動画を追加してください。")?;
         Ok(Plan::new(&source.clips, clips, &source.warnings)?.duration)
     })
     .await
@@ -539,13 +557,9 @@ async fn prepare_export(
     task(app, move |app, state| {
         state.pending = None;
         state.saved = None;
-        let source = state
-            .source
-            .as_ref()
-            .ok_or("入力フォルダを選択してください。")?;
+        let source = state.source.as_ref().ok_or("動画を追加してください。")?;
         let plan = Plan::for_export(&source.clips, clips, &source.warnings)?;
-        let root = directory(&source.root)
-            .map_err(|error| format!("入力フォルダを確認できません。{error}"))?;
+        let root = source.export_directory(&plan)?;
         let name = suggested_name(&root, plan.date.as_deref())
             .map_err(|error| format!("保存ファイルの初期名を決められません。{error}"))?;
         let Some(destination) = save_dialog::select_export_path(&window, root, name)
@@ -695,7 +709,7 @@ async fn dismiss_export_result(app: AppHandle) -> Result<(), String> {
 async fn trash_export_sources(app: AppHandle) -> Result<TrashResult, String> {
     task(app, |_, state| {
         let saved = state.saved.as_mut().ok_or("保存した動画がありません。")?;
-        let source = state.source.as_mut().ok_or("入力フォルダがありません。")?;
+        let source = state.source.as_mut().ok_or("元動画がありません。")?;
         let result = saved.trash_sources();
         if !result.moved_ids.is_empty() {
             let moved: HashSet<_> = result.moved_ids.iter().copied().collect();

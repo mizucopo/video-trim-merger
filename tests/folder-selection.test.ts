@@ -43,7 +43,7 @@ it("shows the source folder guidance and updates the full path after each select
   };
 
   expect(guide.textContent?.trim()).toBe(
-    "結合したい動画が入っているフォルダを選んでください（サブフォルダも対象）",
+    "フォルダを選択するか、動画一覧に動画をドロップしてください（サブフォルダも検索）",
   );
   expect(guide.hidden).toBe(false);
   expect(info.hidden).toBe(true);
