@@ -26,7 +26,14 @@ type ScanProgress = {
   scanned: number | null;
   total: number;
 };
-type Reencode = { kind?: "partial" | "full" | "exclude"; reason: string; changes: string[] };
+type Reencode = {
+  kind: "partial" | "full" | "exclude";
+  reason: string;
+  changes: string[];
+  excludedRanges: number;
+  silencedRanges: number;
+  unverifiedAudioSources: number[];
+};
 type GpuMode = "enabled" | "off" | "checking" | "unavailable";
 type GpuStatus = { available: boolean };
 type ExportMode = "copy" | "partial" | "full" | "exclude";
@@ -1276,32 +1283,93 @@ function fillList(list: HTMLUListElement, items: string[]): void {
   }
 }
 
-function approveReencode(reencode: Reencode, fallback = false): Promise<boolean> {
-  const title = fallback
-    ? "追加の再エンコードの確認"
-    : reencode.kind === "exclude"
-      ? "自動除外の確認"
-      : reencode.kind === "partial"
-        ? "部分再エンコードの確認"
-        : "再エンコードの確認";
-  return confirmExport(
-    `${title}待ちです。`,
-    () =>
-      new Promise<boolean>((resolve) => {
-        const dialog = gui.confirm({
-          title,
-          message: reencode.reason,
-          confirmLabel: "承認して書き出す",
-          onConfirm: () => resolve(true),
-        });
-        if (reencode.changes.length) {
-          const list = document.createElement("ul");
-          fillList(list, reencode.changes);
-          dialog.querySelector("footer")?.before(list);
-        }
-        dialog.addEventListener("close", () => resolve(false), { once: true });
-      }),
+function exportSummary(plan: Reencode, previousMode?: ExportMode) {
+  if (plan.unverifiedAudioSources.length) {
+    const sources = plan.unverifiedAudioSources.map((number) => `素材${number}`).join("、");
+    return {
+      title: "書き出せません",
+      message: `${sources}の使用区間の音声を確認できません。\n音声を失うおそれがあるため、\n書き出しは行いません。`,
+    };
+  }
+  if (plan.kind === "exclude") {
+    return {
+      title: "自動除外の確認",
+      message: plan.excludedRanges
+        ? "読み取れる区間を再エンコードせずに連結します。"
+        : "切り位置を調整し、再エンコードせずに連結します。",
+    };
+  }
+  if (previousMode === "partial" || previousMode === "exclude") {
+    return {
+      title: "追加の再エンコードの確認",
+      message: "素材ごとの処理結果を検証できなかったため、全体を再エンコードします。",
+    };
+  }
+  const partial = plan.kind === "partial";
+  const reason =
+    previousMode === "copy"
+      ? "無劣化コピーの結果を検証できなかったため"
+      : partial
+        ? "映像や音声の設定をそろえるため"
+        : "素材の形式が異なるため";
+  return {
+    title: partial ? "部分再エンコードの確認" : "再エンコードの確認",
+    message: `${reason}、${partial ? "必要な部分だけ" : "全体"}を再エンコードします。`,
+  };
+}
+
+async function approveReencode(plan: Reencode, previousMode?: ExportMode): Promise<boolean> {
+  ui.progress.hidden = true;
+  const summary = exportSummary(plan, previousMode);
+  const blocked = plan.unverifiedAudioSources.length > 0;
+  status(blocked ? "書き出せません。" : `${summary.title}待ちです。`, blocked);
+  let approved = false;
+  const dialog = blocked
+    ? gui.notify(summary)
+    : gui.confirm({
+        ...summary,
+        confirmLabel: "承認して書き出す",
+        onConfirm: () => {
+          approved = true;
+        },
+      });
+  dialog.classList.add("export-approval");
+  const footer = dialog.querySelector("footer")!;
+  if (blocked) {
+    footer.querySelector("button")!.textContent = "閉じる";
+  } else {
+    const effects = [];
+    if (plan.excludedRanges > 0)
+      effects.push(`読み取れない区間を映像・音声ごと除外：${plan.excludedRanges}区間`);
+    if (plan.silencedRanges > 0) effects.push(`音声の欠損を無音で補完：${plan.silencedRanges}区間`);
+    if (effects.length) {
+      const list = document.createElement("ul");
+      fillList(list, effects);
+      list.id = "export-effects";
+      footer.before(list);
+      dialog.setAttribute(
+        "aria-describedby",
+        `${dialog.getAttribute("aria-describedby")} ${list.id}`,
+      );
+    }
+  }
+  const details = document.createElement("details");
+  const label = document.createElement("summary");
+  label.textContent = "詳細";
+  const reason = document.createElement("p");
+  reason.textContent = plan.reason;
+  details.append(label, reason);
+  if (plan.changes.length) {
+    const changes = document.createElement("ul");
+    fillList(changes, plan.changes);
+    details.append(changes);
+  }
+  footer.before(details);
+  await new Promise<void>((resolve) =>
+    dialog.addEventListener("close", () => resolve(), { once: true }),
   );
+  if (!approved && !blocked) status("書き出しを取り消しました。");
+  return approved;
 }
 
 function progressHandler(): (update: ProgressUpdate) => void {
@@ -1376,14 +1444,6 @@ async function exportVideo(mode: ExportMode, reason?: string): Promise<ExportRes
     partial: mode === "partial" || mode === "exclude",
     reencode: mode === "full",
   });
-}
-
-async function confirmExport(message: string, approve: () => Promise<boolean>): Promise<boolean> {
-  ui.progress.hidden = true;
-  status(message);
-  const approved = await approve();
-  if (!approved) status("書き出しを取り消しました。");
-  return approved;
 }
 
 function formatRecord(record: string): string {
@@ -1591,8 +1651,8 @@ ui.export.addEventListener("click", () => {
       if (previousMode === "full" || previousMode === mode) {
         throw new Error("書き出しを完了できませんでした。");
       }
-      if (!singleClip && conversion) {
-        if (!(await approveReencode(conversion, previousMode === "partial"))) return;
+      if (conversion && (!singleClip || conversion.unverifiedAudioSources.length)) {
+        if (!(await approveReencode(conversion, previousMode))) return;
       }
       if (!previousMode) ui.player.pause();
       const result = await exportVideo(mode, singleClip ? conversion?.reason : undefined);

@@ -65,6 +65,7 @@ fn preserves_hevc_and_recovers_original_aac_after_a_bad_size() {
     let op = Operation::default();
     let partial = Partial::new(&mut plan, "cut".into(), Some(&op), &mut |_| {}).unwrap();
     let approval = partial.approval.as_ref().unwrap();
+    assert_eq!(approval.silenced_ranges, 0);
     assert!(
         approval
             .changes
@@ -115,7 +116,7 @@ fn preserves_hevc_and_recovers_original_aac_after_a_bad_size() {
 
 #[test]
 #[ignore = "requires local FFmpeg with HEVC and AAC encoders"]
-fn excluded_damage_does_not_force_video_conversion_and_ambiguous_audio_requires_approval() {
+fn excluded_damage_allows_copy_but_ambiguous_retained_audio_blocks_approval() {
     let input = tempfile::tempdir().unwrap();
     fixture(&input.path().join("source.mp4"), &[140, 160]);
     let mut plan = cut(input.path(), &[(2.34, 4.48)]);
@@ -132,6 +133,8 @@ fn excluded_damage_does_not_force_video_conversion_and_ambiguous_audio_requires_
             .unwrap();
     assert!(matches!(next, ExportMethod::Encode(_)));
     assert!(next.approval().unwrap().reason.contains("音声"));
+    let approval = serde_json::to_value(next.approval().unwrap()).unwrap();
+    assert_eq!(approval["unverifiedAudioSources"], serde_json::json!([1]));
     let stage = tempfile::tempdir().unwrap();
     assert!(matches!(
         next.render(
@@ -144,6 +147,22 @@ fn excluded_damage_does_not_force_video_conversion_and_ambiguous_audio_requires_
         Err(RenderError::Stop(_))
     ));
     assert!(stage.path().read_dir().unwrap().next().is_none());
+
+    // The blocked source keeps its on-screen number even after skipping an entire clip.
+    let source = input.path().join("source.mp4");
+    fs::copy(&source, input.path().join("skipped.mp4")).unwrap();
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let skipped = clips.iter().find(|c| c.path != source).unwrap();
+    let damaged = clips.iter().find(|c| c.path == source).unwrap();
+    let edits = serde_json::from_value(serde_json::json!([
+        {"id":skipped.id,"exclusions":[{"start":0.0,"end":skipped.duration,"kind":"manual"}]},
+        {"id":damaged.id,"exclusions":[{"start":1.2,"end":1.7,"kind":"manual"}]}
+    ]))
+    .unwrap();
+    let plan = Plan::for_export(&clips, edits, &[]).unwrap();
+    let full = Encode::new(&plan, "cut".into(), None, &mut |_| {}).unwrap();
+    assert!(full.approval.blocked());
+    assert_eq!(full.approval.unverified_audio_sources, [2]);
 }
 
 #[test]
@@ -273,6 +292,7 @@ fn a_missing_aac_frame_is_silent_without_shifting_later_audio() {
     assert!(audio[0].iter().any(|p| p.length > 0.04));
     let op = Operation::default();
     let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
+    assert_eq!(method.approval().unwrap().silenced_ranges, 1);
     assert!(
         method
             .approval()
@@ -356,6 +376,10 @@ fn preserves_good_frames_and_removes_unreadable_video_with_or_without_audio() {
     ];
     assert_eq!(plan.edits[0].kept, expected);
     assert!((plan.duration - 3.96).abs() < 1e-6);
+    let summary = serde_json::to_value(method.approval().unwrap()).unwrap();
+    assert_eq!(summary["excludedRanges"], 2);
+    assert_eq!(summary["silencedRanges"], 0);
+    assert_eq!(summary["unverifiedAudioSources"], serde_json::json!([]));
     let changes = &method.approval().unwrap().changes;
     assert_eq!(
         changes
@@ -394,6 +418,7 @@ fn wider_conversion_does_not_decode_excluded_damage() {
     exclude_bad_video(&mut plan, &op, &mut |_| {}).unwrap();
     let method = ExportMethod::full(&plan, "HEVC の全体変換".into(), &op, &mut |_| {}).unwrap();
     assert_eq!(method.approval().unwrap().kind, "full");
+    assert_eq!(method.approval().unwrap().excluded_ranges, 3);
     assert!((plan.duration - 3.96).abs() < 1e-6);
     let stage = tempfile::tempdir().unwrap();
     let output = method
@@ -448,6 +473,7 @@ fn automatic_exclusions_alone_do_not_require_reencoding() {
         panic!("damaged frames require approval before exclusion");
     };
     assert_eq!(approval.kind, "exclude");
+    assert_eq!(approval.excluded_ranges, 1);
     let stage = tempfile::tempdir().unwrap();
     let crate::ExportAttempt::Rendered(output) = pending
         .render(stage.path(), &Operation::default(), |_| {})

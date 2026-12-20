@@ -657,7 +657,9 @@ async fn prepare_export(
                 gpu_unavailable: pending.video.unavailable_reason(),
             };
             operation.finish()?;
-            state.pending = Some(pending);
+            if !assessment.reencode.as_ref().is_some_and(Approval::blocked) {
+                state.pending = Some(pending);
+            }
             Ok(Some(assessment))
         })
     })
@@ -735,7 +737,9 @@ async fn export_video(
                 close_staging(staging)?;
                 operation.finish()?;
                 let gpu_unavailable = pending.video.unavailable_reason();
-                state.pending = Some(pending);
+                if !retry.blocked() {
+                    state.pending = Some(pending);
+                }
                 return Ok(ExportResult::Retry {
                     retry,
                     gpu_unavailable,

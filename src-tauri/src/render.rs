@@ -25,10 +25,20 @@ const TICK: f64 = 0.001;
 const SAMPLE_RATE: u32 = 48_000;
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Approval {
     kind: &'static str,
     reason: String,
     pub(crate) changes: Vec<String>,
+    excluded_ranges: usize,
+    silenced_ranges: usize,
+    unverified_audio_sources: Vec<usize>,
+}
+
+impl Approval {
+    pub(crate) fn blocked(&self) -> bool {
+        !self.unverified_audio_sources.is_empty()
+    }
 }
 
 pub(crate) struct Encode {
@@ -343,16 +353,24 @@ impl Encode {
         if !assumptions.is_empty() {
             changes.push(format!("色の記録がない項目は BT.709 と素材のピクセル形式の標準レンジとして扱います（{}）。", assumptions.join("、")));
         }
-        changes.extend(plan.video_changes());
+        let (video_changes, excluded_ranges) = plan.video_changes();
+        changes.extend(video_changes);
+        let mut silenced_ranges = 0;
         let mut recovered = std::collections::HashMap::new();
         let count = plan.adopted_edits().count();
         for (index, edit) in plan.adopted_edits().enumerate() {
             let detail = clip_detail(index, count, &edit.clip);
             match retained_audio::for_full(edit, operation, progress, &detail) {
-                Ok(None) => (),
+                Ok(None) => {
+                    if audio && edit.clip.audio().is_none() {
+                        silenced_ranges += edit.kept.len();
+                    }
+                }
                 Ok(Some(suffix)) => {
                     if edit.kept.iter().any(|&span| suffix.affects(span)) {
-                        changes.push(suffix.description(edit));
+                        let (description, gaps) = suffix.description(edit);
+                        silenced_ranges += gaps;
+                        changes.push(description);
                     }
                     recovered.insert(edit.clip.id, Ok(suffix));
                 }
@@ -367,12 +385,23 @@ impl Encode {
                 }
             }
         }
+        // Use the numbers shown in the selected order, including fully excluded clips.
+        let unverified_audio_sources = plan
+            .edits
+            .iter()
+            .enumerate()
+            .filter(|(_, edit)| recovered.get(&edit.clip.id).is_some_and(Result::is_err))
+            .map(|(index, _)| index + 1)
+            .collect();
         let settings = Self {
             recovered,
             approval: Approval {
                 kind: "full",
                 reason,
                 changes,
+                excluded_ranges,
+                silenced_ranges,
+                unverified_audio_sources,
             },
             width,
             height,

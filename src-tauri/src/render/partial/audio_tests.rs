@@ -55,6 +55,7 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
         Partial::new(&mut plan, "音声の部分変換テスト".into(), None, &mut |_| {}).unwrap();
     let approval = partial.approval.as_ref().unwrap();
     assert_eq!(approval.kind, "partial");
+    assert_eq!(approval.silenced_ranges, 1);
     assert_eq!(approval.changes.len(), 3);
     assert!(approval.changes[0].contains("z-short-audio.mp4 の音声トラック 1"));
     assert!(approval.changes[0].contains("48000 Hz"));

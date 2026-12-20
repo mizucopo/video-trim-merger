@@ -55,7 +55,7 @@ impl Suffix {
             || (span.end > self.gap().start && self.gaps.iter().any(|g| intersects(g, span)))
     }
 
-    pub(super) fn description(&self, edit: &Edit) -> String {
+    pub(super) fn description(&self, edit: &Edit) -> (String, usize) {
         let mut message = format!(
             "{} の AAC 音声を元の時刻で回収します。",
             edit.clip.relative_path
@@ -85,7 +85,7 @@ impl Suffix {
                 ranges.join("、")
             ));
         }
-        message
+        (message, count)
     }
 
     pub(super) fn input(&self, command: &mut Command) {

@@ -25,7 +25,14 @@ const result = {
   sources: ["first.mp4", "subfolder/second.mp4"],
   postExportActions: true,
 };
-const retry = { reason: "再エンコードが必要です。", changes: [] };
+const retry = {
+  kind: "full",
+  reason: "再エンコードが必要です。",
+  changes: [] as string[],
+  excludedRanges: 0,
+  silencedRanges: 0,
+  unverifiedAudioSources: [] as number[],
+};
 const responses = new Map<string, (args?: Record<string, unknown>) => unknown>();
 type ClipEdits = { id: number; exclusions: Exclusion[] };
 const untrimmedClips: [ClipEdits, ClipEdits] = [
@@ -739,17 +746,98 @@ describe("single-clip conversion", () => {
   });
 });
 
-describe("partial conversion approval", () => {
+describe("export approval", () => {
+  it("summarizes actual counts, keeping diagnostics and filenames inside details", async () => {
+    const reason = "書き出しを中止します.mp4 の設定が異なります。";
+    const change = "second.mp4 の 1.100000 ～ 1.200000 秒を無音で補います。";
+    responses.set("prepare_export", () => ({
+      reencode: { ...retry, reason, changes: [change], excludedRanges: 1, silencedRanges: 12 },
+    }));
+    click("#export");
+    await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+    const prompt = dialog("confirm");
+    expect(find(".gui-confirm .gui-message").textContent).toContain("素材の形式が異なるため");
+    expect(Array.from(prompt.querySelectorAll(":scope > ul li"), (li) => li.textContent)).toEqual([
+      "読み取れない区間を映像・音声ごと除外：1区間",
+      "音声の欠損を無音で補完：12区間",
+    ]);
+    const details = find<HTMLDetailsElement>(".gui-confirm details");
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain(reason);
+    expect(details.textContent).toContain(change);
+    expect(find(".gui-confirm summary").textContent).toBe("詳細");
+    click(".gui-confirm summary");
+    expect(details.open).toBe(true);
+    expect(find(".gui-confirm .gui-primary").textContent).toBe("承認して書き出す");
+    click(".gui-confirm [autofocus]");
+    await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
+    expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
+  });
+
+  it.each(["close", "escape", "single", "retry"])(
+    "never starts a conversion with unverified retained audio (%s)",
+    async (scenario) => {
+      const blocked = {
+        ...retry,
+        unverifiedAudioSources: [scenario === "single" ? 1 : 2],
+        changes: ["source.mp4 の診断"],
+        excludedRanges: 2,
+      };
+      if (scenario === "single") trimOneClip();
+      if (scenario === "retry") {
+        responses.set("export_video", () => ({ retry: blocked }));
+      } else {
+        responses.set("prepare_export", () => ({ reencode: blocked }));
+      }
+      await beginSave();
+      await vi.waitFor(() =>
+        expect(find(".gui-notice[open] .gui-heading").textContent).toBe("書き出せません"),
+      );
+      const notice = find<HTMLDialogElement>(".gui-notice[open]");
+      expect(notice.textContent).toContain(scenario === "single" ? "素材1" : "素材2");
+      expect(notice.textContent).toContain("音声を失うおそれ");
+      expect(notice.querySelector(":scope > ul")).toBeNull();
+      expect(Array.from(notice.querySelectorAll("button"), (button) => button.textContent)).toEqual(
+        ["閉じる"],
+      );
+      const details = find<HTMLDetailsElement>(".gui-notice details");
+      expect(details.open).toBe(false);
+      expect(details.textContent).toContain("source.mp4 の診断");
+      if (scenario === "escape") {
+        document.activeElement?.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+        );
+      } else {
+        click(".gui-notice button");
+      }
+      await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
+      expect(notice.open).toBe(false);
+      expect(find("#status").textContent).toContain("書き出せません");
+      expect(invoke.mock.calls.filter(([name]) => name === "export_video")).toHaveLength(
+        scenario === "retry" ? 1 : 0,
+      );
+    },
+  );
+
   it("shows automatic cuts for approval even when both tracks can be copied", async () => {
     const change = "映像を復号できないため、音声とともに自動除外します。";
     responses.set("prepare_export", () => ({
-      reencode: { kind: "exclude", reason: "映像に破損があります。", changes: [change] },
+      reencode: {
+        ...retry,
+        kind: "exclude",
+        reason: "映像に破損があります。",
+        changes: [change],
+        excludedRanges: 1,
+      },
     }));
     responses.set("export_video", () => result);
     await beginSave();
     await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
     expect(find(".gui-confirm[open] .gui-heading").textContent).toBe("自動除外の確認");
-    expect(find(".gui-confirm[open] li").textContent).toBe(change);
+    expect(find(".gui-confirm[open] > ul").textContent).toBe(
+      "読み取れない区間を映像・音声ごと除外：1区間",
+    );
+    expect(find(".gui-confirm[open] details li").textContent).toBe(change);
     expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
     click(".gui-confirm[open] .gui-primary");
     await vi.waitFor(() => expect(dialog("result").open).toBe(true));
@@ -765,11 +853,14 @@ describe("partial conversion approval", () => {
     "waits for a separate fallback decision (%s)",
     async (decision) => {
       const partial = {
+        ...retry,
         kind: "partial",
+        silencedRanges: 2,
         reason: "映像の形式を揃える必要があります。",
         changes: ["second.mp4 の映像を再エンコードします。"],
       };
       const fallback = {
+        ...retry,
         kind: "full",
         reason: "部分再エンコード後のつなぎ目を検証できませんでした。",
         changes: ["両方の素材を再エンコードします。"],
@@ -785,15 +876,21 @@ describe("partial conversion approval", () => {
       await beginSave();
       await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
       expect(find(".gui-confirm[open] .gui-heading").textContent).toBe("部分再エンコードの確認");
-      expect(find(".gui-confirm[open] .gui-message").textContent).toBe(partial.reason);
-      expect(find(".gui-confirm[open] li").textContent).toBe(partial.changes[0]);
+      expect(find(".gui-confirm[open] .gui-message").textContent).toContain("必要な部分だけ");
+      expect(find(".gui-confirm[open] > ul").textContent).toBe("音声の欠損を無音で補完：2区間");
+      expect(find(".gui-confirm[open] details").textContent).toContain(partial.reason);
+      expect(find(".gui-confirm[open] details li").textContent).toBe(partial.changes[0]);
+      click(".gui-confirm[open] summary");
       expect(exportCalls()).toHaveLength(0);
 
       click(".gui-confirm[open] .gui-primary");
       await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
       expect(find(".gui-confirm[open] .gui-heading").textContent).toBe("追加の再エンコードの確認");
-      expect(find(".gui-confirm[open] .gui-message").textContent).toBe(fallback.reason);
-      expect(find(".gui-confirm[open] li").textContent).toBe(fallback.changes[0]);
+      expect(find(".gui-confirm[open] .gui-message").textContent).toContain("全体を再エンコード");
+      expect(document.querySelector(".gui-confirm[open] > ul")).toBeNull();
+      expect(find<HTMLDetailsElement>(".gui-confirm[open] details").open).toBe(false);
+      expect(find(".gui-confirm[open] details").textContent).toContain(fallback.reason);
+      expect(find(".gui-confirm[open] details li").textContent).toBe(fallback.changes[0]);
       expect(exportCalls()).toEqual([
         ["export_video", expect.objectContaining({ partial: true, reencode: false })],
       ]);
@@ -1049,7 +1146,7 @@ describe("operation progress and cancellation", () => {
 
     const full = suspend("export_video");
     const reason = "部分再エンコード後のつなぎ目を検証できませんでした。";
-    partial.finish({ retry: { kind: "full", reason, changes: [] }, gpuUnavailable: "GPUエラー" });
+    partial.finish({ retry: { ...retry, reason }, gpuUnavailable: "GPUエラー" });
     await vi.waitFor(() => expect(full.operationId).toEqual(expect.any(String)));
     full.progress({ stage: "step", label: "保存先を確認中", detail: "" });
     full.progress({ stage: "gpu_unavailable", reason: "GPUエラー", retry: false });

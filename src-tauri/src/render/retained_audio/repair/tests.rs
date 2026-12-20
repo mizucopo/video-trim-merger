@@ -154,6 +154,28 @@ fn fills_only_proven_missing_samples_including_sub_millisecond_and_long_tails() 
 
 #[test]
 #[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn full_approval_counts_kept_gaps_beyond_the_detail_limit() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("damaged.mp4");
+    damaged(&path, false, |i| {
+        (5..=60).contains(&i) && i.is_multiple_of(5)
+    });
+    let mut plan = plan(&path);
+    // The first two of twelve damaged packets are outside the retained interval.
+    plan.edits[0].kept[0].start = 0.25;
+    let full = Encode::new(&plan, "test".into(), None, &mut |_| {}).unwrap();
+    assert!(!full.approval.blocked());
+    assert_eq!(full.approval.silenced_ranges, 10);
+    assert!(
+        full.approval
+            .changes
+            .iter()
+            .any(|line| line.contains("ほか 2 区間"))
+    );
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
 fn preserves_timing_after_unreadable_mp4_and_recovered_adts_packets() {
     for broken_table in [false, true] {
         let folder = tempfile::tempdir().unwrap();
@@ -191,7 +213,9 @@ fn preserves_timing_after_unreadable_mp4_and_recovered_adts_packets() {
             start: 1.1,
             end: 1.3
         }));
-        assert!(suffix.description(edit).contains("1.109333 ～ 1.194667"));
+        let (description, count) = suffix.description(edit);
+        assert_eq!(count, 2);
+        assert!(description.contains("1.109333 ～ 1.194667"));
         let pcm = read_repaired(edit, &suffix);
         assert!(pcm[52 * 1024..56 * 1024].iter().all(|&s| s == 0));
         assert!(pcm[78 * 1024..79 * 1024].iter().all(|&s| s == 0));
