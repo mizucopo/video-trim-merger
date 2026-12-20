@@ -1442,8 +1442,13 @@ mod tests {
         assert!(source.warnings.is_empty());
 
         // The cut is between keyframes, so exercise the approved re-encode path.
-        let method =
-            crate::ExportMethod::full(&plan, "正確な切断".into(), &Operation::default()).unwrap();
+        let method = crate::ExportMethod::full(
+            &plan,
+            "正確な切断".into(),
+            &Operation::default(),
+            &mut |_| {},
+        )
+        .unwrap();
         let stage = tempfile::tempdir_in(&other).unwrap();
         let rendered = method
             .render(
@@ -1547,15 +1552,25 @@ mod tests {
             .unwrap();
             let (clip, _) = clip(directory.path(), path, 0).unwrap();
             let operation = Operation::default();
-            let cancelled = scan_caps(&clip, Some(&operation), |_| {
-                operation.cancel();
-            });
+            let cancelled = scan_caps(
+                &clip,
+                Some(&operation),
+                |_| {
+                    operation.cancel();
+                },
+                &mut |_| {},
+            );
             assert_eq!(cancelled.unwrap_err(), CANCELLED);
 
             let mut progress = Vec::new();
-            let scan = scan_caps(&clip, Some(&Operation::default()), |seconds| {
-                progress.push(seconds);
-            })
+            let scan = scan_caps(
+                &clip,
+                Some(&Operation::default()),
+                |seconds| {
+                    progress.push(seconds);
+                },
+                &mut |_| panic!("healthy scan must not enter recovery"),
+            )
             .unwrap();
 
             assert!(scan.unscanned.is_empty());

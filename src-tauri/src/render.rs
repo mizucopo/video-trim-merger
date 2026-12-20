@@ -10,6 +10,7 @@ use crate::destination::edit_record;
 use crate::edit::{Edit, Plan, TimelineEntry};
 use crate::media::{self, Clip, Span, number};
 use crate::operation::{Operation, check_cancelled};
+use crate::progress::{Progress, ProgressClock, clip_detail, counted_progress, timed_progress};
 
 mod damaged_video;
 pub(crate) use damaged_video::exclude_bad_video;
@@ -286,6 +287,7 @@ impl Encode {
         plan: &Plan,
         reason: String,
         operation: Option<&Operation>,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<Self, String> {
         let reference = plan
             .adopted_edits()
@@ -343,8 +345,10 @@ impl Encode {
         }
         changes.extend(plan.video_changes());
         let mut recovered = std::collections::HashMap::new();
-        for edit in plan.adopted_edits() {
-            match retained_audio::for_full(edit, operation) {
+        let count = plan.adopted_edits().count();
+        for (index, edit) in plan.adopted_edits().enumerate() {
+            let detail = clip_detail(index, count, &edit.clip);
+            match retained_audio::for_full(edit, operation, progress, &detail) {
                 Ok(None) => (),
                 Ok(Some(suffix)) => {
                     if edit.kept.iter().any(|&span| suffix.affects(span)) {
@@ -426,25 +430,6 @@ pub(crate) struct Rendered {
     pub(crate) record: String,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
-#[serde(tag = "stage", rename_all = "snake_case")]
-pub(crate) enum Progress {
-    Preparing,
-    GpuUnavailable {
-        reason: String,
-    },
-    Concat {
-        processed: Option<f64>,
-        duration: f64,
-    },
-    Encode {
-        processed: Option<f64>,
-        duration: f64,
-    },
-    Verify,
-    Save,
-}
-
 #[cfg(unix)]
 fn concat_source(path: &Path, folder: &Path, index: usize) -> Result<String, String> {
     let relative = format!("source-{index}");
@@ -491,12 +476,33 @@ pub(crate) fn copy(
         .next()
         .ok_or("採用する区間がありません。")?
         .clip;
-    for edit in plan.adopted_edits() {
+    let count = plan.adopted_edits().count();
+    for (index, edit) in plan.adopted_edits().enumerate() {
         let clip = &edit.clip;
-        let streams = packets(&clip.path, Some(clip), true, operation)?;
+        let detail = clip_detail(index, count, clip);
+        let streams = packets(
+            &clip.path,
+            Some(clip),
+            true,
+            operation,
+            timed_progress(
+                &mut progress,
+                "コピー元の映像と音声を読み取り中",
+                &detail,
+                clip.video_start(),
+                clip.duration,
+            ),
+        )?;
         for &span in &edit.kept {
             check_cancelled(operation)?;
             let index = entries.len();
+            progress(Progress::Counted {
+                label: "無劣化コピーできる区間を確認中",
+                detail: detail.clone(),
+                completed: index,
+                total: part_count,
+                unit: "区間",
+            });
             let source = concat_source(&clip.path, folder, index)?;
             list.push_str(&format!("file {source}\nduration {:.6}\n", span.length()));
             let abs_start = clip.video_start() + span.start;
@@ -628,6 +634,7 @@ pub(crate) fn copy(
         Mux {
             folder,
             audio_tracks: usize::from(first.audio().is_some()),
+            clips: count,
             record: &record,
         },
         plan.duration,
@@ -653,7 +660,19 @@ pub(crate) fn copy(
             }
         },
     )?;
-    let actual = packets(&path, None, true, operation)?;
+    let actual = packets(
+        &path,
+        None,
+        true,
+        operation,
+        timed_progress(
+            &mut progress,
+            "出力を検証中",
+            "コピーした映像と音声の照合",
+            0.,
+            cursor,
+        ),
+    )?;
     for (expected, actual) in expected.iter().zip(&actual) {
         check_cancelled(operation)?;
         if expected.len() != actual.len()
@@ -679,6 +698,7 @@ pub(crate) fn copy(
         TICK,
         &record,
         operation,
+        &mut progress,
     )?;
     let protected = output.protected_features(&output.streams[0]);
     let dolby_tag_verified = !matches!(
@@ -719,17 +739,29 @@ pub(crate) fn encode(
     let mut index = 0;
     let mut configuration = None;
     let mut total_frames = 0_u64;
-    let mut report = |processed: Option<f64>| {
-        progress(Progress::Encode {
-            processed: processed.map(|time| time.min(plan.duration)),
-            duration: plan.duration,
-        });
-    };
-    report(None);
+    let duration = timeline
+        .last()
+        .ok_or("採用する区間がありません。")?
+        .0
+        .output_range
+        .end;
     for edit in plan.adopted_edits() {
         for _ in &edit.kept {
             check_cancelled(operation)?;
             let (entry, frames) = &timeline[index];
+            let mut report = |processed| {
+                progress(Progress::Encode {
+                    processed,
+                    duration,
+                    detail: format!(
+                        "{} / {} 区間目：{}",
+                        index + 1,
+                        timeline.len(),
+                        edit.clip.name
+                    ),
+                });
+            };
+            report((index > 0).then_some(entry.output_range.start));
             total_frames += frames;
             let name = format!("part-{index}.mov");
             let output = encode_part(
@@ -760,11 +792,6 @@ pub(crate) fn encode(
         .into_iter()
         .map(|(entry, _)| entry)
         .collect::<Vec<_>>();
-    let duration = entries
-        .last()
-        .ok_or("採用する区間がありません。")?
-        .output_range
-        .end;
     let record = plan.record(
         "reencode",
         &entries,
@@ -779,9 +806,10 @@ pub(crate) fn encode(
         Mux {
             folder,
             audio_tracks: usize::from(settings.audio),
+            clips: plan.adopted_edits().count(),
             record: &record,
         },
-        plan.duration,
+        duration,
         operation,
         &mut progress,
         |command| {
@@ -798,6 +826,7 @@ pub(crate) fn encode(
         0.023,
         &record,
         operation,
+        &mut progress,
     )?;
     if matches!(video, Video::Gpu(_)) {
         verify_gpu_video(&output, settings, total_frames, &mut configuration)?;
@@ -808,7 +837,14 @@ pub(crate) fn encode(
         .iter()
         .map(|entry| entry.output_range.end)
         .collect::<Vec<_>>();
-    verify_join_clock(&path, &expected, settings.audio, settings.fps, operation)?;
+    verify_join_clock(
+        &path,
+        &expected,
+        settings.audio,
+        settings.fps,
+        operation,
+        &mut progress,
+    )?;
     Ok(Rendered { path, record })
 }
 
@@ -997,18 +1033,20 @@ fn run_with_progress(
 fn read_progress(reader: impl BufRead, mut progress: impl FnMut(f64)) -> io::Result<()> {
     let mut latest = None;
     for line in reader.lines() {
-        let line = line?;
-        if let Some(time) = line
-            .strip_prefix("out_time_us=")
-            .and_then(|value| value.parse::<i64>().ok())
-            && time >= 0
-            && latest.is_none_or(|earlier| time > earlier)
-        {
-            latest = Some(time);
-            progress(time as f64 / 1_000_000.0);
+        if let Some(seconds) = elapsed_seconds(&line?, &mut latest) {
+            progress(seconds);
         }
     }
     Ok(())
+}
+
+fn elapsed_seconds(line: &str, latest: &mut Option<i64>) -> Option<f64> {
+    let time = line.strip_prefix("out_time_us=")?.parse::<i64>().ok()?;
+    if time < 0 || latest.is_some_and(|earlier| time <= earlier) {
+        return None;
+    }
+    *latest = Some(time);
+    Some(time as f64 / 1_000_000.0)
 }
 
 fn concat_input(command: &mut Command, list: &Path, safe: bool) {
@@ -1030,6 +1068,7 @@ fn concat_input(command: &mut Command, list: &Path, safe: bool) {
 }
 
 struct Mux<'a> {
+    clips: usize,
     folder: &'a Path,
     audio_tracks: usize,
     record: &'a str,
@@ -1045,6 +1084,7 @@ fn finish(
 ) -> Result<PathBuf, RenderError> {
     check_cancelled(operation)?;
     let Mux {
+        clips,
         folder,
         audio_tracks,
         record,
@@ -1078,17 +1118,17 @@ fn finish(
             "mp4",
         ])
         .arg(&path);
-    progress(Progress::Concat {
-        processed: None,
-        duration,
-    });
-    run_with_progress(&mut command, operation, None, |elapsed| {
+    let mut report = |processed| {
         progress(Progress::Concat {
-            processed: Some(elapsed.min(duration)),
+            processed,
             duration,
-        });
+            detail: format!("対象動画 {clips}本"),
+        })
+    };
+    report(None);
+    run_with_progress(&mut command, operation, None, |elapsed| {
+        report(Some(elapsed.min(duration)));
     })?;
-    progress(Progress::Verify);
     Ok(path)
 }
 
@@ -1117,20 +1157,33 @@ fn packets(
     clip: Option<&Clip>,
     hash: bool,
     operation: Option<&Operation>,
+    on_time: impl FnMut(f64),
 ) -> Result<[Vec<Packet>; 2], RenderError> {
     let indexes = [
         Some(clip.map_or(0, Clip::video_index)),
         clip.map_or(Some(1), Clip::audio_index),
     ];
-    let mut tracks = packet_tracks(path, &indexes, hash, operation)?.into_iter();
+    let mut tracks =
+        packet_tracks_with_progress(path, &indexes, hash, operation, on_time)?.into_iter();
     Ok([tracks.next().unwrap(), tracks.next().unwrap()])
 }
 
+#[cfg(test)]
 fn packet_tracks(
     path: &Path,
     indexes: &[Option<usize>],
     hash: bool,
     operation: Option<&Operation>,
+) -> Result<Vec<Vec<Packet>>, RenderError> {
+    packet_tracks_with_progress(path, indexes, hash, operation, |_| {})
+}
+
+fn packet_tracks_with_progress(
+    path: &Path,
+    indexes: &[Option<usize>],
+    hash: bool,
+    operation: Option<&Operation>,
+    on_time: impl FnMut(f64),
 ) -> Result<Vec<Vec<Packet>>, RenderError> {
     check_cancelled(operation)?;
     let mut command = media::ffprobe()?;
@@ -1150,7 +1203,7 @@ fn packet_tracks(
         command.args(["-of", "compact=p=1:nk=0", "-i"]).arg(path),
         operation,
         None,
-        |stdout| parse_packets(stdout, indexes),
+        |stdout| parse_packets(stdout, indexes, on_time),
         |tool, stderr| RenderError::process(tool, stderr, None),
     )?;
     if invalid {
@@ -1176,6 +1229,7 @@ fn aac_timing(stream: &str) -> Option<(usize, u32, f64)> {
 fn parse_packets(
     reader: impl BufRead,
     indexes: &[Option<usize>],
+    mut on_time: impl FnMut(f64),
 ) -> io::Result<(Vec<Vec<Packet>>, bool)> {
     let track_for = |index| {
         indexes
@@ -1232,6 +1286,14 @@ fn parse_packets(
         let Some(track) = index.and_then(track_for) else {
             continue;
         };
+        // Only the first selected stream supplies the clock. A missing
+        // DTS may invalidate the copy without preventing measurement.
+        if track == 0
+            && !flags.contains('D')
+            && let Some(time) = pts.filter(|v| v.is_finite())
+        {
+            on_time(time);
+        }
         let (Some(pts), Some(dts), Some(length)) = (pts, dts, length) else {
             invalid = true;
             continue;
@@ -1266,7 +1328,9 @@ fn verify_output(
     tolerance: f64,
     record: &str,
     operation: Option<&Operation>,
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<media::Probe, RenderError> {
+    progress(Progress::Verify);
     let output = media::probe_with_operation(path, operation).map_err(RenderError::verification)?;
     if output.streams.len() != 1 + audio_tracks
         || number(&output.format, "duration")
@@ -1308,8 +1372,18 @@ fn verify_output(
     // not publish that copy: retry with source packet/frame diagnostics.
     let frames = media::run_streaming(&mut decode, operation, |reader| {
         let mut frames = None;
+        let mut latest = None;
         for line in reader.lines() {
-            if let Some(count) = line?.strip_prefix("frame=") {
+            let line = line?;
+            if let Some(seconds) = elapsed_seconds(&line, &mut latest) {
+                progress(Progress::Timed {
+                    label: "出力を検証中",
+                    detail: "デコード検査".into(),
+                    processed: Some(seconds.min(duration)),
+                    duration,
+                });
+            }
+            if let Some(count) = line.strip_prefix("frame=") {
                 frames = count.trim().parse::<u64>().ok();
             }
         }
@@ -1330,8 +1404,22 @@ fn verify_join_clock(
     audio: bool,
     fps: (u32, u32),
     operation: Option<&Operation>,
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<(), RenderError> {
-    let mut streams = packets(path, None, false, operation)?;
+    let duration = ends.last().copied().unwrap_or_default();
+    let mut streams = packets(
+        path,
+        None,
+        false,
+        operation,
+        timed_progress(
+            progress,
+            "出力を検証中",
+            "結合位置の時刻と音声同期",
+            0.,
+            duration,
+        ),
+    )?;
     let frame_time = f64::from(fps.1) / f64::from(fps.0);
     for (index, track) in streams.iter_mut().enumerate().take(1 + usize::from(audio)) {
         check_cancelled(operation)?;
@@ -1382,7 +1470,8 @@ mod tests {
                       stream|index=1|codec_name=aac|sample_rate=48000|start_time=0.000000|duration=2.000000\n\
                       stream|index=2|codec_name=aac|sample_rate=48000|start_time=0.000000|duration=2.000000\n\
                       stream|index=3|codec_name=aac|sample_rate=44100|start_time=1.000000|duration=1.940000\n";
-        let (tracks, invalid) = parse_packets(&probe[..], &[Some(3), Some(1), Some(2)]).unwrap();
+        let (tracks, invalid) =
+            parse_packets(&probe[..], &[Some(3), Some(1), Some(2)], |_| {}).unwrap();
         assert!(!invalid);
         for (track, end) in tracks.iter().zip([2.94, 2.0, 2.0]) {
             assert!((track[0].pts + track[0].length - end).abs() < 0.000_001);
@@ -1401,11 +1490,56 @@ mod tests {
                  packet|stream_index=1|pts_time=1.984000|dts_time=1.984000|duration_time=0.021333{padding}\n\
                  stream|index=1|codec_name={codec}|sample_rate=48000|start_time=0.000000|duration=2.000000\n"
             );
-            let (tracks, invalid) = parse_packets(probe.as_bytes(), &[Some(1)]).unwrap();
+            let (tracks, invalid) = parse_packets(probe.as_bytes(), &[Some(1)], |_| {}).unwrap();
             assert!(!invalid);
             assert_eq!(tracks[0][0].length, 0.021333);
             assert_eq!(tracks[0][1].length, 0.021333);
         }
+    }
+
+    #[test]
+    fn measures_only_the_selected_track_relative_to_its_start() {
+        let probe = b"packet|stream_index=1|pts_time=80|dts_time=80|duration_time=1\n\
+                      packet|stream_index=2|pts_time=8|dts_time=8|duration_time=1\n\
+                      packet|stream_index=2|pts_time=12|dts_time=12|duration_time=1\n";
+        let mut events = Vec::new();
+        parse_packets(
+            &probe[..],
+            &[Some(2), Some(1)],
+            timed_progress(
+                &mut |event| events.push(event),
+                "映像を検査中",
+                "映像.mp4",
+                10.,
+                100.,
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            events.first(),
+            Some(Progress::Timed {
+                processed: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(Progress::Timed {
+                processed: Some(2.),
+                duration: 100.,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn missing_dts_rejects_copy_but_does_not_hide_later_packet_times() {
+        let probe = b"packet|stream_index=0|pts_time=0|dts_time=N/A|duration_time=1\n\
+                      packet|stream_index=0|pts_time=1|dts_time=1|duration_time=1\n";
+        let mut times = Vec::new();
+        let (_, invalid) = parse_packets(&probe[..], &[Some(0)], |pts| times.push(pts)).unwrap();
+        assert!(invalid);
+        assert_eq!(times.last(), Some(&1.));
     }
 
     #[test]
@@ -1607,7 +1741,7 @@ mod tests {
         let mut plan = Plan::for_export(&clips, requests, &warnings).unwrap();
         assert_eq!(plan.date.as_deref(), Some("2025-11-19"));
         let operation = Operation::default();
-        let method = ExportMethod::prepare(&mut plan, &operation).unwrap();
+        let method = ExportMethod::prepare(&mut plan, &operation, &mut |_| {}).unwrap();
         assert!(matches!(method, ExportMethod::Copy));
         let stage = tempfile::tempdir_in(directory.path()).unwrap();
         let path = directory.path().canonicalize().unwrap().join("merged.mp4");
@@ -1615,7 +1749,9 @@ mod tests {
         destination
             .verify_overwrite(&clips, &plan, Some(&operation))
             .unwrap();
-        let video = method.select_video(GpuMode::Enabled, &operation).unwrap();
+        let video = method
+            .select_video(GpuMode::Enabled, &operation, &mut |_| {})
+            .unwrap();
         assert!(matches!(video, Video::Copy));
         let rendered = method
             .render(&plan, stage.path(), &video, &operation, |_| {})
@@ -1696,23 +1832,38 @@ mod tests {
             updates.push(event);
         })
         .unwrap();
+        assert!(updates.iter().any(|event| matches!(event,
+            Progress::Timed { label:"コピー元の映像と音声を読み取り中", processed:Some(time), duration:3., .. }
+            if *time > 0. && *time < 3.
+        )));
         assert_eq!(
-            updates.first(),
+            updates
+                .iter()
+                .find(|event| matches!(event, Progress::Concat { .. })),
             Some(&Progress::Concat {
                 processed: None,
                 duration: 2.0,
+                detail: "対象動画 1本".into(),
             })
         );
         assert!(updates.iter().any(|update| matches!(
             update,
-            Progress::Concat { processed: Some(time), duration: 2.0 } if *time > 0.0 && *time <= 2.0
+            Progress::Concat { processed: Some(time), duration: 2.0, .. } if *time > 0.0 && *time <= 2.0
         )));
         assert!(
             !updates
                 .iter()
                 .any(|update| matches!(update, Progress::Encode { .. }))
         );
-        assert_eq!(updates.last(), Some(&Progress::Verify));
+        let verify = updates
+            .iter()
+            .position(|event| *event == Progress::Verify)
+            .unwrap();
+        assert!(updates[verify..].iter().any(|update| matches!(update,
+            Progress::Timed { label: "出力を検証中", processed: Some(time), duration, .. }
+            if *time > 0. && *time <= *duration
+        )));
+        assert!(!updates.contains(&Progress::Save));
         let record: Value = serde_json::from_str(&output.record).unwrap();
         assert_eq!(
             record["adopted"][0]["sourceRange"],
@@ -1768,7 +1919,7 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
-        assert!(Encode::new(&plan, "変換テスト".into(), None).is_err());
+        assert!(Encode::new(&plan, "変換テスト".into(), None, &mut |_| {}).is_err());
         let stage = tempfile::tempdir().unwrap();
         let result = copy(&plan, stage.path(), None, |_| {}).unwrap();
         let probe = media::probe(&result.path).unwrap();
@@ -1804,7 +1955,7 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
-        let settings = Encode::new(&plan, "変換テスト".into(), None).unwrap();
+        let settings = Encode::new(&plan, "変換テスト".into(), None, &mut |_| {}).unwrap();
         let stage = tempfile::tempdir().unwrap();
         let output = encode(&plan, stage.path(), &settings, &Video::Cpu, None, |_| {}).unwrap();
         let pixels = media::run(output_command().unwrap().arg("-i").arg(output.path).args([
@@ -1853,7 +2004,8 @@ mod tests {
         ])).unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(needs_encoding(&plan).is_some());
-        let settings = Encode::new(&plan, needs_encoding(&plan).unwrap(), None).unwrap();
+        let settings =
+            Encode::new(&plan, needs_encoding(&plan).unwrap(), None, &mut |_| {}).unwrap();
         let operation = Operation::default();
         let cancelled_stage = tempfile::tempdir().unwrap();
         let cancelled = encode(
@@ -1893,24 +2045,40 @@ mod tests {
             },
         )
         .unwrap();
+        // At 25 fps the requested 3.41 seconds become 85 frames.
+        let output_duration = 85. / 25.;
+        let probe = media::probe(&result.path).unwrap();
+        assert_eq!(number(&probe.streams[0], "duration"), Some(output_duration));
         assert_eq!(
             updates.first(),
             Some(&Progress::Encode {
                 processed: None,
-                duration: plan.duration,
+                duration: output_duration,
+                detail: format!(
+                    "1 / 3 区間目：{}",
+                    plan.adopted_edits().next().unwrap().clip.name
+                ),
             })
         );
         assert!(updates.iter().any(|update| matches!(
             update,
-            Progress::Encode { processed: Some(time), duration }
-                if *duration == plan.duration && *time > 0.0 && *time < *duration
+            Progress::Encode { processed: Some(time), duration, .. }
+                if *duration == output_duration && *time > 0.0 && *time < *duration
         )));
         assert!(updates.iter().any(|update| matches!(
             update,
-            Progress::Concat { processed: Some(time), duration }
-                if *duration == plan.duration && *time > 0.0 && *time <= *duration
+            Progress::Concat { processed: Some(time), duration, .. }
+                if *duration == output_duration && *time > 0.0 && *time <= *duration
         )));
-        assert_eq!(updates.last(), Some(&Progress::Verify));
+        let verify = updates
+            .iter()
+            .position(|event| *event == Progress::Verify)
+            .unwrap();
+        assert!(updates[verify..].iter().any(|update| matches!(update,
+            Progress::Timed { label: "出力を検証中", processed: Some(time), duration, .. }
+            if *time > 0. && *time <= *duration
+        )));
+        assert!(!updates.contains(&Progress::Save));
         let record: Value = serde_json::from_str(&result.record).unwrap();
         assert_eq!(record["adopted"].as_array().unwrap().len(), 3);
         assert_eq!(record["excluded"][0]["ranges"][0]["reason"], "手ブレ");

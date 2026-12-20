@@ -63,7 +63,7 @@ fn preserves_hevc_and_recovers_original_aac_after_a_bad_size() {
     let original = fs::read(&path).unwrap();
     let mut plan = cut(input.path(), &[(1.2, 1.7)]);
     let op = Operation::default();
-    let partial = Partial::new(&mut plan, "cut".into(), Some(&op)).unwrap();
+    let partial = Partial::new(&mut plan, "cut".into(), Some(&op), &mut |_| {}).unwrap();
     let approval = partial.approval.as_ref().unwrap();
     assert!(
         approval
@@ -72,7 +72,7 @@ fn preserves_hevc_and_recovers_original_aac_after_a_bad_size() {
             .any(|line| line.contains("1.700000 ～ 1.920000"))
     );
     assert!(approval.changes.iter().any(|line| line.contains("回収")));
-    let video = Video::select(GpuMode::Enabled, partial.target(), &op).unwrap();
+    let video = Video::select(GpuMode::Enabled, partial.target(), &op, &mut |_| {}).unwrap();
     assert!(matches!(video, Video::Hevc));
     let folder = tempfile::tempdir().unwrap();
     let rendered = partial
@@ -110,7 +110,7 @@ fn preserves_hevc_and_recovers_original_aac_after_a_bad_size() {
     let rms = (error / 1024.).sqrt();
     assert!(rms < 400., "recovery boundary RMS error {rms}");
     assert_eq!(fs::read(path).unwrap(), original);
-    plan.verify().unwrap();
+    plan.verify(|_, _| {}).unwrap();
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn excluded_damage_does_not_force_video_conversion_and_ambiguous_audio_requires_
     let input = tempfile::tempdir().unwrap();
     fixture(&input.path().join("source.mp4"), &[140, 160]);
     let mut plan = cut(input.path(), &[(2.34, 4.48)]);
-    let partial = Partial::new(&mut plan, "cut".into(), None).unwrap();
+    let partial = Partial::new(&mut plan, "cut".into(), None, &mut |_| {}).unwrap();
     assert!(partial.target().is_none());
     assert!(partial.inputs[0].suffix.is_none());
     let folder = tempfile::tempdir().unwrap();
@@ -127,7 +127,9 @@ fn excluded_damage_does_not_force_video_conversion_and_ambiguous_audio_requires_
         .render(&plan, folder.path(), &Video::Copy, None, |_| {})
         .unwrap();
     let mut plan = cut(input.path(), &[(1.2, 1.7)]);
-    let next = ExportMethod::after_copy(&mut plan, "cut".into(), &Operation::default()).unwrap();
+    let next =
+        ExportMethod::after_copy(&mut plan, "cut".into(), &Operation::default(), &mut |_| {})
+            .unwrap();
     assert!(matches!(next, ExportMethod::Encode(_)));
     assert!(next.approval().unwrap().reason.contains("音声"));
     let stage = tempfile::tempdir().unwrap();
@@ -151,8 +153,8 @@ fn wider_conversion_keeps_verified_audio_when_a_cut_is_between_frames() {
     fixture(&input.path().join("source.mp4"), &[140]);
     let mut plan = cut(input.path(), &[(1.207, 1.707)]);
     let op = Operation::default();
-    exclude_bad_video(&mut plan, &op).unwrap();
-    let method = ExportMethod::full(&plan, "HEVC の全体変換".into(), &op).unwrap();
+    exclude_bad_video(&mut plan, &op, &mut |_| {}).unwrap();
+    let method = ExportMethod::full(&plan, "HEVC の全体変換".into(), &op, &mut |_| {}).unwrap();
     let approval = method.approval().unwrap();
     assert_eq!(approval.kind, "full");
     assert!(approval.reason.contains("HEVC"));
@@ -176,7 +178,7 @@ fn wider_conversion_keeps_verified_audio_when_a_cut_is_between_frames() {
             .iter()
             .any(|s| i16::from_le_bytes(*s).unsigned_abs() > 1000)
     );
-    plan.verify().unwrap();
+    plan.verify(|_, _| {}).unwrap();
 }
 
 fn verify_audio(path: &Path, removed: f64, expected_samples: usize) -> Vec<u8> {
@@ -226,7 +228,7 @@ fn never_inserts_aac_padding_before_a_copyable_section() {
     // The second section starts on both a video key and an AAC boundary.
     // The first one ends 256 samples into an AAC frame.
     let mut plan = cut(input.path(), &[(1.2, 1.92)]);
-    let partial = Partial::new(&mut plan, "cut".into(), None).unwrap();
+    let partial = Partial::new(&mut plan, "cut".into(), None, &mut |_| {}).unwrap();
     assert!(partial.target().is_none());
     let folder = tempfile::tempdir().unwrap();
     let output = partial
@@ -270,7 +272,7 @@ fn a_missing_aac_frame_is_silent_without_shifting_later_audio() {
     let audio = packet_tracks(&path, &[Some(1)], false, None).unwrap();
     assert!(audio[0].iter().any(|p| p.length > 0.04));
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
     assert!(
         method
             .approval()
@@ -280,7 +282,7 @@ fn a_missing_aac_frame_is_silent_without_shifting_later_audio() {
             .any(|s| s.contains("無音"))
     );
     let stage = tempfile::tempdir().unwrap();
-    let video = method.select_video(GpuMode::Off, &op).unwrap();
+    let video = method.select_video(GpuMode::Off, &op, &mut |_| {}).unwrap();
     let rendered = method
         .render(&plan, stage.path(), &video, &op, |_| {})
         .unwrap();
@@ -310,7 +312,7 @@ fn a_missing_aac_frame_is_silent_without_shifting_later_audio() {
         90
     );
     let mut trimmed = cut(input.path(), &[(2.0, 4.0)]);
-    let result = Partial::new(&mut trimmed, "cut".into(), None).unwrap();
+    let result = Partial::new(&mut trimmed, "cut".into(), None, &mut |_| {}).unwrap();
     assert!(result.target().is_none());
 }
 
@@ -337,7 +339,7 @@ fn preserves_good_frames_and_removes_unreadable_video_with_or_without_audio() {
     let original = fs::read(&path).unwrap();
     let mut plan = cut(input.path(), &[(0.32, 0.64)]);
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
     let expected = [
         Span {
             start: 0.,
@@ -389,8 +391,8 @@ fn wider_conversion_does_not_decode_excluded_damage() {
     break_packet(&path, 0, 218..224);
     let mut plan = cut(input.path(), &[(0.307, 0.627), (1.21, 1.24)]);
     let op = Operation::default();
-    exclude_bad_video(&mut plan, &op).unwrap();
-    let method = ExportMethod::full(&plan, "HEVC の全体変換".into(), &op).unwrap();
+    exclude_bad_video(&mut plan, &op, &mut |_| {}).unwrap();
+    let method = ExportMethod::full(&plan, "HEVC の全体変換".into(), &op, &mut |_| {}).unwrap();
     assert_eq!(method.approval().unwrap().kind, "full");
     assert!((plan.duration - 3.96).abs() < 1e-6);
     let stage = tempfile::tempdir().unwrap();
@@ -411,7 +413,10 @@ fn refuses_to_export_if_all_retained_video_is_bad() {
     fixture(&path, &[]);
     break_packet(&path, 0, 218..224);
     let mut plan = cut(input.path(), &[(0., 4.36)]);
-    assert!(ExportMethod::after_copy(&mut plan, "cut".into(), &Operation::default()).is_err());
+    assert!(
+        ExportMethod::after_copy(&mut plan, "cut".into(), &Operation::default(), &mut |_| {})
+            .is_err()
+    );
 }
 
 #[test]
@@ -423,7 +428,7 @@ fn automatic_exclusions_alone_do_not_require_reencoding() {
     break_packet(&path, 0, 48..64);
     let mut plan = cut(input.path(), &[(0.32, 0.64)]);
     let op = Operation::default();
-    let render = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
     assert!(matches!(render, ExportMethod::Copy));
     let mut pending = crate::Pending {
         plan,
@@ -484,7 +489,7 @@ fn fractional_rate_damaged_tail_does_not_leave_a_sub_frame_sliver() {
     break_packet(&path, 0, 56..58);
     let mut plan = cut(input.path(), &[(0., 10010. / 30000.)]);
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
     assert_eq!(plan.edits[0].kept.len(), 1);
     assert_eq!(method.approval().unwrap().kind, "exclude");
     let stage = tempfile::tempdir().unwrap();
@@ -525,7 +530,7 @@ fn matroska_millisecond_rounding_does_not_block_an_ordinary_cut() {
     let mut plan = cut(input.path(), &[(0.612, 1.421)]);
     assert_eq!(plan.edits[0].clip.audio().unwrap()["time_base"], "1/1000");
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
     assert_eq!(method.approval().unwrap().kind, "full");
     let stage = tempfile::tempdir().unwrap();
     let output = method
@@ -550,7 +555,7 @@ fn padding_at_a_cut_cannot_shift_a_different_source() {
     ]))
     .unwrap();
     let mut plan = Plan::for_export(&clips, edits, &[]).unwrap();
-    let partial = Partial::new(&mut plan, "cut".into(), None).unwrap();
+    let partial = Partial::new(&mut plan, "cut".into(), None, &mut |_| {}).unwrap();
     assert!(partial.continuous(0));
     let stage = tempfile::tempdir().unwrap();
     let result = partial
@@ -574,14 +579,14 @@ fn copy_verification_catches_decoder_that_skips_pictures_without_failing() {
     fs::write(&path, bytes).unwrap();
     let mut plan = cut(input.path(), &[(0.32, 0.64)]);
     let op = Operation::default();
-    let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let method = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
     assert!(matches!(method, ExportMethod::Copy));
     let stage = tempfile::tempdir().unwrap();
     assert!(matches!(
         method.render(&plan, stage.path(), &Video::Copy, &op, |_| {}),
         Err(RenderError::Invalid(_))
     ));
-    let next = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let next = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
     assert!(
         next.approval()
             .unwrap()
@@ -601,7 +606,7 @@ fn between_frame_trim_keeps_hevc_and_recovers_the_audio_on_the_actual_cut_clock(
     fixture(&path, &[140]);
     let mut plan = cut(input.path(), &[(1.207, 1.707)]);
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
     let approval = method.approval().unwrap();
     assert_eq!(approval.kind, "partial", "{}", approval.reason);
     assert!(
@@ -611,7 +616,7 @@ fn between_frame_trim_keeps_hevc_and_recovers_the_audio_on_the_actual_cut_clock(
             .any(|s| s.contains("1.720000 ～ 1.920000"))
     );
     assert!(approval.changes.iter().any(|s| s.contains("回収")));
-    let video = method.select_video(GpuMode::Off, &op).unwrap();
+    let video = method.select_video(GpuMode::Off, &op, &mut |_| {}).unwrap();
     assert!(matches!(video, Video::Hevc));
     let stage = tempfile::tempdir().unwrap();
     let rendered = method
@@ -685,7 +690,7 @@ fn merge_preserves_larger_hevc_in_either_order_after_individual_trim_and_repair(
         )
         .unwrap();
         let op = Operation::default();
-        let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+        let method = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
         let approval = method.approval().unwrap();
         assert_eq!(approval.kind, "partial", "{}", approval.reason);
         assert!(
@@ -701,7 +706,7 @@ fn merge_preserves_larger_hevc_in_either_order_after_individual_trim_and_repair(
                 .any(|s| s.contains("large.mp4") && s.contains("1.400000 ～ 2.000000"))
         );
         assert!(approval.changes.iter().any(|s| s.contains("自動除外")));
-        let video = method.select_video(GpuMode::Off, &op).unwrap();
+        let video = method.select_video(GpuMode::Off, &op, &mut |_| {}).unwrap();
         let stage = tempfile::tempdir().unwrap();
         let output = method
             .render(&plan, stage.path(), &video, &op, |_| {})
@@ -728,9 +733,9 @@ fn h264_cuts_resume_copying_at_the_next_key() {
     video_only(&source, "libx264", "160x96", 25);
     let mut plan = cut(input.path(), &[(0.61, 1.39)]);
     let op = Operation::default();
-    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
     assert_eq!(method.approval().unwrap().kind, "partial");
-    let video = method.select_video(GpuMode::Off, &op).unwrap();
+    let video = method.select_video(GpuMode::Off, &op, &mut |_| {}).unwrap();
     let stage = tempfile::tempdir().unwrap();
     let output = method
         .render(&plan, stage.path(), &video, &op, |_| {})
@@ -788,11 +793,11 @@ fn faster_clip_sets_the_equal_resolution_merge_clock_without_shifting_its_audio(
     )
     .unwrap();
     let op = Operation::default();
-    let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let method = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
     let approval = method.approval().unwrap();
     assert_eq!(approval.kind, "partial", "{}", approval.reason);
     let stage = tempfile::tempdir().unwrap();
-    let video = method.select_video(GpuMode::Off, &op).unwrap();
+    let video = method.select_video(GpuMode::Off, &op, &mut |_| {}).unwrap();
     let out = method
         .render(&plan, stage.path(), &video, &op, |_| {})
         .unwrap();
@@ -888,14 +893,14 @@ fn whole_clip_aac_padding_never_delays_the_next_tone() {
         )
         .unwrap();
         let stage = tempfile::tempdir().unwrap();
-        let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+        let method = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
         assert!(matches!(method, ExportMethod::Copy));
         assert!(matches!(
             method.render(&plan, stage.path(), &Video::Copy, &op, |_| {}),
             Err(RenderError::Invalid(_))
         ));
-        let method = ExportMethod::after_copy(&mut plan, "join".into(), &op).unwrap();
-        let video = method.select_video(GpuMode::Off, &op).unwrap();
+        let method = ExportMethod::after_copy(&mut plan, "join".into(), &op, &mut |_| {}).unwrap();
+        let video = method.select_video(GpuMode::Off, &op, &mut |_| {}).unwrap();
         assert!(matches!(video, Video::Copy));
         let stage = tempfile::tempdir().unwrap();
         let rendered = method
@@ -962,7 +967,7 @@ fn staging_the_edges_first_preserves_the_picture_sequence_and_audio_clock() {
         .unwrap();
         let mut plan = Plan::for_export(&clips, requests, &[]).unwrap();
         let op = Operation::default();
-        let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+        let method = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
         let ExportMethod::Partial(partial) = &method else {
             panic!("must preserve large pictures")
         };
@@ -1030,8 +1035,8 @@ fn staging_the_edges_first_preserves_the_picture_sequence_and_audio_clock() {
             assert!(phase > 1800., "{length} {start} {phase}");
         }
         if !partial.continuous(0) {
-            let actual = packets(&result.path, None, true, None).unwrap();
-            let original = packets(&small, None, true, None).unwrap();
+            let actual = packets(&result.path, None, true, None, |_| {}).unwrap();
+            let original = packets(&small, None, true, None, |_| {}).unwrap();
             verify_packets(&original[1], &actual[1][..original[1].len()], 0.).unwrap();
         }
     }

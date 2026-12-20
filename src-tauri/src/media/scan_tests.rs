@@ -44,7 +44,7 @@ fn fixture(path: &Path, encoder: &[&str], dark: &str) -> (Vec<u8>, Vec<usize>) {
 fn detect(path: &Path, bytes: &[u8]) -> scan::CapScan {
     fs::write(path, bytes).unwrap();
     let (input, _) = clip(path.parent().unwrap(), path.to_owned(), 0).unwrap();
-    let result = scan_caps(&input, Some(&Operation::default()), |_| {}).unwrap();
+    let result = scan_caps(&input, Some(&Operation::default()), |_| {}, &mut |_| {}).unwrap();
     assert_eq!(fs::read(path).unwrap(), bytes);
     result
 }
@@ -72,11 +72,18 @@ fn resumes_at_the_next_keyframe_without_joining_caps_across_damage() {
     // Cancellation during the retry cannot turn partial results into edits.
     let (source, _) = clip(dir.path(), path.clone(), 0).unwrap();
     let op = Operation::default();
-    let cancelled = scan_caps(&source, Some(&op), |time| {
-        if time >= 4. {
-            op.cancel();
-        }
-    });
+    let mut recovery = Vec::new();
+    let cancelled = scan_caps(
+        &source,
+        Some(&op),
+        |time| {
+            if time >= 4. {
+                op.cancel();
+            }
+        },
+        &mut |event| recovery.push(event),
+    );
+    assert!(recovery.iter().any(|event| matches!(event, crate::Progress::Timed {processed:Some(time),duration, ..} if *time > 0. && time < duration)));
     assert_eq!(cancelled.unwrap_err(), crate::operation::CANCELLED);
     let edits = serde_json::from_value(serde_json::json!([{"id":0,"exclusions":[
         {"kind":"unscanned","start":lost,"end":4.},

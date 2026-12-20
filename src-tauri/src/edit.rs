@@ -285,8 +285,9 @@ impl Plan {
         changes
     }
 
-    pub(crate) fn verify(&self) -> Result<(), String> {
-        for edit in &self.edits {
+    pub(crate) fn verify(&self, mut on_clip: impl FnMut(usize, &Clip)) -> Result<(), String> {
+        for (index, edit) in self.edits.iter().enumerate() {
+            on_clip(index, &edit.clip);
             edit.clip.verify()?;
         }
         Ok(())

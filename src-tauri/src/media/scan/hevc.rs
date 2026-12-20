@@ -89,10 +89,16 @@ pub(super) fn recover(
     clip: &Clip,
     operation: Option<&Operation>,
     packets: &mut [Picture],
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<(), String> {
-    if !packets.iter().any(|p| p.key && p.luma.is_none()) {
+    let total = packets.iter().filter(|p| p.key && p.luma.is_none()).count();
+    if total == 0 {
         return Ok(());
     }
+    progress(Progress::step(
+        "読み取れなかった映像の位置を確認中",
+        &clip.name,
+    ));
     let regions = container_metadata(&clip.path)
         .map_err(|e| e.to_string())?
         .media_data;
@@ -133,8 +139,19 @@ pub(super) fn recover(
         .collect();
     verified.sort_unstable();
     let mut last_end = 0;
+    let mut completed = 0;
     for group in packets.chunk_by_mut(|_, p| !p.key) {
         check_cancelled(operation)?;
+        if group[0].key && group[0].luma.is_none() {
+            progress(Progress::Counted {
+                label: "読み取れなかった映像を再検査中",
+                detail: clip.name.clone(),
+                completed,
+                total,
+                unit: "区間",
+            });
+            completed += 1;
+        }
         let Some((pos, size)) = group[0].location else {
             continue;
         };

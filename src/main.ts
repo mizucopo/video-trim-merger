@@ -17,6 +17,7 @@ type Folder = { root: string; clips: Clip[]; warnings: string[] };
 type ScannedClip = { id: number; ranges: Range[]; unscanned?: Range[]; error?: string | null };
 type Scan = { clips: ScannedClip[] };
 type ScanProgress = {
+  stage: "scan";
   index: number;
   count: number;
   name: string;
@@ -41,10 +42,22 @@ type ExportResult = SavedExport | { retry: Reencode };
 type FileFailure = { name: string; reason: string };
 type DropResult = { clips: Clip[]; failures: FileFailure[] };
 type TrashResult = { movedIds: number[]; failures: FileFailure[] };
-type ExportProgress =
-  | { stage: "preparing" | "verify" | "save" }
-  | { stage: "gpu_unavailable"; reason: string }
-  | { stage: "concat" | "encode"; processed: number | null; duration: number };
+type TimedProgress = { processed: number | null; duration: number };
+type ProgressUpdate =
+  | ScanProgress
+  | { stage: "select_destination" | "verify" | "save" }
+  | { stage: "step"; label: string; detail: string }
+  | ({ stage: "timed"; label: string; detail: string } & TimedProgress)
+  | {
+      stage: "counted";
+      label: string;
+      detail: string;
+      completed: number;
+      total: number;
+      unit: string;
+    }
+  | { stage: "gpu_unavailable"; reason: string; retry: boolean }
+  | ({ stage: "concat" | "encode"; detail?: string } & TimedProgress);
 type Operation = {
   id: string;
   name: string;
@@ -117,6 +130,7 @@ const ui = {
   status: element("p", "status"),
   progress: element("div", "task-progress"),
   progressLabel: element("span", "progress-label"),
+  progressScope: element("span", "progress-scope"),
   progressPercent: element("span", "progress-percent"),
   progressBar: element("progress", "progress-bar"),
   progressDetail: element("p", "progress-detail"),
@@ -223,6 +237,7 @@ function status(message = "", error = false): void {
 
 function showProgress(label: string, percentage: number | null = null, detail = ""): void {
   if (ui.progressLabel.textContent !== label) ui.progressLabel.textContent = label;
+  ui.progressScope.hidden = percentage === null || percentage === 100;
   ui.progressPercent.textContent = percentage === null ? "" : `${percentage}%`;
   if (percentage === null) ui.progressBar.removeAttribute("value");
   else ui.progressBar.value = percentage;
@@ -243,8 +258,14 @@ function measuredPercent(processed: number | null, duration: number): number | n
 }
 
 function progressTime(processed: number | null, duration: number): string {
-  const elapsed = processed === null ? "—" : formatTime(processed, true);
-  return `${elapsed} / ${formatTime(duration, true)}`;
+  if (!Number.isFinite(duration) || duration <= 0) return "";
+  const total = formatTime(duration, true);
+  if (processed === null || !Number.isFinite(processed)) return `全${total}`;
+  return `${formatTime(Math.min(processed, duration), true)} / ${total}`;
+}
+
+function selectedVideosDetail(): string {
+  return order.length === 1 ? (selectedClips()[0]?.name ?? "") : `選択した${order.length}本`;
 }
 
 function showFinalizing(operation: Operation): void {
@@ -254,11 +275,10 @@ function showFinalizing(operation: Operation): void {
   status("出力を確定中…");
 }
 
-async function invokeWithProgress<Result, Update extends ScanProgress | ExportProgress>(
+async function invokeWithProgress<Result>(
   command: string,
   name: string,
   args: Record<string, unknown>,
-  update: (value: Update) => void,
 ): Promise<Result> {
   const operation: Operation = {
     id: crypto.getRandomValues(new Uint32Array(2)).join("-"),
@@ -266,14 +286,21 @@ async function invokeWithProgress<Result, Update extends ScanProgress | ExportPr
     phase: "starting",
   };
   activeOperation = operation;
-  const progress = new Channel<Update>((value) => {
-    // The first update confirms that the backend has registered this invocation.
+  const update = progressHandler();
+  const progress = new Channel<ProgressUpdate>((value) => {
+    // The native picker runs before the backend registers a cancellable operation.
+    if (value.stage === "select_destination") {
+      ui.progress.hidden = true;
+      status("保存先の確認待ちです。");
+      return;
+    }
     const starting = operation.phase === "starting";
     if (starting) {
+      if (command === "prepare_export") status();
       operation.phase = "running";
       gui.setStopAction(cancelOperation);
     }
-    if ("stage" in value && value.stage === "save") showFinalizing(operation);
+    if (value.stage === "save") showFinalizing(operation);
     else if (operation.phase === "running") {
       update(value);
       // The initiating button is disabled. Give the stop dialog a focus target to return to.
@@ -1166,20 +1193,10 @@ function applyScanResults(scan: Scan): void {
 ui.scan.addEventListener("click", () => {
   void run("", async () => {
     status();
-    const label = "レンズキャップ区間をスキャン中";
-    showProgress(label);
-    const scan = await invokeWithProgress<Scan, ScanProgress>(
-      "scan_caps",
-      "レンズキャップ区間のスキャン",
-      { ids: order },
-      (update) => {
-        showProgress(
-          label,
-          measuredPercent(update.scanned, update.total),
-          `${update.index} / ${update.count} 本目：${update.name}（${progressTime(update.processed, update.duration)}）`,
-        );
-      },
-    );
+    showProgress("レンズキャップ区間のスキャンを開始中", null, selectedVideosDetail());
+    const scan = await invokeWithProgress<Scan>("scan_caps", "レンズキャップ区間のスキャン", {
+      ids: order,
+    });
     applyScanResults(scan);
   });
 });
@@ -1287,6 +1304,65 @@ function approveReencode(reencode: Reencode, fallback = false): Promise<boolean>
   );
 }
 
+function progressHandler(): (update: ProgressUpdate) => void {
+  let encoding = "エンコード中";
+  const selection = selectedVideosDetail();
+  return (update) => {
+    switch (update.stage) {
+      case "scan": {
+        const clipTime = progressTime(update.processed, update.duration);
+        const totalTime =
+          update.count > 1 && update.scanned !== null
+            ? `　合計 ${progressTime(update.scanned, update.total)}`
+            : "";
+        showProgress(
+          "レンズキャップ区間をスキャン中",
+          measuredPercent(update.scanned, update.total),
+          `${update.index} / ${update.count} 本目：${update.name}（${clipTime}）${totalTime}`,
+        );
+        break;
+      }
+      case "step":
+        showProgress(update.label, null, update.detail || selection);
+        break;
+      case "counted": {
+        const { label, detail, completed, total, unit } = update;
+        const counts = `${total}${unit}のうち${completed}${unit}完了`;
+        showProgress(
+          label,
+          measuredPercent(completed, total),
+          [counts, detail].filter(Boolean).join("　"),
+        );
+        break;
+      }
+      case "gpu_unavailable":
+        encoding = update.retry ? "CPUで再処理中" : "CPUでエンコード中";
+        showProgress("CPUに切り替え中", null, update.reason);
+        break;
+      case "timed":
+      case "concat":
+      case "encode": {
+        const label =
+          update.stage === "timed"
+            ? update.label
+            : update.stage === "concat"
+              ? "動画を連結中"
+              : encoding;
+        const { processed, duration, detail } = update;
+        showProgress(
+          label,
+          measuredPercent(processed, duration),
+          [detail || selection, progressTime(processed, duration)].filter(Boolean).join("　"),
+        );
+        break;
+      }
+      case "verify":
+        showProgress("出力を検証中", null, selection);
+        break;
+    }
+  };
+}
+
 async function exportVideo(mode: ExportMode, reason?: string): Promise<ExportResult> {
   const name = {
     copy: "再エンコードなしの連結",
@@ -1295,42 +1371,11 @@ async function exportVideo(mode: ExportMode, reason?: string): Promise<ExportRes
     full: "全体の再エンコード",
   }[mode];
   status(reason ? `${name}を開始します。\n${reason}` : "");
-  showProgress("書き出しを準備中");
-  let cpuFallback = false;
-  return invokeWithProgress<ExportResult, ExportProgress>(
-    "export_video",
-    name,
-    { partial: mode === "partial" || mode === "exclude", reencode: mode === "full" },
-    (update) => {
-      switch (update.stage) {
-        case "preparing":
-          showProgress("書き出しを準備中");
-          break;
-        case "gpu_unavailable":
-          cpuFallback = true;
-          showProgress("CPUで再処理中", null, update.reason);
-          break;
-        case "concat":
-        case "encode":
-          showProgress(
-            update.stage === "concat"
-              ? "動画を連結中"
-              : cpuFallback
-                ? "CPUで再処理中"
-                : "エンコード中",
-            measuredPercent(update.processed, update.duration),
-            progressTime(update.processed, update.duration),
-          );
-          break;
-        case "verify":
-          showProgress("出力を検証中");
-          break;
-        case "save":
-          showProgress("書き出しを保存中");
-          break;
-      }
-    },
-  );
+  showProgress("保存先を確認中", null, selectedVideosDetail());
+  return invokeWithProgress<ExportResult>("export_video", name, {
+    partial: mode === "partial" || mode === "exclude",
+    reencode: mode === "full",
+  });
 }
 
 async function confirmExport(message: string, approve: () => Promise<boolean>): Promise<boolean> {
@@ -1526,18 +1571,14 @@ ui.export.addEventListener("click", () => {
     status(unappliedExclusionsMessage, true);
     return;
   }
-  void run("保存の準備をしています…", async () => {
+  void run(`書き出す動画と保存先を確認中…　${selectedVideosDetail()}`, async () => {
     const edits = selectedEdits();
     const singleClip = edits.length === 1;
-    const plan = await invokeWithProgress<ExportPlan | null, ExportProgress>(
+    const plan = await invokeWithProgress<ExportPlan | null>(
       "prepare_export",
       "書き出しの準備",
       // Keep this decision through retries even if the probe finishes during the save dialog.
       { clips: edits, gpuMode: exportGpuMode() },
-      () => {
-        status();
-        showProgress("書き出しを準備中");
-      },
     );
     if (!plan) {
       status("書き出しを取り消しました。");

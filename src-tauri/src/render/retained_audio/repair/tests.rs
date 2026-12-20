@@ -4,8 +4,14 @@ use super::*;
 fn distinguishes_packet_loss_from_missing_frames_and_invalid_decoder_output() {
     let input =
         "packet|pos=3|size=4\nframe|pkt_pos=3|nb_samples=1024|channels=2\npacket|pos=8|size=5\n";
-    let parse =
-        |text: &str| match_frames(text.as_bytes(), [Some((3, 4)), Some((8, 5))].into_iter(), 2);
+    let parse = |text: &str| {
+        match_frames(
+            text.as_bytes(),
+            [Some((3, 4)), Some((8, 5))].into_iter(),
+            2,
+            |_| {},
+        )
+    };
     assert_eq!(parse(input).unwrap(), [1024, 0]);
     for value in [
         input.replace("packet|pos=8|size=5\n", ""),
@@ -19,6 +25,21 @@ fn distinguishes_packet_loss_from_missing_frames_and_invalid_decoder_output() {
     ] {
         assert!(parse(&value).is_err());
     }
+}
+
+#[test]
+fn audio_progress_counts_only_inspected_packets_before_a_bad_frame() {
+    let input = "packet|pos=3|size=4\nframe|pkt_pos=3|nb_samples=1024|channels=2\n\
+         packet|pos=8|size=5\npacket|pos=13|size=4\nframe|pkt_pos=13|nb_samples=0|channels=2\n";
+    let mut counts = Vec::new();
+    let decoded = match_frames(
+        input.as_bytes(),
+        [Some((3, 4)), Some((8, 5)), Some((13, 4))].into_iter(),
+        2,
+        |completed| counts.push(completed),
+    );
+    assert!(decoded.is_err());
+    assert_eq!(counts, [1, 2]);
 }
 
 fn fixture(path: &Path, audio_duration: &str, no_edit_list: bool) {
@@ -115,7 +136,9 @@ fn fills_only_proven_missing_samples_including_sub_millisecond_and_long_tails() 
         fixture(&path, duration, false);
         let plan = plan(&path);
         let edit = &plan.edits[0];
-        let suffix = super::super::for_full(edit, None).unwrap().unwrap();
+        let suffix = super::super::for_full(edit, None, &mut |_| {}, &edit.clip.name)
+            .unwrap()
+            .unwrap();
         assert_eq!(suffix.gaps.len(), 1);
         assert_eq!(suffix.gaps[0], start..96_000);
         let pcm = read_repaired(edit, &suffix);
@@ -141,7 +164,24 @@ fn preserves_timing_after_unreadable_mp4_and_recovered_adts_packets() {
         });
         let plan = plan(&path);
         let edit = &plan.edits[0];
-        let suffix = super::super::for_full(edit, None).unwrap().unwrap();
+        let mut events = Vec::new();
+        let suffix =
+            super::super::for_full(edit, None, &mut |event| events.push(event), &edit.clip.name)
+                .unwrap()
+                .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Progress::Counted { label: "音声を確認中", detail, completed, total, unit: "パケット" }
+                if detail == "damaged.mp4" && *completed > 0 && completed < total
+        )));
+        assert_eq!(
+            events.iter().any(|event| matches!(
+                event,
+                Progress::Counted { label: "後続の音声を回収中", completed, total, .. }
+                    if *completed > 0 && completed < total
+            )),
+            broken_table
+        );
         assert_eq!(suffix.gaps, [52 * 1024..56 * 1024, 78 * 1024..79 * 1024]);
         assert!(!suffix.affects(Span {
             start: 0.,
@@ -190,7 +230,9 @@ fn handles_loss_at_both_edges_all_frames_and_the_entire_recovered_suffix() {
         });
         let plan = plan(&path);
         let edit = &plan.edits[0];
-        let suffix = super::super::for_full(edit, None).unwrap().unwrap();
+        let suffix = super::super::for_full(edit, None, &mut |_| {}, &edit.clip.name)
+            .unwrap()
+            .unwrap();
         let pcm = read_repaired(edit, &suffix);
         let original = |samples: &[i16]| samples.iter().any(|s| s.unsigned_abs() > 1000);
         if whole {
@@ -218,7 +260,9 @@ fn a_bad_first_sample_size_can_still_have_a_verified_payload_and_clock() {
     fs::write(&path, &data).unwrap();
     let plan = plan(&path);
     let edit = &plan.edits[0];
-    let suffix = super::super::for_full(edit, None).unwrap().unwrap();
+    let suffix = super::super::for_full(edit, None, &mut |_| {}, &edit.clip.name)
+        .unwrap()
+        .unwrap();
     assert!(suffix.gaps.is_empty());
     let pcm = read_repaired(edit, &suffix);
     assert!(pcm[1024..2048].iter().any(|s| s.unsigned_abs() > 1000));

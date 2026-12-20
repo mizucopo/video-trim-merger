@@ -12,6 +12,15 @@ pub(super) enum Piece {
 }
 
 impl Part {
+    fn encodes(&self) -> bool {
+        // For a splice the cut has already been encoded separately.
+        (self.splice.is_none() && matches!(self.video, Track::Encode { .. }))
+            || self
+                .audio
+                .iter()
+                .any(|track| matches!(track, Track::Encode { .. }))
+    }
+
     // Only split on common picture and audio clocks. When that isn't possible,
     // retain the original trim, including any resampling and tail repair.
     pub(super) fn split_for_join(
@@ -141,6 +150,42 @@ impl CheckedParts {
     }
 }
 
+#[derive(Default)]
+struct Pass {
+    processed: f64,
+    duration: f64,
+}
+
+pub(super) struct PartProgress<'a> {
+    pub(super) emit: &'a mut dyn FnMut(Progress),
+    detail: &'a str,
+    pass: &'a Pass,
+}
+
+impl PartProgress<'_> {
+    pub(super) fn report(&mut self, part: &Part, elapsed: Option<f64>) {
+        let duration = self.pass.duration;
+        let processed = elapsed
+            .map(|time| self.pass.processed + time.min(part.duration))
+            .or_else(|| (self.pass.processed > 0.).then_some(self.pass.processed));
+        let detail = self.detail.to_owned();
+        (self.emit)(if part.encodes() {
+            Progress::Encode {
+                processed,
+                duration,
+                detail,
+            }
+        } else {
+            Progress::Timed {
+                label: "区間をコピー中",
+                processed,
+                duration,
+                detail,
+            }
+        });
+    }
+}
+
 impl Partial {
     pub(super) fn prepare_parts(
         &self,
@@ -156,19 +201,33 @@ impl Partial {
             .parts
             .iter()
             .map(|part| match &part.splice {
-                Some(section) => section.prepare(edits[part.source], folder, operation),
+                Some(section) => {
+                    section.prepare(edits[part.source], folder, operation, &mut progress)
+                }
                 None => Ok(None),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut processed = 0.;
         let mut previous = std::mem::take(&mut checked.ready);
+        // Reused parts are rechecked but do not run through either pass again.
+        let mut encoding = Pass::default();
+        let mut copying = Pass::default();
+        for (index, part) in self.parts.iter().enumerate() {
+            if !previous.contains_key(&index) {
+                let pass = if part.encodes() {
+                    &mut encoding
+                } else {
+                    &mut copying
+                };
+                pass.duration += part.duration;
+            }
+        }
         let mut target = self.video.clone();
         if self.in_band {
             target["codec_tag_string"] = splice::tag(&self.video).into();
         }
         let mut order = (0..self.parts.len()).collect::<Vec<_>>();
         order.sort_by_key(|&i| self.parts[i].piece == Piece::Middle);
-        for index in order {
+        for (completed, index) in order.into_iter().enumerate() {
             check_cancelled(operation)?;
             let part = &self.parts[index];
             let edit = edits[part.source];
@@ -177,22 +236,17 @@ impl Partial {
                 Track::Copy(_) => error.independent_of_encoder(),
                 Track::Encode { .. } => error,
             };
-            let report = |elapsed: f64| {
-                let processed = Some(processed + elapsed.min(part.duration));
-                let duration = plan.duration;
-                if self.approval.as_ref().is_some_and(|a| a.kind == "partial") {
-                    Progress::Encode {
-                        processed,
-                        duration,
-                    }
-                } else {
-                    Progress::Concat {
-                        processed,
-                        duration,
-                    }
-                }
-            };
+            let detail = format!(
+                "{}区間のうち{completed}区間完了（{}）",
+                self.parts.len(),
+                edit.clip.name
+            );
             let retained = previous.remove(&index);
+            let pass = if part.encodes() {
+                &mut encoding
+            } else {
+                &mut copying
+            };
             if retained.is_none() {
                 let cut = prepared[index].take();
                 self.stage(
@@ -201,17 +255,42 @@ impl Partial {
                     (&path, cut.as_ref().map(tempfile::TempDir::path)),
                     video,
                     operation,
-                    |elapsed| progress(report(elapsed)),
+                    PartProgress {
+                        emit: &mut progress,
+                        detail: &detail,
+                        pass,
+                    },
                 )
                 .map_err(part_error)?;
             }
+            let label = if retained.is_some() {
+                "再利用する区間を検証中"
+            } else {
+                "処理した区間を検証中"
+            };
             let staged = self
-                .inspect_part(edit, part, &path, operation)
+                .inspect_part(
+                    edit,
+                    part,
+                    &path,
+                    operation,
+                    timed_progress(&mut progress, label, &detail, 0., part.duration),
+                )
                 .map_err(part_error)?;
             if let Some(old) = retained {
                 for (expected, current) in old.packets.iter().zip(&staged.packets) {
                     verify_packets(expected, current, 0.).map_err(RenderError::Stop)?;
                 }
+            } else {
+                // With -copyts, short runs can end before FFmpeg reports any
+                // positive out_time_us. The checked packets establish the duration.
+                PartProgress {
+                    emit: &mut progress,
+                    detail: &detail,
+                    pass,
+                }
+                .report(part, Some(part.duration));
+                pass.processed += part.duration;
             }
             if let Some(first) = checked.ready.get(&0) {
                 verify_audio_formats(&first.audio, &staged.audio)
@@ -225,15 +304,21 @@ impl Partial {
                     || matches!(self.parts[index - 1].video, Track::Encode { .. }))
             {
                 let left = folder.join(part_name(index - 1));
-                if let Err(error) = join::verify(&left, &path, &target, self.in_band, operation) {
+                if let Err(error) = join::verify(
+                    &left,
+                    &path,
+                    &target,
+                    self.in_band,
+                    operation,
+                    &mut progress,
+                    &detail,
+                ) {
                     // The mismatch could be on either side of the transition.
                     checked.ready.remove(&(index - 1));
                     checked.ready.remove(&index);
                     return Err(error);
                 }
             }
-            progress(report(part.duration));
-            processed += part.duration;
         }
         Ok(())
     }
@@ -244,12 +329,13 @@ impl Partial {
         part: &Part,
         path: &Path,
         operation: Option<&Operation>,
+        on_time: impl FnMut(f64),
     ) -> Result<Checked, RenderError> {
         let probe =
             media::probe_with_operation(path, operation).map_err(RenderError::verification)?;
         self.check_streams(&probe, true)?;
         let indexes = (0..=self.audio.len()).map(Some).collect::<Vec<_>>();
-        let packets = packet_tracks(path, &indexes, true, operation)?;
+        let packets = packet_tracks_with_progress(path, &indexes, true, operation, on_time)?;
         let source_packets = &self.inputs[part.source].packets;
         let source_start = edit.clip.video_start() + part.span.start;
         for (track, (actual, action)) in packets

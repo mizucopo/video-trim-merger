@@ -30,9 +30,11 @@ impl Audio<'_> {
 
     fn decoded(
         &self,
-        expected: impl Iterator<Item = Option<(u64, usize)>>,
+        expected: impl ExactSizeIterator<Item = Option<(u64, usize)>>,
         priming: bool,
         operation: Option<&Operation>,
+        progress: &mut dyn FnMut(Progress),
+        detail: &str,
     ) -> Result<Vec<u64>, String> {
         let mut probe = media::ffprobe()?;
         probe.args([
@@ -46,11 +48,17 @@ impl Audio<'_> {
             "compact=p=1:nk=0",
         ]);
         self.input(&mut probe);
+        let label = if self.adts {
+            "回収した音声を確認中"
+        } else {
+            "音声を確認中"
+        };
+        let report = counted_progress(progress, label, detail, expected.len(), "パケット");
         let (frames, diagnostics) = media::read_with_diagnostics(
             &mut probe,
             operation,
             None,
-            |reader| match_frames(reader, expected, self.channels),
+            |reader| match_frames(reader, expected, self.channels, report),
             media::command_error,
         )?;
         if frames.iter().skip(usize::from(priming)).any(|&n| n == 0)
@@ -70,19 +78,30 @@ impl Audio<'_> {
         range: Range<u64>,
         file: &mut NamedTempFile,
         operation: Option<&Operation>,
+        progress: &mut dyn FnMut(Progress),
+        detail: &str,
     ) -> Result<(), String> {
         let mut decode = media::ffmpeg()?;
         decode.args(["-nostdin", "-max_error_rate", "1"]);
         self.input(&mut decode);
         decode.args(["-map", "0:a:0", "-f", "f32le", "-"]);
         let stride = self.channels * 4;
+        let label = if self.adts {
+            "回収した音声を元の時刻に配置中"
+        } else {
+            "音声の欠損を補完中"
+        };
+        let mut report = counted_progress(progress, label, detail, frames.len(), "フレーム");
         media::run_streaming(&mut decode, operation, |mut stdout| {
             let mut buffer = vec![0; (AAC_FRAME * stride) as usize];
-            for &Frame {
-                position,
-                decoded,
-                audible,
-            } in frames
+            for (
+                index,
+                &Frame {
+                    position,
+                    decoded,
+                    audible,
+                },
+            ) in frames.iter().enumerate()
             {
                 let frame = &mut buffer[..(decoded * stride) as usize];
                 stdout.read_exact(frame)?;
@@ -96,6 +115,7 @@ impl Audio<'_> {
                     file.seek(SeekFrom::Start((start as u64 - range.start) * stride))?;
                     file.write_all(&frame[from..to])?;
                 }
+                report(index + 1);
             }
             if stdout.read(&mut [0])? > 0 {
                 return Err(io::Error::other(INVALID));
@@ -109,6 +129,7 @@ fn match_frames(
     reader: impl BufRead,
     mut expected: impl Iterator<Item = Option<(u64, usize)>>,
     channels: u64,
+    mut report: impl FnMut(usize),
 ) -> io::Result<Vec<u64>> {
     let invalid = || io::Error::other(INVALID);
     let mut result = Vec::new();
@@ -125,6 +146,11 @@ fn match_frames(
             let (offset, size) = expected.next().flatten().ok_or_else(invalid)?;
             if field("pos=") != Some(offset) || field("size=") != Some(size as u64) {
                 return Err(invalid());
+            }
+            // A packet's frame, if present, follows its header. Only the
+            // previous packet is fully inspected at this point.
+            if !result.is_empty() {
+                report(result.len());
             }
             position = Some(offset);
             result.push(0);
@@ -219,6 +245,8 @@ pub(super) fn inspect(
     packets: &[Packet],
     recovered: Option<recovery::Recovered>,
     operation: Option<&Operation>,
+    progress: &mut dyn FnMut(Progress),
+    detail: &str,
 ) -> Result<Option<Suffix>, String> {
     let clip = &edit.clip;
     let end = round_to_samples(edit.kept.last().unwrap().end);
@@ -229,8 +257,13 @@ pub(super) fn inspect(
         adts: false,
     };
     let frames = if let Some(first) = packets.first() {
-        let samples =
-            source.decoded(packets.iter().map(|p| p.location), first.discard, operation)?;
+        let samples = source.decoded(
+            packets.iter().map(|p| p.location),
+            first.discard,
+            operation,
+            progress,
+            detail,
+        )?;
         mp4_frames(clip, packets, samples)?
     } else if recovered.is_some() {
         Vec::new()
@@ -263,7 +296,14 @@ pub(super) fn inspect(
         .set_len((end - prefix).checked_mul(channels * 4).ok_or(INVALID)?)
         .map_err(|e| e.to_string())?;
     if prefix < limit && gaps.first() != Some(&(prefix..limit)) {
-        source.place(&frames, prefix..limit, &mut file, operation)?;
+        source.place(
+            &frames,
+            prefix..limit,
+            &mut file,
+            operation,
+            progress,
+            detail,
+        )?;
     }
     if let Some(recovered) = recovered {
         let audio = Audio {
@@ -278,6 +318,8 @@ pub(super) fn inspect(
                 recovered.locations.iter().copied().map(Some),
                 false,
                 operation,
+                progress,
+                detail,
             )?
         };
         let mut frames = Vec::with_capacity(samples.len());
@@ -293,7 +335,7 @@ pub(super) fn inspect(
         }
         gaps.extend(coverage(&frames, limit..end)?);
         if frames.iter().any(|frame| frame.audible > 0) {
-            audio.place(&frames, prefix..end, &mut file, operation)?;
+            audio.place(&frames, prefix..end, &mut file, operation, progress, detail)?;
         }
     }
     clip.verify()?;

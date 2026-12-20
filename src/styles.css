@@ -674,6 +674,14 @@ video {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+#progress-scope {
+  color: var(--gui-muted);
+  font-size: var(--gui-note);
+  font-weight: 400;
+}
+#progress-percent {
+  color: var(--gui-primary);
+}
 .task-progress progress {
   width: 100%;
   height: 0.55rem;
