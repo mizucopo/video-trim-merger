@@ -87,6 +87,7 @@ pub(crate) enum GpuMode {
 #[derive(Debug)]
 pub(crate) enum Video {
     Copy,
+    Hevc,
     Cpu,
     Gpu(Hardware),
     Fallback(String),
@@ -97,6 +98,7 @@ pub(crate) struct Target<'a> {
     pub(super) height: u32,
     pub(super) fps: (u32, u32),
     pub(super) partial: Option<&'a Value>,
+    pub(super) in_band: bool,
 }
 
 impl Video {
@@ -109,6 +111,7 @@ impl Video {
             height: 720,
             fps: (30, 1),
             partial: None,
+            in_band: false,
         };
         match Self::select(GpuMode::Enabled, Some(target), &Operation::default())? {
             Self::Gpu(hw) => Ok(hw.name),
@@ -132,6 +135,12 @@ impl Video {
         let Some(target) = target else {
             return Ok(Self::Copy);
         };
+        if target.partial.is_some_and(|s| s["codec_name"] == "hevc") {
+            return Ok(Self::Hevc);
+        }
+        if target.in_band {
+            return Ok(Self::Cpu);
+        }
         match gpu_mode {
             GpuMode::Enabled => {}
             GpuMode::Off => return Ok(Self::Cpu),
@@ -189,6 +198,7 @@ impl Video {
 
     pub(crate) fn description(&self) -> String {
         match self {
+            Self::Hevc => "必要な映像区間を CPU（libx265、CRF 18）で HEVC に変換しました。".into(),
             Self::Copy => "映像は無劣化でコピーしました。".into(),
             Self::Cpu => "映像を CPU（libx264、CRF 18）で再エンコードしました。".into(),
             Self::Gpu(hw) => format!(
@@ -204,13 +214,13 @@ impl Video {
     pub(crate) fn approval(&self, original: &Approval) -> Approval {
         let mut approval = original.clone();
         let detail = match self {
-            Self::Copy => return approval,
+            Self::Copy | Self::Hevc => return approval,
             Self::Cpu => "映像の再エンコードには CPU（libx264、CRF 18）を使います。".into(),
             Self::Fallback(reason) => {
                 format!("{reason} 映像には CPU（libx264、CRF 18）を使います。")
             }
             Self::Gpu(hw) => format!(
-                "映像には GPU（{}、{}）を使います。処理や検証に失敗した場合は同じ区間を CPU（libx264、CRF 18）で再処理します。方式によって画質や容量が変わります。",
+                "映像には GPU（{}、{}）を使います。処理や検証に失敗した場合は CPU（libx264、CRF 18）に切り替え、再利用できない区間を再処理します。方式によって画質や容量が変わります。",
                 hw.name, hw.quality
             ),
         };
@@ -249,7 +259,7 @@ impl Video {
                     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
                 ]);
             }
-            Self::Copy => unreachable!("copy-only plans have no video encoder"),
+            Self::Copy | Self::Hevc => unreachable!("only H.264 plans use this encoder"),
         }
         if let Some(target) = partial {
             partial::configure_target(command, target);
@@ -352,6 +362,9 @@ impl RenderError {
                 return Self::Hardware(reason);
             }
             return Self::Stop(reason);
+        }
+        if log.contains("unknown encoder 'libx265'") {
+            return Self::Incompatible("HEVC の切り口を変換する libx265 を利用できません。".into());
         }
         if log.contains("error opening output file ") {
             return Self::Stop(reason);

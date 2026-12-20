@@ -71,9 +71,9 @@ fn trimmed(folder: &Path, gpu_mode: GpuMode) -> Pending {
         { "id": clips[1].id, "exclusions": [] },
     ]))
     .unwrap();
-    let plan = Plan::for_export(&clips, edits, &warnings).unwrap();
+    let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
     assert!(matches!(render, ExportMethod::Encode(_)));
     let video = render.select_video(gpu_mode, &operation).unwrap();
     let destination = Destination::confirmed(&folder.join("result.mp4"), None).unwrap();
@@ -290,9 +290,9 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
         { "id": clips.iter().find(|clip| clip.name == "large.mp4").unwrap().id, "exclusions": [] },
     ]))
     .unwrap();
-    let plan = Plan::for_export(&clips, edits, &warnings).unwrap();
+    let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
     assert!(matches!(render, ExportMethod::Partial(_)));
     assert!(matches!(
         render.select_video(GpuMode::Off, &operation).unwrap(),
@@ -366,7 +366,13 @@ fn missing_staged_file_is_not_a_timing_mismatch() {
 fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
     let input = tempfile::tempdir().unwrap();
     for (name, size) in [("large.mp4", "640x360"), ("small.mp4", "320x180")] {
-        fixture(&input.path().join(name), "", size, "2025-11-19T12:00:00Z");
+        crate::render::tests::fixture_with_duration(
+            &input.path().join(name),
+            "",
+            size,
+            "2025-11-19T12:00:00Z",
+            1.92,
+        );
     }
     let (mut clips, warnings) = media::discover(input.path()).unwrap();
     // Simulate a language tag present at inspection but missing from the remuxed audio.
@@ -379,9 +385,9 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
         { "id": id("small.mp4"), "exclusions": [] },
     ]))
     .unwrap();
-    let plan = Plan::for_export(&clips, edits, &warnings).unwrap();
+    let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
     let mut pending = Pending {
         plan,
         destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
@@ -427,6 +433,7 @@ fn pending_or_failed_probes_only_affect_video_conversion() {
             height: 1080,
             fps: (30000, 1001),
             partial: None,
+            in_band: false,
         };
         let video = Video::select(mode, Some(target), &operation).unwrap();
         assert!(matches!(video, Video::Fallback(_)));
@@ -439,4 +446,139 @@ fn pending_or_failed_probes_only_affect_video_conversion() {
         });
         assert!(approval.changes[0].contains(reason));
     }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 encoder"]
+fn late_encoder_failure_keeps_both_checked_edges_for_the_cpu_retry() {
+    let input = tempfile::tempdir().unwrap();
+    let small = input.path().join("small.mp4");
+    let large = input.path().join("large.mp4");
+    partial::tests::video_fixture(&small, "testsrc2=size=160x96:rate=25:duration=6");
+    partial::tests::video_fixture(&large, "color=green:size=320x192:rate=25:duration=2");
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let id = |name| clips.iter().find(|clip| clip.name == name).unwrap().id;
+    let requests = serde_json::from_value(serde_json::json!([
+        {"id":id("small.mp4"),"exclusions":[]},
+        {"id":id("large.mp4"),"exclusions":[]}
+    ]))
+    .unwrap();
+    let mut plan = Plan::for_export(&clips, requests, &[]).unwrap();
+    let op = Operation::default();
+    let render = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let mut pending = Pending {
+        plan,
+        destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
+        render,
+        gpu_mode: GpuMode::Enabled,
+        // A hardware stand-in with the right headers, but unable to render
+        // more than the first 13 pictures. Only the middle piece will fail.
+        video: Video::Gpu(Hardware {
+            name: "libx264",
+            options: &["-pix_fmt", "yuv420p", "-crf", "18", "-frames:v", "13"],
+            ..NVENC
+        }),
+    };
+    let stage = tempfile::tempdir().unwrap();
+    let retained = std::cell::RefCell::new(Vec::new());
+    let result = pending
+        .render(stage.path(), &op, |event| {
+            if let Progress::GpuUnavailable { reason } = event {
+                assert!(reason.contains("再利用"), "{reason}");
+                assert!(!stage.path().join("part-1.mp4").exists());
+                for i in [0, 2, 3] {
+                    let input = stage.path().join(format!("part-{i}.mp4"));
+                    retained
+                        .borrow_mut()
+                        .push(packets(&input, None, true, None).unwrap()[0].clone());
+                }
+            }
+        })
+        .unwrap();
+    let ExportAttempt::Rendered(out) = result else {
+        panic!("expected verified CPU retry")
+    };
+    let retained = retained.into_inner();
+    assert_eq!(retained.len(), 3);
+    let final_packets = packets(&out.path, None, true, None).unwrap();
+    assert_eq!(final_packets[0].len(), 200);
+    for (original, at) in retained.iter().zip([0, 137, 150]) {
+        for (left, right) in original.iter().zip(&final_packets[0][at..]) {
+            assert_eq!(left.hash, right.hash);
+        }
+    }
+    let record: Value = serde_json::from_str(&out.record).unwrap();
+    assert_eq!(record["adopted"].as_array().unwrap().len(), 2);
+    assert_eq!(record["adopted"][0]["sourceRange"]["end"], 6.);
+    assert!(out.record.contains("再利用"));
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 encoder"]
+fn full_retry_forgets_partial_reuse_but_preserves_gpu_failure() {
+    let input = tempfile::tempdir().unwrap();
+    // The first part can be copied. Neither the unavailable device nor
+    // the normal CPU encoder can match its reference-frame configuration.
+    media::run(
+        output_command()
+            .unwrap()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x192:rate=25:d=1",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "18",
+                "-bf",
+                "0",
+                "-refs",
+                "1",
+            ])
+            .arg(input.path().join("large.mp4")),
+    )
+    .unwrap();
+    partial::tests::video_fixture(
+        &input.path().join("small.mp4"),
+        "testsrc2=size=160x96:rate=25:d=1",
+    );
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let id = |name| clips.iter().find(|clip| clip.name == name).unwrap().id;
+    let requests = serde_json::from_value(serde_json::json!([
+        {"id":id("large.mp4"),"exclusions":[]},
+        {"id":id("small.mp4"),"exclusions":[]}
+    ]))
+    .unwrap();
+    let mut plan = Plan::for_export(&clips, requests, &[]).unwrap();
+    let op = Operation::default();
+    let render = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let mut pending = Pending {
+        plan,
+        destination: Destination::confirmed(&input.path().join("out.mp4"), None).unwrap(),
+        render,
+        gpu_mode: GpuMode::Enabled,
+        video: Video::Gpu(Hardware {
+            name: "missing_h264_encoder",
+            options: &[],
+            ..NVENC
+        }),
+    };
+    let events = std::cell::RefCell::new(Vec::new());
+    let stage = tempfile::tempdir().unwrap();
+    let result = pending
+        .render(stage.path(), &op, |event| {
+            if let Progress::GpuUnavailable { reason } = event {
+                events.borrow_mut().push(reason);
+            }
+        })
+        .unwrap();
+    assert!(events.borrow().iter().any(|msg| msg.contains("再利用")));
+    let ExportAttempt::Retry(full) = result else {
+        panic!("expected wider conversion")
+    };
+    assert_eq!(full.kind, "full");
+    assert!(!full.changes.iter().any(|s| s.contains("再利用")));
+    assert!(pending.video.description().contains("missing_h264_encoder"));
+    assert!(!pending.video.description().contains("再利用"));
 }

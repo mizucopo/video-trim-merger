@@ -266,6 +266,12 @@ impl Clip {
 }
 
 impl Probe {
+    pub(crate) fn is_mp4_family(&self) -> bool {
+        self.format["format_name"]
+            .as_str()
+            .is_some_and(|names| names.split(',').any(|name| name == "mov"))
+    }
+
     pub(crate) fn protected_features(&self, video: &Value) -> Vec<&'static str> {
         let sides = video["side_data_list"]
             .as_array()
@@ -514,6 +520,16 @@ pub(crate) fn read_process<T, E: From<String>>(
     read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
     failed: impl FnOnce(&str, &[u8]) -> E,
 ) -> Result<T, E> {
+    read_with_diagnostics(command, operation, timeout, read, failed).map(|(data, _)| data)
+}
+
+pub(crate) fn read_with_diagnostics<T, E: From<String>>(
+    command: &mut Command,
+    operation: Option<&Operation>,
+    timeout: Option<Duration>,
+    read: impl FnOnce(BufReader<ChildStdout>) -> io::Result<T>,
+    failed: impl FnOnce(&str, &[u8]) -> E,
+) -> Result<(T, Vec<u8>), E> {
     check_cancelled(operation)?;
     let child = command
         .stdout(Stdio::piped())
@@ -546,7 +562,7 @@ pub(crate) fn read_process<T, E: From<String>>(
     if !status.success() {
         return Err(failed(tool, &stderr));
     }
-    Ok(data.map_err(|error| error.to_string())?)
+    Ok((data.map_err(|error| error.to_string())?, stderr))
 }
 
 fn wait_for_child(
@@ -618,10 +634,7 @@ pub(crate) fn probe_with_operation(
         operation,
     )?;
     let mut result: Probe = serde_json::from_slice(&output).map_err(|error| error.to_string())?;
-    if result.format["format_name"]
-        .as_str()
-        .is_some_and(|formats| formats.split(',').any(|format| format == "mov"))
-    {
+    if result.is_mp4_family() {
         let flags = container_metadata(path)
             .map_err(|error| format!("コンテナの付加情報を確認できません。({error})"))?;
         result.has_spatial_boxes = flags.spatial;
@@ -1481,7 +1494,8 @@ mod tests {
         assert!(source.warnings.is_empty());
 
         // The cut is between keyframes, so exercise the approved re-encode path.
-        let method = crate::ExportMethod::full(&plan, "正確な切断".into()).unwrap();
+        let method =
+            crate::ExportMethod::full(&plan, "正確な切断".into(), &Operation::default()).unwrap();
         let stage = tempfile::tempdir_in(&other).unwrap();
         let rendered = method
             .render(

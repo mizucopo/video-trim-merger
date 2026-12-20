@@ -132,6 +132,8 @@ impl Pending {
         report: impl Fn(render::Progress),
     ) -> Result<ExportAttempt, String> {
         let mut folder = staging.to_owned();
+        let mut checked = render::CheckedParts::default();
+        let mut gpu_failure = None;
         loop {
             operation.check_cancelled()?;
             let gpu = if matches!(self.video, Video::Gpu(_)) {
@@ -140,37 +142,52 @@ impl Pending {
                 None
             };
             let attempt = gpu.as_ref().map_or(folder.as_path(), TempDir::path);
-            let error =
-                match self
-                    .render
-                    .render(&self.plan, attempt, &self.video, operation, &report)
-                {
-                    Ok(rendered) => {
-                        self.plan.verify()?;
-                        if let Some(gpu) = gpu {
-                            // The enclosing staging directory now owns the verified output.
-                            let _ = gpu.keep();
-                        }
-                        operation.begin_finalizing()?;
-                        return Ok(ExportAttempt::Rendered(rendered));
+            let result = match &self.render {
+                ExportMethod::Partial(settings) => settings.render_reusing(
+                    &self.plan,
+                    attempt,
+                    &self.video,
+                    Some(operation),
+                    &report,
+                    &mut checked,
+                ),
+                other => other.render(&self.plan, attempt, &self.video, operation, &report),
+            };
+            let error = match result {
+                Ok(rendered) => {
+                    self.plan.verify()?;
+                    if let Some(gpu) = gpu {
+                        // The enclosing staging directory now owns the verified output.
+                        let _ = gpu.keep();
                     }
-                    Err(error) => error,
-                };
-            if let Some(gpu) = gpu {
-                close_staging(gpu)?;
-            }
+                    operation.begin_finalizing()?;
+                    return Ok(ExportAttempt::Rendered(rendered));
+                }
+                Err(error) => error,
+            };
             operation.check_cancelled()?;
-            if matches!(error, RenderError::Stop(_)) {
-                return Err(error.message());
-            }
             if let Video::Gpu(hw) = &self.video
-                && let Some(reason) = hw.fallback_reason(&error)
+                && let Some(mut reason) = hw.fallback_reason(&error)
             {
                 self.plan.verify()?;
                 self.destination.check()?;
+                if let Some(gpu) = gpu {
+                    let reused = checked.retain_for_retry(gpu.path(), &folder)?;
+                    if reused > 0 {
+                        gpu_failure = Some(reason.clone());
+                        reason.push_str(&format!(" 検証済みの {reused} 区間を再利用します。"));
+                    }
+                    close_staging(gpu)?;
+                }
                 self.video = Video::Fallback(reason.clone());
                 report(render::Progress::GpuUnavailable { reason });
                 continue;
+            }
+            if let Some(gpu) = gpu {
+                close_staging(gpu)?;
+            }
+            if matches!(error, RenderError::Stop(_)) {
+                return Err(error.message());
             }
             let reason = error.message();
             if matches!(self.render, ExportMethod::Encode(_)) {
@@ -181,7 +198,7 @@ impl Pending {
             self.destination.check()?;
             self.render = if matches!(self.render, ExportMethod::Copy) {
                 ExportMethod::after_copy(
-                    &self.plan,
+                    &mut self.plan,
                     format!("無劣化コピーを検証できませんでした。{reason}"),
                     operation,
                 )?
@@ -189,11 +206,14 @@ impl Pending {
                 ExportMethod::full(
                     &self.plan,
                     format!("素材ごとの処理を検証できませんでした。{reason}"),
+                    operation,
                 )?
             };
-            // If a partial CPU retry also failed, keep GPU disabled through
-            // the new approval instead of probing the failed device again.
-            if !matches!(self.video, Video::Fallback(_)) {
+            // Keep the failed GPU disabled, but reuse only applies to the
+            // partial attempt. A wider approval starts from original files.
+            if let Some(reason) = gpu_failure.take() {
+                self.video = Video::Fallback(reason);
+            } else if !matches!(self.video, Video::Fallback(_)) {
                 self.video = self.render.select_video(self.gpu_mode, operation)?;
             }
             if let Some(retry) = self.approval() {
@@ -213,25 +233,26 @@ enum ExportMethod {
 }
 
 impl ExportMethod {
-    fn prepare(plan: &Plan, operation: &Operation) -> Result<Self, String> {
+    fn prepare(plan: &mut Plan, operation: &Operation) -> Result<Self, String> {
         match render::needs_encoding(plan) {
             None => Ok(Self::Copy),
             Some(reason) => Self::after_copy(plan, reason, operation),
         }
     }
 
-    fn after_copy(plan: &Plan, reason: String, operation: &Operation) -> Result<Self, String> {
+    fn after_copy(plan: &mut Plan, reason: String, operation: &Operation) -> Result<Self, String> {
+        render::exclude_bad_video(plan, operation)?;
         match Partial::new(plan, reason.clone(), Some(operation)) {
             Ok(settings) => Ok(Self::Partial(settings)),
             Err(error) => {
                 operation.check_cancelled()?;
-                Self::full(plan, format!("{reason}\n{error}"))
+                Self::full(plan, format!("{reason}\n{error}"), operation)
             }
         }
     }
 
-    fn full(plan: &Plan, reason: String) -> Result<Self, String> {
-        Encode::new(plan, reason.clone())
+    fn full(plan: &Plan, reason: String, operation: &Operation) -> Result<Self, String> {
+        Encode::new(plan, reason.clone(), Some(operation))
             .map(Self::Encode)
             .map_err(|error| format!("{reason}\n{error}"))
     }
@@ -558,7 +579,7 @@ async fn prepare_export(
         state.pending = None;
         state.saved = None;
         let source = state.source.as_ref().ok_or("動画を追加してください。")?;
-        let plan = Plan::for_export(&source.clips, clips, &source.warnings)?;
+        let mut plan = Plan::for_export(&source.clips, clips, &source.warnings)?;
         let root = source.export_directory(&plan)?;
         let name = suggested_name(&root, plan.date.as_deref())
             .map_err(|error| format!("保存ファイルの初期名を決められません。{error}"))?;
@@ -571,7 +592,7 @@ async fn prepare_export(
             let _ = progress.send(render::Progress::Preparing);
             plan.verify()?;
             destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
-            let render = ExportMethod::prepare(&plan, operation)?;
+            let render = ExportMethod::prepare(&mut plan, operation)?;
             let video = render.select_video(gpu_mode, operation)?;
             let pending = Pending {
                 plan,

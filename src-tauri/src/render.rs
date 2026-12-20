@@ -11,10 +11,14 @@ use crate::edit::{Edit, Plan, TimelineEntry};
 use crate::media::{self, Clip, Span, number};
 use crate::operation::{Operation, check_cancelled};
 
+mod damaged_video;
+pub(crate) use damaged_video::exclude_bad_video;
 mod encoder;
 mod partial;
+mod recovery;
+mod retained_audio;
 pub(crate) use encoder::{GpuMode, RenderError, Target, Video};
-pub(crate) use partial::Partial;
+pub(crate) use partial::{CheckedParts, Partial};
 
 const TICK: f64 = 0.001;
 const SAMPLE_RATE: u32 = 48_000;
@@ -26,13 +30,13 @@ pub(crate) struct Approval {
     pub(crate) changes: Vec<String>,
 }
 
-#[derive(Clone)]
 pub(crate) struct Encode {
     pub(crate) approval: Approval,
     width: u32,
     height: u32,
     fps: (u32, u32),
     audio: bool,
+    recovered: std::collections::HashMap<usize, Result<retained_audio::Suffix, String>>,
 }
 
 fn whole(edit: &Edit, span: Span) -> bool {
@@ -45,7 +49,8 @@ pub(crate) fn needs_encoding(plan: &Plan) -> Option<String> {
         let clip = &edit.clip;
         if !simple_tracks(clip) {
             Some(format!("{} に追加トラックがあります。", clip.name))
-        } else if !equal_stream(first.video(), clip.video(), VIDEO_FIELDS)
+        } else if frame_rate(first) != frame_rate(clip)
+            || !equal_stream(first.video(), clip.video(), VIDEO_FIELDS)
             || match (first.audio(), clip.audio()) {
                 (Some(left), Some(right)) => !equal_stream(left, right, AUDIO_FIELDS),
                 (None, None) => false,
@@ -146,6 +151,16 @@ fn frame_rate(clip: &Clip) -> (u32, u32) {
             *num < 1_000_000 && (1.0..=120.0).contains(&(f64::from(*num) / f64::from(*den)))
         })
         .unwrap_or((30, 1))
+}
+
+// Prefer resolution, then frame rate. Changing the reference never changes playback order.
+fn compare_quality(a: &Clip, b: &Clip) -> std::cmp::Ordering {
+    let pixels = |clip: &Clip| u64::from(clip.width) * u64::from(clip.height);
+    let (an, ad) = frame_rate(a);
+    let (bn, bd) = frame_rate(b);
+    pixels(a)
+        .cmp(&pixels(b))
+        .then_with(|| (u64::from(an) * u64::from(bd)).cmp(&(u64::from(bn) * u64::from(ad))))
 }
 
 fn display_size(clip: &Clip) -> Result<(u32, u32), String> {
@@ -263,17 +278,22 @@ impl Encode {
             height: self.height,
             fps: self.fps,
             partial: None,
+            in_band: false,
         }
     }
 
-    pub(crate) fn new(plan: &Plan, reason: String) -> Result<Self, String> {
-        let first = &plan
+    pub(crate) fn new(
+        plan: &Plan,
+        reason: String,
+        operation: Option<&Operation>,
+    ) -> Result<Self, String> {
+        let reference = plan
             .adopted_edits()
-            .next()
-            .ok_or("採用する区間がありません。")?
-            .clip;
-        let fps = frame_rate(first);
-        let (width, height) = display_size(first)?;
+            .map(|edit| &edit.clip)
+            .reduce(|a, b| if compare_quality(a, b).is_lt() { b } else { a })
+            .ok_or("採用する区間がありません。")?;
+        let fps = frame_rate(reference);
+        let (width, height) = display_size(reference)?;
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return Err("書き出しの解像度を決められません。".into());
         }
@@ -321,7 +341,30 @@ impl Encode {
         if !assumptions.is_empty() {
             changes.push(format!("色の記録がない項目は BT.709 と素材のピクセル形式の標準レンジとして扱います（{}）。", assumptions.join("、")));
         }
+        changes.extend(plan.video_changes());
+        let mut recovered = std::collections::HashMap::new();
+        for edit in plan.adopted_edits() {
+            match retained_audio::for_full(edit, operation) {
+                Ok(None) => (),
+                Ok(Some(suffix)) => {
+                    if edit.kept.iter().any(|&span| suffix.affects(span)) {
+                        changes.push(suffix.description(edit));
+                    }
+                    recovered.insert(edit.clip.id, Ok(suffix));
+                }
+                Err(error) => {
+                    check_cancelled(operation)?;
+                    let reason = format!(
+                        "{} の採用区間の元音声を確認できません。後続の音声を失う可能性があるため、全体変換でも書き出しを中止します。{error}",
+                        edit.clip.name
+                    );
+                    changes.push(reason.clone());
+                    recovered.insert(edit.clip.id, Err(reason));
+                }
+            }
+        }
         let settings = Self {
+            recovered,
             approval: Approval {
                 kind: "full",
                 reason,
@@ -438,6 +481,7 @@ pub(crate) fn copy(
     let mut entries = Vec::new();
     let mut list = String::from("ffconcat version 1.0\n");
     let mut expected = [Vec::new(), Vec::new()];
+    let part_count: usize = plan.adopted_edits().map(|edit| edit.kept.len()).sum();
     let mut drop_audio = Vec::new();
     let mut all_audio = 0;
     let mut start_offset = 0.0_f64;
@@ -487,6 +531,37 @@ pub(crate) fn copy(
                 {
                     return Err(RenderError::Invalid(format!(
                         "{} の境界を映像のキーフレームと音声パケットの両方に合わせてコピーできません。",
+                        clip.name
+                    )));
+                }
+                if track == 1
+                    && !matches!(
+                        retained_audio::clock(
+                            clip.audio().unwrap(),
+                            source,
+                            Span {
+                                start: abs_start,
+                                end: abs_end
+                            }
+                        ),
+                        Ok(None)
+                    )
+                {
+                    return Err(RenderError::Invalid(format!(
+                        "{} の採用区間で音声の連続性を確認できません。",
+                        clip.name
+                    )));
+                }
+                if track == 1
+                    && index + 1 < part_count
+                    && retained_audio::partial_aac_frame(
+                        clip.audio().unwrap(),
+                        span.length(),
+                        selected.clone(),
+                    )
+                {
+                    return Err(RenderError::Invalid(format!(
+                        "{} の末尾をそのままつなぐと、AAC の余分なサンプルで後続の音声が遅れます。",
                         clip.name
                     )));
                 }
@@ -636,6 +711,9 @@ pub(crate) fn encode(
     mut progress: impl FnMut(Progress),
 ) -> Result<Rendered, RenderError> {
     check_cancelled(operation)?;
+    if let Some(error) = settings.recovered.values().find_map(|s| s.as_ref().err()) {
+        return Err(RenderError::Stop(error.clone()));
+    }
     let timeline = settings.encode_timeline(plan)?;
     let mut list = String::from("ffconcat version 1.0\n");
     let mut index = 0;
@@ -655,7 +733,7 @@ pub(crate) fn encode(
             total_frames += frames;
             let name = format!("part-{index}.mov");
             let output = encode_part(
-                &edit.clip,
+                edit,
                 &timeline[index],
                 &folder.join(&name),
                 settings,
@@ -788,7 +866,7 @@ fn round_to_samples(seconds: f64) -> u64 {
 }
 
 fn encode_part(
-    clip: &Clip,
+    edit: &Edit,
     section: &(TimelineEntry<'_>, u64),
     path: &Path,
     settings: &Encode,
@@ -796,6 +874,7 @@ fn encode_part(
     operation: Option<&Operation>,
     progress: impl FnMut(f64),
 ) -> Result<media::Probe, RenderError> {
+    let clip = &edit.clip;
     let (entry, frames) = section;
     let span = entry.source_range;
     let samples =
@@ -810,8 +889,17 @@ fn encode_part(
     let abs_end = clip.video_start() + span.end;
     let fps = format!("{}/{}", settings.fps.0, settings.fps.1);
     let color = color_options(clip)?.filters(w, h);
+    let suffix = settings
+        .recovered
+        .get(&clip.id)
+        .and_then(|s| s.as_ref().ok());
+    let input = if edit.video_damage.is_empty() {
+        0
+    } else {
+        1 + usize::from(suffix.is_some())
+    };
     let video = format!(
-        "[0:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
+        "[{input}:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
         clip.video_index(),
         settings.width,
         settings.height,
@@ -819,7 +907,11 @@ fn encode_part(
     );
     let mut filter = video;
     if settings.audio {
-        if let Some(index) = clip.audio_index() {
+        if let Some(suffix) = suffix {
+            let layout = clip.audio().unwrap()["channel_layout"].as_str().unwrap();
+            let audio = suffix.filter(span, clip.audio_index().unwrap(), layout, 0.0);
+            filter.push_str(&format!(";{audio},aformat=channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples}[a]"));
+        } else if let Some(index) = clip.audio_index() {
             filter.push_str(&format!(
                 ";[0:{index}]atrim=start={abs_start:.6}:end={abs_end:.6},asetpts=PTS-({abs_start:.6})/TB,aresample={SAMPLE_RATE}:async=1:first_pts=0,aformat=channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples}[a]"
             ));
@@ -841,6 +933,14 @@ fn encode_part(
         ]);
     }
     media::input_options(&mut command).arg("-i").arg(&clip.path);
+    if let Some(suffix) = suffix {
+        suffix.input(&mut command);
+    }
+    let _bounded;
+    if input > 0 {
+        _bounded =
+            damaged_video::bounded_input(&mut command, edit, span, 0., path.parent().unwrap())?;
+    }
     command.args(["-filter_complex", &filter, "-map", "[v]"]);
     if settings.audio {
         command.args(["-map", "[a]", "-c:a", "pcm_s16le"]);
@@ -997,6 +1097,7 @@ struct Packet {
     pts: f64,
     length: f64,
     hash: String,
+    location: Option<(u64, usize)>,
     key: bool,
     discard: bool,
     skip_samples: u32,
@@ -1037,8 +1138,11 @@ fn packet_tracks(
     command.args([
         "-show_packets",
         "-show_entries",
-        "packet=stream_index,pts_time,dts_time,duration_time,flags,data_hash:stream=index,codec_name,sample_rate,start_time,duration",
+        "packet=stream_index,pts_time,dts_time,duration_time,flags,pos,size,data_hash:stream=index,codec_name,sample_rate,start_time,duration",
     ]);
+    if let [Some(index)] = indexes {
+        command.args(["-select_streams", &index.to_string()]);
+    }
     if hash {
         command.args(["-show_data_hash", "sha256"]);
     }
@@ -1105,12 +1209,15 @@ fn parse_packets(
         let (mut pts, mut dts, mut length) = (None, None, None);
         let (mut hash, mut flags, mut skip_samples) = ("", "", 0);
         let mut discard_padding = 0;
+        let (mut pos, mut size) = (None, None);
         for (name, value) in line.split('|').filter_map(|field| field.split_once('=')) {
             match name {
                 "stream_index" => index = value.parse::<usize>().ok(),
                 "pts_time" => pts = value.parse::<f64>().ok(),
                 "dts_time" => dts = value.parse::<f64>().ok(),
                 "duration_time" => length = value.parse::<f64>().ok(),
+                "pos" => pos = value.parse().ok(),
+                "size" => size = value.parse().ok(),
                 "data_hash" => hash = value,
                 "flags" => flags = value,
                 "side_datum/skip_samples:skip_samples" | "skip_samples" => {
@@ -1143,6 +1250,7 @@ fn parse_packets(
             pts,
             length,
             hash: hash.to_string(),
+            location: pos.zip(size),
             key: flags.contains('K'),
             discard: flags.contains('D'),
             skip_samples,
@@ -1175,12 +1283,44 @@ fn verify_output(
         ));
     }
     let mut decode = media::ffmpeg()?;
+    let video = &output.streams[0];
+    let check_frames =
+        video["has_b_frames"] == 0 && matches!(video["codec_name"].as_str(), Some("h264" | "hevc"));
+    if check_frames {
+        decode.args(["-err_detect", "explode", "-ec", "0"]);
+    }
     media::input_options(decode.args(["-v", "error", "-xerror", "-nostdin"]));
-    decode
-        .arg("-i")
-        .arg(path)
-        .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"]);
-    media::run_with_operation(&mut decode, operation).map_err(RenderError::verification)?;
+    decode.arg("-i").arg(path).args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-fps_mode:v",
+        "passthrough",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-f",
+        "null",
+        "-",
+    ]);
+    // Some invalid NAL units are silently skipped even under -xerror. Do
+    // not publish that copy: retry with source packet/frame diagnostics.
+    let frames = media::run_streaming(&mut decode, operation, |reader| {
+        let mut frames = None;
+        for line in reader.lines() {
+            if let Some(count) = line?.strip_prefix("frame=") {
+                frames = count.trim().parse::<u64>().ok();
+            }
+        }
+        Ok(frames)
+    })
+    .map_err(RenderError::verification)?;
+    if check_frames && frames.is_none_or(|n| number(video, "nb_frames") != Some(n as f64)) {
+        return Err(RenderError::Invalid(
+            "書き出した映像の全フレームを復号できません。".into(),
+        ));
+    }
     Ok(output)
 }
 
@@ -1282,6 +1422,16 @@ mod tests {
     }
 
     pub(super) fn fixture(path: &Path, video_filter: &str, size: &str, date: &str) {
+        fixture_with_duration(path, video_filter, size, date, 2.0);
+    }
+
+    pub(super) fn fixture_with_duration(
+        path: &Path,
+        video_filter: &str,
+        size: &str,
+        date: &str,
+        duration: f64,
+    ) {
         media::run(
             output_command()
                 .unwrap()
@@ -1289,13 +1439,13 @@ mod tests {
                     "-f",
                     "lavfi",
                     "-i",
-                    &format!("testsrc2=size={size}:rate=25:duration=2{video_filter}"),
+                    &format!("testsrc2=size={size}:rate=25:duration={duration}{video_filter}"),
                 ])
                 .args([
                     "-f",
                     "lavfi",
                     "-i",
-                    "sine=frequency=600:sample_rate=48000:duration=2",
+                    &format!("sine=frequency=600:sample_rate=48000:duration={duration}"),
                 ])
                 .args([
                     "-c:v",
@@ -1367,7 +1517,8 @@ mod tests {
         fs::create_dir(&subfolder).unwrap();
         let second = subfolder.join("second.mp4");
         fixture(&first, "", "160x90", "2025-11-19T12:00:00Z");
-        fixture(&second, ",negate", "160x90", "2025-11-20T12:00:00Z");
+        // The first file in playback order ends on an AAC boundary (90 frames).
+        fixture_with_duration(&second, ",negate", "160x90", "2025-11-20T12:00:00Z", 1.92);
         fs::copy(&first, root.join("fully-excluded.mp4")).unwrap();
         fs::copy(&first, root.join("unselected.mp4")).unwrap();
         let (clips, warnings) = media::discover(&root).unwrap();
@@ -1443,7 +1594,8 @@ mod tests {
         let first = child.join("最初 & #1.mp4");
         fixture(&first, "", "160x90", "2025-11-19T12:00:00Z");
         let second = directory.path().join("後の動画.mp4");
-        fixture(&second, ",negate", "160x90", "2025-11-20T12:00:00Z");
+        // The first file in playback order ends on an AAC boundary (90 frames).
+        fixture_with_duration(&second, ",negate", "160x90", "2025-11-20T12:00:00Z", 1.92);
         let (clips, warnings) = media::discover(directory.path()).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(clips.len(), 2);
@@ -1452,10 +1604,10 @@ mod tests {
             { "id": clips[0].id, "exclusions": [] },
         ]))
         .unwrap();
-        let plan = Plan::for_export(&clips, requests, &warnings).unwrap();
+        let mut plan = Plan::for_export(&clips, requests, &warnings).unwrap();
         assert_eq!(plan.date.as_deref(), Some("2025-11-19"));
         let operation = Operation::default();
-        let method = ExportMethod::prepare(&plan, &operation).unwrap();
+        let method = ExportMethod::prepare(&mut plan, &operation).unwrap();
         assert!(matches!(method, ExportMethod::Copy));
         let stage = tempfile::tempdir_in(directory.path()).unwrap();
         let path = directory.path().canonicalize().unwrap().join("merged.mp4");
@@ -1484,7 +1636,7 @@ mod tests {
                 .unwrap(),
             first.canonicalize().unwrap()
         );
-        assert_eq!(record["adopted"][1]["outputRange"]["end"], 4.0);
+        assert_eq!(record["adopted"][1]["outputRange"]["end"], 3.92);
         assert!(clips.iter().all(|clip| clip.verify().is_ok()));
     }
 
@@ -1616,7 +1768,7 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
-        assert!(Encode::new(&plan, "変換テスト".into()).is_err());
+        assert!(Encode::new(&plan, "変換テスト".into(), None).is_err());
         let stage = tempfile::tempdir().unwrap();
         let result = copy(&plan, stage.path(), None, |_| {}).unwrap();
         let probe = media::probe(&result.path).unwrap();
@@ -1652,7 +1804,7 @@ mod tests {
         ]))
         .unwrap();
         let plan = Plan::new(&clips, edits, &warnings).unwrap();
-        let settings = Encode::new(&plan, "変換テスト".into()).unwrap();
+        let settings = Encode::new(&plan, "変換テスト".into(), None).unwrap();
         let stage = tempfile::tempdir().unwrap();
         let output = encode(&plan, stage.path(), &settings, &Video::Cpu, None, |_| {}).unwrap();
         let pixels = media::run(output_command().unwrap().arg("-i").arg(output.path).args([
@@ -1701,7 +1853,7 @@ mod tests {
         ])).unwrap();
         let plan = Plan::new(&clips, requests, &warnings).unwrap();
         assert!(needs_encoding(&plan).is_some());
-        let settings = Encode::new(&plan, needs_encoding(&plan).unwrap()).unwrap();
+        let settings = Encode::new(&plan, needs_encoding(&plan).unwrap(), None).unwrap();
         let operation = Operation::default();
         let cancelled_stage = tempfile::tempdir().unwrap();
         let cancelled = encode(
