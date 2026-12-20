@@ -6,12 +6,12 @@
 
 [GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases) の **Assets** から、お使いの環境に合う配布ファイルを取得してください。古いリリースには macOS 版のみのものがあります。
 
-| 対象                              | 配布ファイル                                        |
-| --------------------------------- | --------------------------------------------------- |
-| Linux x86_64                      | `video-trim-merger-<version>-linux-x86_64.AppImage` |
-| Windows x64                       | `video-trim-merger-<version>-windows-x64.zip`       |
-| Windows ARM64                     | `video-trim-merger-<version>-windows-arm64.zip`     |
-| Apple Silicon（M シリーズ）の Mac | `video-trim-merger-<version>-macos-arm64.zip`       |
+| 対象                              | 配布ファイル                                    |
+| --------------------------------- | ----------------------------------------------- |
+| Linux x86_64                      | `video-trim-merger-<version>-linux-x86_64.zip`  |
+| Windows x64                       | `video-trim-merger-<version>-windows-x64.zip`   |
+| Windows ARM64                     | `video-trim-merger-<version>-windows-arm64.zip` |
+| Apple Silicon（M シリーズ）の Mac | `video-trim-merger-<version>-macos-arm64.zip`   |
 
 ### Linux
 
@@ -22,7 +22,7 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
 ```
 
 1. `libx264` を含む FFmpeg と ffprobe をインストールし、`PATH` に追加します。CI では FFmpeg 8.1 系を使用しています。Ubuntu 22.04 標準の FFmpeg 4.4 には一部の書き出し処理で使うオプションがないため、`linux64-gpl` の 8.1 系を利用できます。[FFmpeg Builds の Releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)
-2. AppImage を書き込み可能なフォルダに `video-trim-merger.AppImage` として保存します。動画プレビュー用の GStreamer プラグインは同梱されています。
+2. ZIP を展開し、中の AppImage を `video-trim-merger.AppImage` にリネームします。動画プレビュー用の GStreamer プラグインは同梱されています。
 3. 端末で保存先に移動して起動します。
 
    ```sh
@@ -53,7 +53,9 @@ FFmpeg と ffprobe は同じ配布版の組み合わせで使ってください�
 
 ### アプリ内更新
 
-Linux の AppImage と Apple Silicon の macOS 版では、起動時に新しい安定版を確認します。「更新して再起動」を選ぶと署名を確認して適用します。「あとで」を選ぶと次回起動時に再確認し、「このバージョンはスキップ」を選ぶと次の新版まで通知を止めます。Windows 版とアプリ内更新に未対応の旧版は GitHub Releases から手動で入れ替えてください。
+**旧 macOS・Linux 版は新しい配布方式のリリースを検出できません。** 初回は [最新安定版の Assets](https://github.com/mizucopo/video-trim-merger/releases/latest) から上表の製品 ZIP を取得し、新しいフォルダに展開します。編集内容を保存して旧版を終了し、各 OS の起動手順に沿って新版に入れ替えてください。Homebrew Cask で導入した場合は引き続き Homebrew で更新できます。
+
+移行後は Windows・macOS・Linux で起動時に新しい安定版を確認します。**ZIP をダウンロード** を押して保存先を選び、保存した ZIP を手動で展開して入れ替えます。**あとで** を選ぶと次回起動時に再確認し、**このバージョンはスキップ** を選ぶと次の新版まで通知を止めます。[更新画面の使い方](docs/tauri-updater.md)
 
 ## ソースから起動
 

@@ -5,7 +5,7 @@
 ## AppImage に切り替える
 
 1. 旧 ZIP 版を終了します。[README の Linux 欄](../README.md#linux)で、WebKitGTK 4.1、GTK 3、FUSE 2、FFmpeg と ffprobe の準備を確認します。
-2. [GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases/latest) の **Assets** から `video-trim-merger-<version>-linux-x86_64.AppImage` をダウンロードします。書き込み可能なフォルダに `video-trim-merger.AppImage` として保存します。
+2. [GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases/latest) の **Assets** から `video-trim-merger-<version>-linux-x86_64.zip` をダウンロードします。ZIP を展開し、中の AppImage を `video-trim-merger.AppImage` にリネームします。
 3. 端末で保存先に移動し、実行権限を付けて起動します。
 
    ```sh

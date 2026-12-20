@@ -22,6 +22,9 @@ const icons = {
   settings: `<path d="M10 2h4l.6 2.4 2 .9 2.2-1.2 2.8 3-1.2 2.2.7 2L23 12v2l-2.3.7-.9 2 1 2-2.9 2.5-2-1.1-1.8.7L13.5 23h-3l-.6-2.2-1.8-.7-2 1.1-2.9-2.5 1-2-.9-2L1 14v-2l1.9-.7.7-2-1.2-2.2 2.8-3 2.2 1.2 2-.9Z"/>
     <circle cx="12" cy="12.5" r="3.6"/>`,
   plug: '<path d="M8 2v6m8-6v6M4 8h16M6 8v4a6 6 0 0 0 12 0V8m-6 10v4"/>',
+  speaker: `<path d="M11 3 5 8H2v8h3l6 5Z"/>
+    <path class="gui-waves" d="M15 8a5 5 0 0 1 0 8M18 5a9 9 0 0 1 0 14"/>
+    <path class="gui-slash" d="M3 21 21 3"/>`,
   help: `<circle cx="12" cy="12" r="12" stroke="none" fill="currentColor"/>
     <path d="M12 6v7m0 4v.25" stroke="var(--gui-on-color)" stroke-width="2.5"/>`,
 };
@@ -60,6 +63,63 @@ function withTooltip(action: HTMLButtonElement, message: string) {
 
 export function createHelp(message: string, label = "補足") {
   return withTooltip(iconButton("help", label), message);
+}
+
+/** Bind only the supplied preview. Muting leaves its exact volume intact. */
+export function createPreviewVolume(media: HTMLMediaElement, t: Translate = japanese) {
+  const element = node("div", "gui-volume");
+  const mute = iconButton("speaker", t("プレビューのミュート"));
+  const slider = node("input", "gui-volume-slider");
+  slider.type = "range";
+  slider.min = "0";
+  slider.max = "100";
+  slider.step = "1";
+  slider.setAttribute("aria-label", t("プレビュー音量"));
+  const value = node("output", "gui-volume-value");
+  value.setAttribute("aria-hidden", "true");
+  element.append(mute, slider, value);
+
+  function render() {
+    mute.setAttribute("aria-pressed", String(media.muted));
+    mute.title = media.muted ? t("ミュートを解除") : t("ミュート");
+    slider.valueAsNumber = media.muted ? 0 : Math.round(media.volume * 100);
+    value.value = slider.value + "%";
+    slider.setAttribute("aria-valuetext", value.value);
+  }
+
+  // Keep native activation and range adjustments out of playback shortcuts.
+  mute.addEventListener("keydown", (event) => {
+    if (event.key === " " || event.key === "Enter") event.stopPropagation();
+  });
+  slider.addEventListener("keydown", (event) => {
+    if (
+      event.key.startsWith("Arrow") ||
+      ["Home", "End", "PageUp", "PageDown"].includes(event.key)
+    ) {
+      event.stopPropagation();
+    }
+  });
+  mute.addEventListener("click", () => {
+    media.muted = !media.muted;
+    render();
+  });
+  slider.addEventListener("input", () => {
+    media.volume = slider.valueAsNumber / 100;
+    media.muted = false;
+    render();
+  });
+  media.addEventListener("volumechange", render);
+  render();
+
+  function setDisabled(disabled: boolean) {
+    mute.disabled = disabled;
+    slider.disabled = disabled;
+  }
+  function dispose() {
+    media.removeEventListener("volumechange", render);
+    element.remove();
+  }
+  return { element, setDisabled, dispose };
 }
 
 type KeyOptions = {
@@ -138,6 +198,18 @@ export function createApiKeyField({ id, label, help, test, translate: t = japane
   return { element, input, setValue };
 }
 
+type DialogContent = {
+  title: string;
+  message?: string;
+};
+
+type ConfirmOptions = DialogContent & {
+  confirmLabel: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  onConfirm: () => void;
+};
+
 type GuiOptions = {
   main: HTMLElement;
   header: HTMLElement;
@@ -169,31 +241,75 @@ export function mountGui({ main, header, settings, version, translate: t = japan
     main.append(badge);
   }
 
-  const confirmation = node("dialog", "gui-dialog gui-confirm");
-  const question = t("処理を中止しますか？");
-  confirmation.setAttribute("aria-label", question);
-  const actions = node("div", "gui-actions");
-  const resume = button(t("続ける"));
-  resume.autofocus = true;
-  const stop = button(t("中止する"), "gui-danger");
-  actions.append(resume, stop);
-  confirmation.append(node("h2", "gui-heading", question), actions);
-  document.body.append(confirmation);
+  const dialogs = new Set<HTMLDialogElement>();
+  let messageId = 0;
+  function showDialog(
+    { title, message }: DialogContent,
+    dismissLabel: string,
+    execute?: HTMLButtonElement,
+  ) {
+    const dialog = node("dialog", execute ? "gui-dialog gui-confirm" : "gui-dialog gui-notice");
+    dialog.setAttribute("aria-label", title);
+    dialog.append(node("h2", "gui-heading", title));
+    if (message) {
+      const description = node("p", "gui-message", message);
+      description.id = "gui-message-" + ++messageId;
+      dialog.setAttribute("aria-describedby", description.id);
+      dialog.append(description);
+    }
+    const actions = node("footer", "gui-actions");
+    const dismiss = button(dismissLabel);
+    dismiss.autofocus = true;
+    dismiss.addEventListener("click", () => dialog.close());
+    actions.append(dismiss);
+    if (execute) actions.append(execute);
+    dialog.append(actions);
+    dialog.addEventListener("close", () => {
+      dialogs.delete(dialog);
+      dialog.remove();
+    });
+    dialogs.add(dialog);
+    document.body.append(dialog);
+    dialog.showModal();
+    return dialog;
+  }
+
+  function confirm(options: ConfirmOptions) {
+    const execute = button(options.confirmLabel, options.danger ? "gui-danger" : "gui-primary");
+    const dialog = showDialog(options, options.cancelLabel ?? t("キャンセル"), execute);
+    execute.addEventListener("click", () => {
+      if (!dialog.open) return;
+      dialog.close();
+      options.onConfirm();
+    });
+    return dialog;
+  }
+
+  function notify(content: DialogContent) {
+    return showDialog(content, t("OK"));
+  }
 
   let stopAction: (() => void) | undefined;
+  let stopDialog: HTMLDialogElement | undefined;
   function setStopAction(action: (() => void) | undefined) {
-    if (confirmation.open) confirmation.close();
+    stopDialog?.close();
+    stopDialog = undefined;
     stopAction = action;
   }
   function confirmStop() {
-    if (stopAction && !document.querySelector("dialog[open]")) confirmation.showModal();
+    if (!stopAction || document.querySelector("dialog[open]")) return;
+    stopDialog = confirm({
+      title: t("処理を中止しますか？"),
+      cancelLabel: t("続ける"),
+      confirmLabel: t("中止する"),
+      danger: true,
+      onConfirm() {
+        const action = stopAction;
+        setStopAction(undefined);
+        action?.();
+      },
+    });
   }
-  resume.addEventListener("click", () => confirmation.close());
-  stop.addEventListener("click", () => {
-    const action = stopAction;
-    setStopAction(undefined);
-    action?.();
-  });
 
   // Native cancellation can restore focus to the workspace before the key is released.
   let escapeHeld = false;
@@ -216,7 +332,14 @@ export function mountGui({ main, header, settings, version, translate: t = japan
       event.preventDefault();
       return;
     }
-    // Leave the native cancel event to the topmost dialog, including the updater.
+    // Native Escape can dismiss a whole group of dialogs opened without another user gesture.
+    const target = event.target instanceof Element ? event.target.closest("dialog") : null;
+    if (target && dialogs.has(target)) {
+      event.preventDefault();
+      target.close();
+      return;
+    }
+    // Settings, the updater and other dialogs keep their own native cancel behavior.
     if (modal) return;
     event.preventDefault();
     confirmStop();
@@ -229,10 +352,14 @@ export function mountGui({ main, header, settings, version, translate: t = japan
     window.removeEventListener("keydown", handleEscape, true);
     window.removeEventListener("keyup", handleEscape, true);
     window.removeEventListener("blur", releaseEscape);
-    confirmation.remove();
+    for (const dialog of dialogs) {
+      dialog.close();
+      dialog.remove();
+    }
+    dialogs.clear();
     settingsButton?.remove();
     settingsDialog?.remove();
     badge.remove();
   }
-  return { settingsButton, settingsDialog, setStopAction, confirmStop, dispose };
+  return { settingsButton, settingsDialog, confirm, notify, setStopAction, confirmStop, dispose };
 }

@@ -120,6 +120,7 @@ beforeEach(async () => {
     capturedAt: null,
   }));
   responses.clear();
+  responses.set("check_update", () => null);
   responses.set("gpu_status", () => gpuAvailable);
   responses.set("open_folder", () => ({ root, name: "fixtures", clips, warnings: [] }));
   responses.set("preview_path", () => `${root}/first.mp4`);
@@ -240,7 +241,8 @@ describe("saving with exclusion edits", () => {
     await vi.waitFor(() => expect(dialog("result").open).toBe(true));
     expect(
       invoke.mock.calls.filter(
-        ([command]) => !["gpu_status", "open_folder", "preview_path"].includes(command),
+        ([command]) =>
+          !["check_update", "gpu_status", "open_folder", "preview_path"].includes(command),
       ),
     ).toEqual([
       [

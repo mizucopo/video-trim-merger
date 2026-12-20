@@ -29,6 +29,7 @@ it("shows the source folder guidance and updates the full path after each select
   const firstRoot = "/Volumes/素材/旅行  2026";
   const nextRoot = `C:\\Videos\\${"a".repeat(240)}`;
   invoke
+    .mockResolvedValueOnce(null)
     .mockResolvedValueOnce({ available: false, message: "未対応です。" })
     .mockResolvedValueOnce(null)
     .mockResolvedValueOnce({ root: firstRoot, clips: [], warnings: [] })
@@ -61,6 +62,7 @@ it("shows the source folder guidance and updates the full path after each select
   await openFolder();
   expect(info.querySelector("strong")?.textContent).toBe(nextRoot);
   expect(invoke.mock.calls).toEqual([
+    ["check_update", { legacySkip: null }],
     ["gpu_status"],
     ...Array.from({ length: 4 }, () => ["open_folder"]),
   ]);

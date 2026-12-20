@@ -12,6 +12,8 @@ Tauri Release の公開後、`promote-latest` がその Release を最新の完�
 
 Tap 側 workflow は事前に main へ配置し、登録済みアプリの公開 Release と実際の配布物を独立に検証する必要があります。通知本文には version・URL・SHA・release本文を渡しません。重複通知を冪等に扱い、同一版の二重更新や旧版への後退を防ぎ、複数アプリの通知が並ぶ場合も最新状態を照合してください。テンプレートは Tap の Cask や公開ロジックを生成しません。
 
+Cask は[更新画面](tauri-updater.md)と同じ macOS ARM64 用 ZIP を参照します。通知後は Cask の対象バージョン、取得 URL と SHA-256 を公開済みの ZIP と照合し、Cask から取得できることを確認してください。
+
 ## 資格情報と有効化
 
 1. 専用 GitHub App を作り、`mizucopo/homebrew-tap` だけにインストールします。Repository permissions は Actions read/write と暗黙の Metadata read-only のみ。Contents・Administration・Secrets・Workflows 権限や Webhook は不要です。Actions write は起動以外の Actions 操作も含み、名前付き workflow だけの権限ではありません。

@@ -174,15 +174,23 @@ dialog.gui-settings {
   gap: 0.55rem;
 }
 
-dialog.gui-confirm {
+dialog.gui-confirm,
+dialog.gui-notice {
   width: 384px;
   padding: calc(1.5 * var(--gui-space));
 }
 
+.gui-message {
+  margin: var(--gui-space) 0 0;
+}
+
 .gui-actions {
-  flex-wrap: wrap;
-  justify-content: end;
+  justify-content: space-between;
   margin-top: calc(2 * var(--gui-space));
+}
+
+.gui-notice .gui-actions {
+  justify-content: center;
 }
 
 button.gui-button,
@@ -236,6 +244,83 @@ button.gui-close {
 
 button.gui-close:hover:enabled {
   border-color: #879ab3;
+}
+
+.gui-volume {
+  display: grid;
+  grid-template-columns: var(--gui-icon-button) minmax(0, 1fr) calc(3ch + 1em);
+  align-items: center;
+  min-width: 0;
+  color: var(--gui-text);
+  font:
+    600 12px Menlo,
+    Consolas,
+    "Liberation Mono",
+    monospace;
+}
+
+.gui-volume button.gui-icon {
+  padding-inline-start: 12px;
+  border: none;
+  background: transparent;
+}
+
+.gui-volume button.gui-icon:hover:enabled {
+  color: var(--gui-primary);
+}
+
+.gui-volume button.gui-icon > svg {
+  width: 16px;
+  height: 16px;
+}
+
+.gui-volume [aria-pressed="true"] .gui-waves,
+.gui-volume [aria-pressed="false"] .gui-slash {
+  display: none;
+}
+
+input.gui-volume-slider {
+  min-width: 0;
+  width: calc(100% - 4px);
+  height: var(--gui-icon-button);
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  accent-color: var(--gui-primary);
+}
+
+input.gui-volume-slider:disabled {
+  opacity: 0.55;
+}
+
+@media (forced-colors: none) {
+  @supports selector(input::-webkit-slider-thumb) {
+    input.gui-volume-slider {
+      -webkit-appearance: none;
+    }
+  }
+
+  .gui-volume-slider::-webkit-slider-runnable-track {
+    height: 7px;
+    border-radius: 4px;
+    background: #a6a6a6;
+  }
+
+  .gui-volume-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 18px;
+    height: 16px;
+    margin-top: -4.5px;
+    border-radius: 9px;
+    background: var(--gui-background);
+    box-shadow: 0 1px 4px #17253a55;
+  }
+}
+
+.gui-volume-value {
+  text-align: end;
+  white-space: nowrap;
 }
 
 button.gui-primary,
@@ -342,6 +427,7 @@ input.gui-input[aria-invalid="true"] {
 
 :is(.gui-main, .gui-dialog) :focus-visible,
 button.gui-button:focus-visible,
+input.gui-volume-slider:focus-visible,
 input.gui-input:focus-visible {
   outline: 2px solid var(--gui-focus);
   outline-offset: 3px;

@@ -6,7 +6,7 @@
 - 手動公開では main branch を指定する。main 以外の branch・tag を指定すると、checkout・認証設定・採番の前に失敗し、main を指定する案内を表示する。
 - 標準 GITHUB_TOKEN に contents:write と pull-requests:read を許す。main とタグへの直接 push を許す repository 設定を使う。force push は不要。PR 必須等の設定で拒否される場合は設定を確認し、workflow 側で保護を回避しない。
 - バージョンの取得元、ロックファイル、公開タグは `.github/release.json` の `version` と `publication` に宣言する。
-- アプリ内更新には [Updater 署名鍵](tauri-updater.md) が必要。安定版の公開後に [Homebrew Tap へ通知](homebrew-tap-notification.md) するための設定も確認する。
+- [更新画面で取得する配布 ZIP と旧版からの移行手順](tauri-updater.md) を確認する。安定版の公開後に [Homebrew Tap へ通知](homebrew-tap-notification.md) するための設定も確認する。
 
 Tauri の配布ジョブは起動時の main コミットから検証スクリプトを読み込む。その run の候補 SHA・候補 ref・main の first-parent 履歴を確認してから、採番コミットへ切り替える。配布ワークフローの共有 Actions キャッシュは `cache-mode: none` で読み書きともに無効にする。品質検証とビルドにはリポジトリの読み取り権限を与え、Git 認証情報は checkout 後に残さない。
 
@@ -56,11 +56,13 @@ Release の分類は採番済みの SemVer で決める。build metadata は分�
 
 Linux x86_64、Windows x64・ARM64、macOS ARM64 の4環境でビルドと起動検証を行う。採番コミットは `main` に反映する。旧方式でタグに保存済みの採番記録は次回の採番に使うため保持する。
 
-ZIP 名は `<repository>-<version>-<platform>.zip`。Linux では同じ接頭辞の `linux-x86_64.AppImage` を直接配布する。各 native runner が ZIP から展開したアプリまたは AppImage を起動し、4環境の配布物の検証がすべて成功してから公開する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。WebView の起動完了を検証する場合は [製品スクリプト](native-distribution-configuration.md) を `tests/gui-smoke.sh` に配置する。
+配布物は `<repository>-<version>-<platform>.zip` 形式の製品 ZIP 4本。Linux の `<repository>-<version>-linux-x86_64.zip` には AppImage が入る。GitHub が自動表示する Source code 2件は配布数に含めない。各 native runner が ZIP を展開してアプリを起動し、4環境で検証に成功してから同じ Release に公開する。起動後 5 秒以内に終了した場合は build job が失敗し、公開へ進まない。WebView の起動完了を検証する場合は [製品スクリプト](native-distribution-configuration.md) を `tests/gui-smoke.sh` に配置する。
 
-正式タグ発行時に元の run ID、リポジトリ名、対象 platform、Linux の配布形式、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と、各配布物のアップロード完了（新しい安定版は macOS の更新アーカイブ、両 OS の `.sig` と `latest.json` も含む）を確認する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付き正式タグから始まる。タグ発行前に止まったビルドは元の Actions run で確認する。
+正式タグ発行時に元の run ID、リポジトリ名、対象 platform、prerelease の有無をタグの注釈に保存する。`Tauri Release Monitor` は main 上で 30 分ごとに動き、元 run が停止してもタグに対応する非 draft の Release と各配布物のアップロード完了を確認する。過去のタグは当時の注釈に従って旧形式の配布物も照合する。意図した prerelease は安定版への昇格なしで完了する。監視は注釈付き正式タグから始まる。タグ発行前に止まったビルドは元の Actions run で確認する。
 
 実行中または採番不要の run は通知しない。元 run の失敗が確定した時点、またはタグ発行後 1 時間を過ぎても公開完了を確認できない時点で、タグ、欠けた配布物、元 run へのリンクをリポジトリの Issue に記録する。同じタグと同じ公開状態・不足する配布物の組み合わせには Issue を一件だけ作るため、リポジトリで Issues を利用できる必要がある。
+
+安定版を GitHub Latest にする前に、`promote-latest` が公開された ZIP 4本の名前と GitHub Releases API の SHA-256 を正式タグの検証記録と照合する。更新画面からのダウンロードでも同じ SHA-256 を使う。
 
 main の履歴で最新の公開済み安定版は、配布物が揃った後も GitHub Latest を確認する。元 run が終了し、Latest が旧版のままか未設定なら、通知直前に再確認して対象タグ、確認した Latest、元 run へのリンクを Issue に記録する。待機中・実行中や後続の安定版が Latest の場合は通知しない。同じ対象タグと Latest の組み合わせには一度だけ通知する。監視は Latest や公開済みの配布物を変更しない。元 run の `promote-latest` を確認し、必要なら失敗ジョブを再実行する。
 

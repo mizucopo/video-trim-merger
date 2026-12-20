@@ -2678,6 +2678,40 @@ def verify_release_uploads(git, gh, files, assets):
         )
 
 
+def promote_tauri(gh, release, files):
+    tag = release["tag_name"]
+    version = version_key(tag, "semver")
+    require(
+        release["draft"] is False and release["prerelease"] is False and version[1] == 1,
+        "Expected a published stable Tauri release",
+    )
+    prefix = gh.repository.split("/")[1] + "-" + tag
+    names = {f"{prefix}-{platform}.zip" for platform in TAURI_PLATFORMS}
+    require(set(files) == names and len(release["assets"]) == len(names), "Unexpected Tauri ZIP set")
+    for name in names:
+        asset = completed_rust_asset(release["assets"], name)
+        require(
+            asset and asset.get("digest") == "sha256:" + files[name],
+            f"Missing or mismatched download digest for {name}",
+        )
+    current = gh.repo("/releases/latest", missing=True)
+    if current is not None:
+        require(current["draft"] is False and current["prerelease"] is False, "Invalid Latest release")
+        previous = version_key(current["tag_name"].removeprefix("v"), "semver")
+        if previous > version:
+            return False
+        if previous == version:
+            require(current["id"] == release["id"], "Another release has the same version")
+            return True
+    gh.repo(f"/releases/{release['id']}", method="PATCH", payload={"make_latest": "true"})
+    promoted = gh.repo("/releases/latest")
+    require(
+        promoted["id"] == release["id"] and promoted["tag_name"] == tag,
+        "Could not confirm Latest Tauri release",
+    )
+    return True
+
+
 def upload_rust_asset(git, gh, release, assets, path):
     complete = completed_rust_asset(assets, path.name)
     if complete:
@@ -3089,8 +3123,7 @@ def tauri_tag_trailers(plan, version, run_id, head, event_path):
         "head": head,
         "run": run_id,
         "platforms": TAURI_RELEASE_PLATFORMS,
-        "linux_appimage": True,
-        "macos_updater": not plan["is_prerelease"],
+        "zip_download": True,
         "version": version,
         "prerelease": plan["is_prerelease"],
     }
@@ -3127,6 +3160,10 @@ def tauri_tag_receipt(git, row, prefix="refs/tags/"):
         and bool(receipt["platforms"])
         and len(set(receipt["platforms"])) == len(receipt["platforms"])
         and set(receipt["platforms"]) <= set(TAURI_PLATFORMS)
+        and type(receipt.get("zip_download", False)) is bool
+        and (not receipt.get("zip_download") or (
+            not receipt.get("linux_appimage") and not receipt.get("macos_updater")
+        ))
         and type(receipt.get("linux_appimage", False)) is bool
         and (not receipt.get("linux_appimage") or "linux-x86_64" in receipt["platforms"])
         and type(receipt.get("macos_updater", False)) is bool
@@ -3216,8 +3253,11 @@ def tauri_stable_successors(receipt, receipts, main_positions):
         and main_positions.get(candidate["source"], position) < position
         and version_key(candidate["version"], "semver") > version
         and set(receipt["platforms"]) <= set(candidate["platforms"])
-        and (not receipt.get("linux_appimage") or candidate.get("linux_appimage"))
-        and (not receipt.get("macos_updater") or candidate.get("macos_updater"))
+        and (candidate.get("zip_download") or (
+            not receipt.get("zip_download")
+            and (not receipt.get("linux_appimage") or candidate.get("linux_appimage"))
+            and (not receipt.get("macos_updater") or candidate.get("macos_updater"))
+        ))
     ]
 
 
@@ -3306,9 +3346,9 @@ def tauri_verified_recovery(git, gh, receipt, receipts, positions, releases):
     for tag in tauri_unseen_stable_tags(receipt, receipts, positions, releases):
         try:
             probe = {**receipt, "tag": tag, "version": tag, "repository": gh.repository}
-            # A ZIP release can be superseded by an AppImage. The fetched tag
-            # must still confirm the actual format and all required assets.
-            probes = [probe]
+            # Probe both sides of the migration. Only the fetched tag can
+            # establish which format the successor really committed to.
+            probes = [probe, {**probe, "linux_appimage": False, "macos_updater": False}]
             if "linux-x86_64" in receipt["platforms"] and not receipt.get("linux_appimage"):
                 probes.append({**probe, "linux_appimage": True})
             if not any(tauri_release_state(item, releases)[0] == "complete" for item in probes):
@@ -3671,6 +3711,7 @@ def main():
             "notes",
             "read-api",
             "tauri-monitor",
+            "tauri-promote",
         ],
     )
     parser.add_argument("--root", default=".")
@@ -3775,6 +3816,12 @@ def main():
                     tag_oid=tag_oid,
                 )
             }
+        elif args.action == "tauri-promote":
+            tag = plan["publication"]["release_tag"]
+            release = gh.repo("/releases/tags/" + parse.quote(tag, safe=""))
+            checked_release_id(release, plan["publication"])
+            files = tag_verification(git, git.text("rev-parse", f"refs/tags/{tag}"))["files"]
+            values = {"promoted": str(promote_tauri(gh, release, files)).lower()}
         elif args.action == "verify-uploads":
             record = record_at(git, os.environ["RELEASE_SHA"])
             if "Base" in record:
