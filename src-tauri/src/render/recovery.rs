@@ -9,7 +9,9 @@ use std::ops::Range;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use super::{Clip, Operation, check_cancelled, media, number, simple_tracks};
+use super::{
+    Clip, Operation, Progress, check_cancelled, counted_progress, media, number, simple_tracks,
+};
 
 const INVALID: &str = "MP4 の音声サンプルの位置または時刻を確認できません。";
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
@@ -48,8 +50,11 @@ pub(super) fn recover(
     first_missing: usize,
     end_exclusive: usize,
     operation: Option<&Operation>,
+    progress: &mut dyn FnMut(Progress),
+    detail: &str,
 ) -> Result<Recovered, String> {
     check_cancelled(operation)?;
+    progress(Progress::step("音声の回収位置を確認中", detail));
     clip.verify()?;
     let audio = clip.audio().ok_or(INVALID)?;
     let channels = match (audio["channels"].as_u64(), audio["channel_layout"].as_str()) {
@@ -100,6 +105,13 @@ pub(super) fn recover(
     let mut output = NamedTempFile::with_suffix(".aac").map_err(|error| error.to_string())?;
     let mut locations = Vec::with_capacity(packets.len());
     let mut position = 0;
+    let mut report = counted_progress(
+        progress,
+        "後続の音声を回収中",
+        detail,
+        packets.len(),
+        "パケット",
+    );
     for packet in packets {
         check_cancelled(operation)?;
         write_adts(&mut input, &mut output, packet, channels)
@@ -107,6 +119,7 @@ pub(super) fn recover(
         let size = ADTS_HEADER + packet.size as usize;
         locations.push((position, size));
         position += size as u64;
+        report(locations.len());
     }
     clip.verify()?;
 

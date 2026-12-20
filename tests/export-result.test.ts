@@ -823,7 +823,7 @@ describe("partial conversion approval", () => {
   );
 });
 
-describe("cancelling a running operation", () => {
+describe("operation progress and cancellation", () => {
   function escape(repeat = false): boolean {
     return (document.activeElement ?? document).dispatchEvent(
       new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, repeat }),
@@ -862,6 +862,7 @@ describe("cancelling a running operation", () => {
   }
 
   const scanProgress = {
+    stage: "scan",
     index: 1,
     count: 2,
     name: "first.mp4",
@@ -871,6 +872,128 @@ describe("cancelling a running operation", () => {
     total: 4,
   };
   const emptyScan = { clips: [{ id: 0, ranges: [] }] };
+
+  it("shows scan targets before the first sample and keeps measured progress across clips", async () => {
+    const scan = suspend("scan_caps");
+    click("#scan-caps");
+    expect(find("#progress-label").textContent).toContain("スキャン");
+    expect(find("#progress-detail").textContent).toContain("2本");
+    expect(find("#progress-bar").hasAttribute("value")).toBe(false);
+    scan.progress({ ...scanProgress, processed: null, scanned: null });
+    expect(find("#progress-detail").textContent).toContain("1 / 2 本目：first.mp4");
+    expect(find("#progress-percent").textContent).toBe("");
+    scan.progress(scanProgress);
+    expect(find("#progress-percent").textContent).toBe("12%");
+    scan.progress({
+      stage: "timed",
+      label: "読み取りエラー後の映像の時刻を確認中",
+      detail: "first.mp4",
+      processed: 1,
+      duration: 2,
+    });
+    expect(find("#progress-label").textContent).toContain("読み取りエラー後");
+    expect(find("#progress-percent").textContent).toBe("50%");
+    scan.progress({ ...scanProgress, index: 2, name: "second.mp4", processed: null, scanned: 2 });
+    expect(find("#progress-detail").textContent).toContain("2 / 2 本目：second.mp4");
+    expect(find("#progress-detail").textContent).toContain("合計 00:00:02.00 / 00:00:04.00");
+    expect(find("#progress-percent").textContent).toBe("50%");
+    scan.fail("スキャン失敗");
+    await vi.waitFor(() => expect(find("#status").textContent).toBe("スキャン失敗"));
+    expect(find("#task-progress").hidden).toBe(true);
+  });
+
+  it("distinguishes counted and unmeasured work from approval before and during export", async () => {
+    const preparation = suspend("prepare_export");
+    const exporting = suspend("export_video");
+    click("#export");
+    const check = {
+      stage: "counted",
+      label: "映像を検査中",
+      detail: "first.mp4",
+      completed: 4,
+      total: 12,
+      unit: "区間",
+    };
+    preparation.progress(check);
+    expect(find("#progress-label").textContent).toBe(check.label);
+    expect(find("#progress-percent").textContent).toBe("33%");
+    expect(find("#progress-scope").hidden).toBe(false);
+    expect(find("#progress-bar").getAttribute("value")).toBe("33");
+    expect(find("#progress-detail").textContent).toContain("12区間のうち4区間完了");
+    expect(find("#progress-detail").textContent).toContain("first.mp4");
+    preparation.progress({
+      stage: "step",
+      label: "音声を確認中",
+      detail: "2 / 2 本目：second.mp4",
+    });
+    expect(find("#progress-label").textContent).toBe("音声を確認中");
+    expect(find("#progress-detail").textContent).toBe("2 / 2 本目：second.mp4");
+    expect(find("#progress-percent").textContent).toBe("");
+    expect(find("#progress-scope").hidden).toBe(true);
+    expect(find("#progress-bar").hasAttribute("value")).toBe(false);
+    preparation.finish({ reencode: null });
+    await vi.waitFor(() => expect(exporting.operationId).toEqual(expect.any(String)));
+    exporting.progress({ ...check, completed: 7 });
+    expect(find("#progress-percent").textContent).toBe("58%");
+    exporting.finish({ retry });
+    await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+    expect(find("#task-progress").hidden).toBe(true);
+    expect(find("#status").textContent).toContain("確認待ち");
+    click(".gui-confirm[open] [autofocus]");
+    await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
+  });
+
+  it("shows measured time within a long clip and never reports completion if saving fails", async () => {
+    trimOneClip();
+    const preparation = suspend("prepare_export");
+    const exporting = suspend("export_video");
+    await beginSave();
+    preparation.progress({
+      stage: "timed",
+      label: "映像を検査中",
+      detail: "first.mp4",
+      processed: 900,
+      duration: 3600,
+    });
+    expect(find("#progress-label").textContent).toBe("映像を検査中");
+    expect(find("#progress-percent").textContent).toBe("25%");
+    expect(find("#progress-detail").textContent).toContain("00:15:00.00 / 01:00:00.00");
+    preparation.finish({ reencode: retry });
+    await vi.waitFor(() => expect(exporting.operationId).toEqual(expect.any(String)));
+    for (const [stage, label] of [
+      ["encode", "エンコード中"],
+      ["concat", "動画を連結中"],
+    ]) {
+      exporting.progress({ stage, processed: null, duration: 3600 });
+      expect(find("#progress-label").textContent).toBe(label);
+      expect(find("#progress-detail").textContent).toContain("first.mp4");
+      expect(find("#progress-detail").textContent).toContain("全01:00:00.00");
+      expect(find("#progress-percent").textContent).toBe("");
+      expect(find("#progress-bar").hasAttribute("value")).toBe(false);
+      exporting.progress({ stage, processed: 1800, duration: 3600, detail: "3 / 4 区間目" });
+      expect(find("#progress-percent").textContent).toBe("50%");
+      expect(find("#progress-detail").textContent).toContain("3 / 4 区間目");
+    }
+    exporting.progress({ stage: "verify" });
+    expect(find("#progress-label").textContent).toBe("出力を検証中");
+    expect(find("#progress-percent").textContent).toBe("");
+    exporting.progress({
+      stage: "timed",
+      label: "出力を検証中",
+      detail: "",
+      processed: 3600,
+      duration: 3600,
+    });
+    expect(find("#progress-percent").textContent).toBe("99%");
+    exporting.progress({ stage: "save" });
+    expect(find("#task-progress").hidden).toBe(true);
+    expect(find("#status").textContent).toBe("出力を確定中…");
+    exporting.fail("保存失敗");
+    await vi.waitFor(() => expect(find("#status").textContent).toBe("保存失敗"));
+    expect(find("#task-progress").hidden).toBe(true);
+    expect(find("#progress-percent").textContent).not.toBe("100%");
+    expect(dialog("result").open).toBe(false);
+  });
 
   it("dismisses a conversion prompt on Escape without starting or cancelling an export", async () => {
     responses.set("prepare_export", () => ({ reencode: retry }));
@@ -891,10 +1014,16 @@ describe("cancelling a running operation", () => {
     await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
     click(".gui-confirm[open] .gui-primary");
     await vi.waitFor(() => expect(pending.operationId).toEqual(expect.any(String)));
-    pending.progress({ stage: "gpu_unavailable", reason: "GPUエラー" });
+    pending.progress({ stage: "encode", processed: 3, duration: 4 });
+    expect(find("#progress-label").textContent).toBe("エンコード中");
+    expect(find("#progress-percent").textContent).toBe("75%");
+    pending.progress({ stage: "gpu_unavailable", reason: "GPUエラー", retry: true });
+    expect(find("#progress-label").textContent).toBe("CPUに切り替え中");
+    expect(find("#progress-percent").textContent).toBe("");
     expect(find("#progress-detail").textContent).toBe("GPUエラー");
     pending.progress({ stage: "encode", processed: 1, duration: 4 });
     expect(find("#progress-label").textContent).toBe("CPUで再処理中");
+    expect(find("#progress-percent").textContent).toBe("25%");
     escape();
     click(".gui-confirm[open] .gui-danger");
     pending.fail("operation_cancelled");
@@ -913,17 +1042,19 @@ describe("cancelling a running operation", () => {
     const partial = suspend("export_video");
     copy.finish({ retry: { ...retry, kind: "partial" } });
     await vi.waitFor(() => expect(partial.operationId).toEqual(expect.any(String)));
-    partial.progress({ stage: "gpu_unavailable", reason: "GPUエラー" });
+    partial.progress({ stage: "gpu_unavailable", reason: "GPUエラー", retry: true });
     expect(find("#progress-detail").textContent).toBe("GPUエラー");
     partial.progress({ stage: "encode", processed: 0.5, duration: 1 });
     expect(find("#progress-label").textContent).toBe("CPUで再処理中");
 
     const full = suspend("export_video");
     const reason = "部分再エンコード後のつなぎ目を検証できませんでした。";
-    partial.finish({ retry: { kind: "full", reason, changes: [] } });
+    partial.finish({ retry: { kind: "full", reason, changes: [] }, gpuUnavailable: "GPUエラー" });
     await vi.waitFor(() => expect(full.operationId).toEqual(expect.any(String)));
-    full.progress({ stage: "preparing" });
+    full.progress({ stage: "step", label: "保存先を確認中", detail: "" });
+    full.progress({ stage: "gpu_unavailable", reason: "GPUエラー", retry: false });
     full.progress({ stage: "encode", processed: 0.5, duration: 1 });
+    expect(find("#progress-label").textContent).toBe("CPUでエンコード中");
     expect(find("#progress-percent").textContent).toBe("50%");
     expect(find("#status").hidden).toBe(false);
     expect(find("#status").textContent).toContain("全体の再エンコード");
@@ -1044,10 +1175,15 @@ describe("cancelling a running operation", () => {
     const preparation = suspend("prepare_export");
     responses.set("cancel_operation", () => "cancelling");
     click("#export");
+    preparation.progress({ stage: "select_destination" });
+    expect(find("#status").textContent).toContain("保存先の確認待ち");
+    expect(find("#task-progress").hidden).toBe(true);
     expect(escape()).toBe(true);
     expect(stopButton()).toBeNull();
 
-    preparation.progress({ stage: "preparing" });
+    preparation.progress({ stage: "step", label: "保存先を確認中", detail: "" });
+    expect(find("#status").hidden).toBe(true);
+    expect(find("#task-progress").hidden).toBe(false);
     expect(escape()).toBe(false);
     expect(find(".gui-confirm[open] .gui-heading").textContent).toContain("書き出しの準備");
     click(".gui-confirm[open] .gui-danger");
@@ -1140,6 +1276,8 @@ describe("cancelling a running operation", () => {
       await vi.waitFor(() => expect(dialog("result").open).toBe(true));
       expect(find("#status").hidden).toBe(true);
       expect(find("#progress-label").textContent).toBe("書き出しました。");
+      expect(find("#progress-percent").textContent).toBe("100%");
+      expect(find("#progress-scope").hidden).toBe(true);
       click("#keep-sources");
       await expectKept();
     },

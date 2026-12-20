@@ -207,6 +207,8 @@ fn supported(clip: &Clip, stream: &Value) -> bool {
 pub(super) fn for_full(
     edit: &Edit,
     operation: Option<&Operation>,
+    progress: &mut dyn FnMut(Progress),
+    detail: &str,
 ) -> Result<Option<Suffix>, String> {
     let clip = &edit.clip;
     // The sample-clock checks below do not apply to containers such as
@@ -217,11 +219,21 @@ pub(super) fn for_full(
     let Some(stream) = clip.audio().filter(|s| s["codec_name"] == "aac") else {
         return Ok(None);
     };
-    let mut tracks = packet_tracks(&clip.path, &[clip.audio_index()], false, operation)
-        .map_err(RenderError::message)?;
+    let (start, duration) = number(stream, "start_time")
+        .zip(number(stream, "duration"))
+        .unwrap_or_default();
+    let mut tracks = packet_tracks_with_progress(
+        &clip.path,
+        &[clip.audio_index()],
+        false,
+        operation,
+        timed_progress(progress, "音声の時刻を読み取り中", detail, start, duration),
+    )
+    .map_err(RenderError::message)?;
     let packets = tracks.pop().unwrap();
     if supported(clip, stream) {
-        return inspect(edit, stream, &packets, operation).map(|(_, suffix)| suffix);
+        return inspect(edit, stream, &packets, operation, progress, detail)
+            .map(|(_, suffix)| suffix);
     }
     let last = packets.last().ok_or("音声を読み出せません。")?;
     let read_end = last.pts + last.length;
@@ -234,16 +246,24 @@ pub(super) fn for_full(
             .iter()
             .find(|p| !p.discard)
             .ok_or("有効な音声がありません。")?;
-        for span in &edit.kept {
+        let mut report = counted_progress(
+            progress,
+            "音声の連続性を確認中",
+            detail,
+            edit.kept.len(),
+            "区間",
+        );
+        for (index, span) in edit.kept.iter().enumerate() {
             let start = (clip.video_start() + span.start).max(first.pts);
             let end = (clip.video_start() + span.end).min(read_end);
             if start < end && clock(stream, &packets, Span { start, end })?.is_some() {
                 return Err("採用区間の途中で音声が途切れています。".into());
             }
+            report(index + 1);
         }
         return Ok(None);
     }
-    inspect(edit, stream, &packets, operation).map(|(_, suffix)| suffix)
+    inspect(edit, stream, &packets, operation, progress, detail).map(|(_, suffix)| suffix)
 }
 
 pub(super) fn inspect(
@@ -251,6 +271,8 @@ pub(super) fn inspect(
     stream: &Value,
     packets: &[Packet],
     operation: Option<&Operation>,
+    progress: &mut dyn FnMut(Progress),
+    detail: &str,
 ) -> Result<(Option<f64>, Option<Suffix>), String> {
     let clip = &edit.clip;
     let origin = clip.video_start();
@@ -260,8 +282,8 @@ pub(super) fn inspect(
             return Err("音声パケットを取得できません。".into());
         }
         let end = round_to_samples(kept_end).div_ceil(AAC_FRAME) as usize;
-        let recovered = recovery::recover(clip, 0, end, operation)?;
-        return repair::inspect(edit, packets, Some(recovered), operation)
+        let recovered = recovery::recover(clip, 0, end, operation, progress, detail)?;
+        return repair::inspect(edit, packets, Some(recovered), operation, progress, detail)
             .map(|suffix| (None, suffix));
     };
     let read_end = last.pts + last.length;
@@ -277,14 +299,29 @@ pub(super) fn inspect(
                 return Err("読み出しが止まった位置と AAC のサンプル時刻が一致しません。".into());
             }
             let end = round_to_samples(kept_end).div_ceil(AAC_FRAME) as usize;
-            Some(recovery::recover(clip, packets.len(), end, operation)?)
+            Some(recovery::recover(
+                clip,
+                packets.len(),
+                end,
+                operation,
+                progress,
+                detail,
+            )?)
         } else {
             None
         };
-        return repair::inspect(edit, packets, recovered, operation).map(|suffix| (None, suffix));
+        return repair::inspect(edit, packets, recovered, operation, progress, detail)
+            .map(|suffix| (None, suffix));
     }
     let mut tail = None;
-    for &span in &edit.kept {
+    let mut report = counted_progress(
+        progress,
+        "音声の連続性を確認中",
+        detail,
+        edit.kept.len(),
+        "区間",
+    );
+    for (index, &span) in edit.kept.iter().enumerate() {
         check_cancelled(operation)?;
         let absolute = Span {
             start: origin + span.start,
@@ -304,6 +341,7 @@ pub(super) fn inspect(
                 tail = gap;
             }
         }
+        report(index + 1);
     }
     if !truncated || kept_end <= read_end + 0.000_001 {
         return Ok((tail, None));

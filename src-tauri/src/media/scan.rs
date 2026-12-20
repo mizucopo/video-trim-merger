@@ -1,6 +1,7 @@
 //! Keep the cheap fixed-rate scan for healthy inputs. After a decode failure
 //! recheck the boundary at source frame resolution, then restart at sync samples.
 use super::*;
+use crate::progress::{Progress, timed_progress};
 use std::io::BufRead;
 
 mod hevc;
@@ -124,6 +125,7 @@ pub(crate) fn scan_caps(
     clip: &Clip,
     operation: Option<&Operation>,
     mut on_progress: impl FnMut(f64),
+    on_recovery: &mut dyn FnMut(Progress),
 ) -> Result<CapScan, String> {
     check_cancelled(operation)?;
     clip.verify()?;
@@ -169,7 +171,7 @@ pub(crate) fn scan_caps(
             unscanned: Vec::new(),
         }
     } else {
-        recover(clip, operation, frames, &mut report)?
+        recover(clip, operation, frames, &mut report, on_recovery)?
     };
     clip.verify()?;
     report(clip.duration);
@@ -191,6 +193,7 @@ fn pictures(
     clip: &Clip,
     start: f64,
     operation: Option<&Operation>,
+    mut on_packet: impl FnMut(i64),
 ) -> Result<Vec<Picture>, String> {
     let mut command = ffprobe()?;
     input_options(command.args([
@@ -235,8 +238,10 @@ fn pictures(
             let location = field("pos=")
                 .and_then(|s| s.parse().ok())
                 .zip(field("size=").and_then(|s| s.parse().ok()));
+            let pts = number("pts=")?;
+            on_packet(pts);
             packets.push(Picture {
-                pts: number("pts=")?,
+                pts,
                 duration: number("duration=")?,
                 key: flags.contains('K'),
                 location,
@@ -326,6 +331,7 @@ fn recover(
     operation: Option<&Operation>,
     mut frames: Vec<Luma>,
     report: &mut impl FnMut(f64),
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<CapScan, String> {
     let (num, den) = clip.video()["time_base"]
         .as_str()
@@ -343,7 +349,18 @@ fn recover(
     // to a sync point, including for recordings with long GOPs.
     let sampled = frames.len() as f64 / SAMPLE_RATE as f64;
     let rewind = (sampled - 2.).max(0.);
-    let mut packets = pictures(clip, rewind, operation)?;
+    // Packet timestamps measure the re-read, not successfully scanned frames.
+    let mut packets = {
+        let mut reading = timed_progress(
+            progress,
+            "読み取りエラー後の映像の時刻を確認中",
+            &clip.name,
+            rewind,
+            clip.duration - rewind,
+        );
+        pictures(clip, rewind, operation, |pts| reading(time(pts)))?
+    };
+    progress(Progress::step("キャップスキャンを再開中", &clip.name));
     let first = packets.first().map_or(0., |p| time(p.pts).max(0.));
     if packets.is_empty() && !frames.is_empty() {
         return Err(BAD_TIME.into());
@@ -368,7 +385,7 @@ fn recover(
         && clip.video()["codec_name"] == "hevc"
         && clip.video()["has_b_frames"] == 0
     {
-        hevc::recover(clip, operation, &mut packets)?;
+        hevc::recover(clip, operation, &mut packets, progress)?;
     }
 
     // The fixed-rate prefix is trustworthy up to the start of the re-read.

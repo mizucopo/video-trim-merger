@@ -113,7 +113,12 @@ impl Video {
             partial: None,
             in_band: false,
         };
-        match Self::select(GpuMode::Enabled, Some(target), &Operation::default())? {
+        match Self::select(
+            GpuMode::Enabled,
+            Some(target),
+            &Operation::default(),
+            &mut |_| {},
+        )? {
             Self::Gpu(hw) => Ok(hw.name),
             Self::Fallback(reason) => Err(reason),
             _ => unreachable!("an enabled probe always has a video target"),
@@ -131,6 +136,7 @@ impl Video {
         gpu_mode: GpuMode,
         target: Option<Target<'_>>,
         operation: &Operation,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<Self, String> {
         let Some(target) = target else {
             return Ok(Self::Copy);
@@ -168,6 +174,7 @@ impl Video {
         let mut unavailable = Vec::new();
         for &candidate in candidates(std::env::consts::OS) {
             operation.check_cancelled()?;
+            progress(Progress::step("GPU支援をテスト中", candidate.name));
             let video = Self::Gpu(candidate);
             let mut command = output_command()?;
             video.device(&mut command);

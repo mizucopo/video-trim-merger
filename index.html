@@ -164,7 +164,10 @@
         <div id="task-progress" class="task-progress" hidden>
           <div class="progress-heading">
             <span id="progress-label" role="status"></span>
-            <span id="progress-percent" aria-hidden="true"></span>
+            <span aria-hidden="true">
+              <span id="progress-scope" hidden>この工程</span>
+              <span id="progress-percent"></span>
+            </span>
           </div>
           <progress
             id="progress-bar"

@@ -73,9 +73,11 @@ fn trimmed(folder: &Path, gpu_mode: GpuMode) -> Pending {
     .unwrap();
     let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation, &mut |_| {}).unwrap();
     assert!(matches!(render, ExportMethod::Encode(_)));
-    let video = render.select_video(gpu_mode, &operation).unwrap();
+    let video = render
+        .select_video(gpu_mode, &operation, &mut |_| {})
+        .unwrap();
     let destination = Destination::confirmed(&folder.join("result.mp4"), None).unwrap();
     Pending {
         plan,
@@ -116,7 +118,7 @@ fn verified_export(pending: &mut Pending) -> Value {
         record["outputSettings"].as_array().unwrap().last().unwrap(),
         &pending.video.description()
     );
-    pending.plan.verify().unwrap();
+    pending.plan.verify(|_, _| {}).unwrap();
     assert!(!pending.destination.path.exists());
     if matches!(pending.video, Video::Gpu(_)) {
         compare_with_cpu(pending, &output.path);
@@ -144,7 +146,7 @@ fn compare_with_cpu(pending: &Pending, gpu: &Path) {
         )
         .unwrap();
     let timeline = |path: &Path| {
-        let [mut video, audio] = packets(path, None, true, None).unwrap();
+        let [mut video, audio] = packets(path, None, true, None, |_| {}).unwrap();
         // Encoders can reorder B-frames differently; compare presentation order.
         video.sort_by(|a, b| a.pts.total_cmp(&b.pts));
         let frames: Vec<_> = video.iter().map(|p| (p.pts, p.length)).collect();
@@ -273,7 +275,7 @@ fn cancellation_or_replaced_destination_stops_before_cpu_retry() {
         fs::read_to_string(&pending.destination.path).unwrap(),
         "do not overwrite"
     );
-    pending.plan.verify().unwrap();
+    pending.plan.verify(|_, _| {}).unwrap();
 }
 
 #[test]
@@ -292,10 +294,12 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
     .unwrap();
     let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation, &mut |_| {}).unwrap();
     assert!(matches!(render, ExportMethod::Partial(_)));
     assert!(matches!(
-        render.select_video(GpuMode::Off, &operation).unwrap(),
+        render
+            .select_video(GpuMode::Off, &operation, &mut |_| {})
+            .unwrap(),
         Video::Cpu
     ));
     let mut pending = Pending {
@@ -328,7 +332,11 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
     let reported = std::cell::RefCell::new(Vec::new());
     let result = pending
         .render(stage.path(), &operation, |event| {
-            if let Progress::GpuUnavailable { reason } = event {
+            if let Progress::GpuUnavailable {
+                reason,
+                retry: true,
+            } = event
+            {
                 reported.borrow_mut().push(reason);
             }
         })
@@ -343,13 +351,13 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
     assert!(matches!(pending.video, Video::Fallback(_)));
     let record: Value = serde_json::from_str(&output.record).unwrap();
     assert_eq!(record["mode"], "partialReencode");
-    let original = packets(&second, None, true, None).unwrap();
-    let actual = packets(&output.path, None, true, None).unwrap();
+    let original = packets(&second, None, true, None, |_| {}).unwrap();
+    let actual = packets(&output.path, None, true, None, |_| {}).unwrap();
     assert_eq!(actual[0].len(), 100);
     for (source, output) in original[0].iter().zip(&actual[0][50..]) {
         assert_eq!(source.hash, output.hash);
     }
-    pending.plan.verify().unwrap();
+    pending.plan.verify(|_, _| {}).unwrap();
 }
 
 #[test]
@@ -357,7 +365,7 @@ fn incompatible_gpu_headers_retry_partial_without_converting_the_copy() {
 fn missing_staged_file_is_not_a_timing_mismatch() {
     let folder = tempfile::tempdir().unwrap();
     let missing = folder.path().join("verified.mp4");
-    let result = verify_join_clock(&missing, &[1.0], false, (25, 1), None);
+    let result = verify_join_clock(&missing, &[1.0], false, (25, 1), None, &mut |_| {});
     assert!(matches!(result, Err(RenderError::Stop(_))));
 }
 
@@ -387,7 +395,7 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
     .unwrap();
     let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
-    let render = ExportMethod::prepare(&mut plan, &operation).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &operation, &mut |_| {}).unwrap();
     let mut pending = Pending {
         plan,
         destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
@@ -425,7 +433,7 @@ fn pending_or_failed_probes_only_affect_video_conversion() {
     for (mode, reason) in [("checking", "確認中"), ("unavailable", "利用できません")] {
         let mode: GpuMode = serde_json::from_value(Value::from(mode)).unwrap();
         assert!(matches!(
-            Video::select(mode, None, &operation).unwrap(),
+            Video::select(mode, None, &operation, &mut |_| {}).unwrap(),
             Video::Copy
         ));
         let target = Target {
@@ -435,7 +443,7 @@ fn pending_or_failed_probes_only_affect_video_conversion() {
             partial: None,
             in_band: false,
         };
-        let video = Video::select(mode, Some(target), &operation).unwrap();
+        let video = Video::select(mode, Some(target), &operation, &mut |_| {}).unwrap();
         assert!(matches!(video, Video::Fallback(_)));
         assert!(video.description().contains(reason));
         assert!(video.description().contains("libx264"));
@@ -465,7 +473,7 @@ fn late_encoder_failure_keeps_both_checked_edges_for_the_cpu_retry() {
     .unwrap();
     let mut plan = Plan::for_export(&clips, requests, &[]).unwrap();
     let op = Operation::default();
-    let render = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
     let mut pending = Pending {
         plan,
         destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
@@ -480,27 +488,55 @@ fn late_encoder_failure_keeps_both_checked_edges_for_the_cpu_retry() {
         }),
     };
     let stage = tempfile::tempdir().unwrap();
-    let retained = std::cell::RefCell::new(Vec::new());
+    let mut retained = Vec::new();
+    let mut events = Vec::new();
     let result = pending
         .render(stage.path(), &op, |event| {
-            if let Progress::GpuUnavailable { reason } = event {
+            if let Progress::GpuUnavailable {
+                reason,
+                retry: true,
+            } = &event
+            {
                 assert!(reason.contains("再利用"), "{reason}");
                 assert!(!stage.path().join("part-1.mp4").exists());
                 for i in [0, 2, 3] {
                     let input = stage.path().join(format!("part-{i}.mp4"));
-                    retained
-                        .borrow_mut()
-                        .push(packets(&input, None, true, None).unwrap()[0].clone());
+                    retained.push(packets(&input, None, true, None, |_| {}).unwrap()[0].clone());
                 }
             }
+            events.push(event);
         })
         .unwrap();
     let ExportAttempt::Rendered(out) = result else {
         panic!("expected verified CPU retry")
     };
-    let retained = retained.into_inner();
+    let retry = events
+        .iter()
+        .position(|event| matches!(event, Progress::GpuUnavailable { .. }))
+        .unwrap();
+    let cpu = &events[retry + 1..];
+    assert!(cpu.iter().any(|event| matches!(
+        event,
+        Progress::Timed {
+            label: "再利用する区間を検証中",
+            processed: Some(_),
+            ..
+        }
+    )));
+    // Only the middle 124 frames have to be re-encoded. Reusing the
+    // checked edges and the other video is not CPU encoding progress.
+    assert!(cpu.iter().any(|event| matches!(event, Progress::Encode { processed: None, duration, .. } if (*duration - 124. / 25.).abs() < TICK)));
+    assert!(cpu.iter().any(|event| matches!(event, Progress::Encode { processed: Some(time), duration, .. } if *time > 0. && time <= duration)));
+    assert!(cpu.iter().any(|event| matches!(
+        event,
+        Progress::Counted {
+            label: "出力のシークを検証中",
+            completed: 1,
+            ..
+        }
+    )));
     assert_eq!(retained.len(), 3);
-    let final_packets = packets(&out.path, None, true, None).unwrap();
+    let final_packets = packets(&out.path, None, true, None, |_| {}).unwrap();
     assert_eq!(final_packets[0].len(), 200);
     for (original, at) in retained.iter().zip([0, 137, 150]) {
         for (left, right) in original.iter().zip(&final_packets[0][at..]) {
@@ -552,7 +588,7 @@ fn full_retry_forgets_partial_reuse_but_preserves_gpu_failure() {
     .unwrap();
     let mut plan = Plan::for_export(&clips, requests, &[]).unwrap();
     let op = Operation::default();
-    let render = ExportMethod::prepare(&mut plan, &op).unwrap();
+    let render = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
     let mut pending = Pending {
         plan,
         destination: Destination::confirmed(&input.path().join("out.mp4"), None).unwrap(),
@@ -568,7 +604,11 @@ fn full_retry_forgets_partial_reuse_but_preserves_gpu_failure() {
     let stage = tempfile::tempdir().unwrap();
     let result = pending
         .render(stage.path(), &op, |event| {
-            if let Progress::GpuUnavailable { reason } = event {
+            if let Progress::GpuUnavailable {
+                reason,
+                retry: true,
+            } = event
+            {
                 events.borrow_mut().push(reason);
             }
         })

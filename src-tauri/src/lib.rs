@@ -4,6 +4,7 @@ mod media;
 mod merge_audio;
 mod operation;
 mod post_export;
+mod progress;
 mod render;
 mod save_dialog;
 mod update_commands;
@@ -19,6 +20,7 @@ use edit::{ClipEdits, Plan};
 use media::{Clip, Span};
 use operation::{CancelStatus, Operation, Operations};
 use post_export::{SavedExport, TrashResult};
+use progress::Progress;
 use render::{Approval, Encode, GpuMode, Partial, RenderError, Video};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, WebviewWindow, async_runtime::spawn_blocking, ipc::Channel};
@@ -118,6 +120,18 @@ enum ExportAttempt {
     Retry(Approval),
 }
 
+fn verify_sources(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+    plan.verify(|index, clip| {
+        progress(Progress::Counted {
+            label: "元動画を確認中",
+            detail: clip.name.clone(),
+            completed: index,
+            total: plan.edits.len(),
+            unit: "本",
+        });
+    })
+}
+
 impl Pending {
     fn approval(&self) -> Option<Approval> {
         self.render
@@ -129,7 +143,7 @@ impl Pending {
         &mut self,
         staging: &Path,
         operation: &Operation,
-        report: impl Fn(render::Progress),
+        mut report: impl FnMut(Progress),
     ) -> Result<ExportAttempt, String> {
         let mut folder = staging.to_owned();
         let mut checked = render::CheckedParts::default();
@@ -148,14 +162,14 @@ impl Pending {
                     attempt,
                     &self.video,
                     Some(operation),
-                    &report,
+                    &mut report,
                     &mut checked,
                 ),
-                other => other.render(&self.plan, attempt, &self.video, operation, &report),
+                other => other.render(&self.plan, attempt, &self.video, operation, &mut report),
             };
             let error = match result {
                 Ok(rendered) => {
-                    self.plan.verify()?;
+                    verify_sources(&self.plan, &mut report)?;
                     if let Some(gpu) = gpu {
                         // The enclosing staging directory now owns the verified output.
                         let _ = gpu.keep();
@@ -169,9 +183,11 @@ impl Pending {
             if let Video::Gpu(hw) = &self.video
                 && let Some(mut reason) = hw.fallback_reason(&error)
             {
-                self.plan.verify()?;
+                verify_sources(&self.plan, &mut report)?;
+                report(Progress::step("保存先を確認中", ""));
                 self.destination.check()?;
                 if let Some(gpu) = gpu {
+                    report(Progress::step("CPUへの切り替えを準備中", &reason));
                     let reused = checked.retain_for_retry(gpu.path(), &folder)?;
                     if reused > 0 {
                         gpu_failure = Some(reason.clone());
@@ -180,7 +196,10 @@ impl Pending {
                     close_staging(gpu)?;
                 }
                 self.video = Video::Fallback(reason.clone());
-                report(render::Progress::GpuUnavailable { reason });
+                report(Progress::GpuUnavailable {
+                    reason,
+                    retry: true,
+                });
                 continue;
             }
             if let Some(gpu) = gpu {
@@ -193,20 +212,22 @@ impl Pending {
             if matches!(self.render, ExportMethod::Encode(_)) {
                 return Err(reason);
             }
-            report(render::Progress::Preparing);
-            self.plan.verify()?;
+            verify_sources(&self.plan, &mut report)?;
+            report(Progress::step("保存先を確認中", ""));
             self.destination.check()?;
             self.render = if matches!(self.render, ExportMethod::Copy) {
                 ExportMethod::after_copy(
                     &mut self.plan,
                     format!("無劣化コピーを検証できませんでした。{reason}"),
                     operation,
+                    &mut report,
                 )?
             } else {
                 ExportMethod::full(
                     &self.plan,
                     format!("素材ごとの処理を検証できませんでした。{reason}"),
                     operation,
+                    &mut report,
                 )?
             };
             // Keep the failed GPU disabled, but reuse only applies to the
@@ -214,7 +235,9 @@ impl Pending {
             if let Some(reason) = gpu_failure.take() {
                 self.video = Video::Fallback(reason);
             } else if !matches!(self.video, Video::Fallback(_)) {
-                self.video = self.render.select_video(self.gpu_mode, operation)?;
+                self.video = self
+                    .render
+                    .select_video(self.gpu_mode, operation, &mut report)?;
             }
             if let Some(retry) = self.approval() {
                 return Ok(ExportAttempt::Retry(retry));
@@ -233,26 +256,44 @@ enum ExportMethod {
 }
 
 impl ExportMethod {
-    fn prepare(plan: &mut Plan, operation: &Operation) -> Result<Self, String> {
+    fn prepare(
+        plan: &mut Plan,
+        operation: &Operation,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Self, String> {
+        progress(Progress::step(
+            "映像と音声の形式を確認中",
+            format!("{}本", plan.adopted_edits().count()),
+        ));
         match render::needs_encoding(plan) {
             None => Ok(Self::Copy),
-            Some(reason) => Self::after_copy(plan, reason, operation),
+            Some(reason) => Self::after_copy(plan, reason, operation, progress),
         }
     }
 
-    fn after_copy(plan: &mut Plan, reason: String, operation: &Operation) -> Result<Self, String> {
-        render::exclude_bad_video(plan, operation)?;
-        match Partial::new(plan, reason.clone(), Some(operation)) {
+    fn after_copy(
+        plan: &mut Plan,
+        reason: String,
+        operation: &Operation,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Self, String> {
+        render::exclude_bad_video(plan, operation, progress)?;
+        match Partial::new(plan, reason.clone(), Some(operation), progress) {
             Ok(settings) => Ok(Self::Partial(settings)),
             Err(error) => {
                 operation.check_cancelled()?;
-                Self::full(plan, format!("{reason}\n{error}"), operation)
+                Self::full(plan, format!("{reason}\n{error}"), operation, progress)
             }
         }
     }
 
-    fn full(plan: &Plan, reason: String, operation: &Operation) -> Result<Self, String> {
-        Encode::new(plan, reason.clone(), Some(operation))
+    fn full(
+        plan: &Plan,
+        reason: String,
+        operation: &Operation,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Self, String> {
+        Encode::new(plan, reason.clone(), Some(operation), progress)
             .map(Self::Encode)
             .map_err(|error| format!("{reason}\n{error}"))
     }
@@ -265,13 +306,18 @@ impl ExportMethod {
         }
     }
 
-    fn select_video(&self, gpu_mode: GpuMode, operation: &Operation) -> Result<Video, String> {
+    fn select_video(
+        &self,
+        gpu_mode: GpuMode,
+        operation: &Operation,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Video, String> {
         let target = match self {
             Self::Copy => None,
             Self::Partial(settings) => settings.target(),
             Self::Encode(settings) => Some(settings.target()),
         };
-        Video::select(gpu_mode, target, operation)
+        Video::select(gpu_mode, target, operation, progress)
     }
 
     fn render(
@@ -280,7 +326,7 @@ impl ExportMethod {
         folder: &Path,
         video: &Video,
         operation: &Operation,
-        progress: impl FnMut(render::Progress),
+        progress: impl FnMut(Progress),
     ) -> Result<render::Rendered, RenderError> {
         let operation = Some(operation);
         match self {
@@ -392,23 +438,12 @@ struct ScannedClip {
     error: Option<String>,
 }
 
-#[derive(Serialize)]
-struct ScanProgress {
-    index: usize,
-    count: usize,
-    name: String,
-    processed: Option<f64>,
-    duration: f64,
-    scanned: Option<f64>,
-    total: f64,
-}
-
 #[tauri::command]
 async fn scan_caps(
     app: AppHandle,
     operation_id: String,
     ids: Vec<usize>,
-    progress: Channel<ScanProgress>,
+    progress: Channel<Progress>,
 ) -> Result<Scan, String> {
     operation_task(app, operation_id, move |state, operation| {
         let source = state.source.as_ref().ok_or("動画を追加してください。")?;
@@ -425,22 +460,31 @@ async fn scan_caps(
         for (index, clip) in clips.into_iter().enumerate() {
             operation.check_cancelled()?;
             let report = |processed: Option<f64>| {
-                let _ = progress.send(ScanProgress {
+                let _ = progress.send(Progress::Scan {
                     index: index + 1,
                     count,
                     name: clip.name.clone(),
                     processed,
                     duration: clip.duration,
-                    scanned: processed.map(|seconds| scanned + seconds),
+                    scanned: processed
+                        .map(|seconds| scanned + seconds)
+                        .or_else(|| (scanned > 0.).then_some(scanned)),
                     total,
                 });
             };
             report(None);
             let mut processed = 0.0;
-            let scan = media::scan_caps(clip, Some(operation), |seconds| {
-                processed = seconds;
-                report(Some(seconds));
-            });
+            let scan = media::scan_caps(
+                clip,
+                Some(operation),
+                |seconds| {
+                    processed = seconds;
+                    report(Some(seconds));
+                },
+                &mut |update| {
+                    let _ = progress.send(update);
+                },
+            );
             operation.check_cancelled()?;
             let outcome = match scan {
                 Ok(scan) => ScannedClip {
@@ -576,7 +620,7 @@ async fn prepare_export(
     operation_id: String,
     clips: Vec<ClipEdits>,
     gpu_mode: GpuMode,
-    progress: Channel<render::Progress>,
+    progress: Channel<Progress>,
 ) -> Result<Option<Assessment>, String> {
     task(app, move |app, state| {
         state.pending = None;
@@ -586,17 +630,21 @@ async fn prepare_export(
         let root = source.export_directory(&plan)?;
         let name = suggested_name(&root, plan.date.as_deref())
             .map_err(|error| format!("保存ファイルの初期名を決められません。{error}"))?;
+        let mut report = |update| {
+            let _ = progress.send(update);
+        };
+        report(Progress::SelectDestination);
         let Some(destination) = save_dialog::select_export_path(&window, root, name)
             .map_err(|error| format!("保存先の選択に失敗しました。{error}"))?
         else {
             return Ok(None);
         };
         app.state::<Operations>().run(operation_id, |operation| {
-            let _ = progress.send(render::Progress::Preparing);
-            plan.verify()?;
+            verify_sources(&plan, &mut report)?;
+            report(Progress::step("保存先を確認中", ""));
             destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
-            let render = ExportMethod::prepare(&mut plan, operation)?;
-            let video = render.select_video(gpu_mode, operation)?;
+            let render = ExportMethod::prepare(&mut plan, operation, &mut report)?;
+            let video = render.select_video(gpu_mode, operation, &mut report)?;
             let pending = Pending {
                 plan,
                 destination,
@@ -649,14 +697,14 @@ async fn export_video(
     operation_id: String,
     reencode: bool,
     partial: Option<bool>,
-    progress: Channel<render::Progress>,
+    progress: Channel<Progress>,
 ) -> Result<ExportResult, String> {
     operation_task(app, operation_id, move |state, operation| {
         state.saved = None;
-        let report = |update| {
+        let mut report = |update| {
             let _ = progress.send(update);
         };
-        report(render::Progress::Preparing);
+        report(Progress::step("保存先を確認中", ""));
         let mut pending = state
             .pending
             .take()
@@ -669,11 +717,18 @@ async fn export_video(
             return Err("再エンコードの変更内容を確認してください。".into());
         }
         pending.destination.check()?;
-        pending.plan.verify()?;
+        verify_sources(&pending.plan, &mut report)?;
+        report(Progress::step("作業用フォルダを作成中", ""));
         let staging = tempfile::Builder::new()
             .prefix(media::STAGING_PREFIX)
             .tempdir_in(pending.destination.parent())
             .map_err(|error| format!("保存先に一時フォルダを作成できません: {error}"))?;
+        if let Video::Fallback(reason) = &pending.video {
+            report(Progress::GpuUnavailable {
+                reason: reason.clone(),
+                retry: false,
+            });
+        }
         let rendered = match pending.render(staging.path(), operation, report) {
             Ok(ExportAttempt::Rendered(rendered)) => rendered,
             Ok(ExportAttempt::Retry(retry)) => {
@@ -691,7 +746,7 @@ async fn export_video(
                 return Err(error);
             }
         };
-        report(render::Progress::Save);
+        report(Progress::Save);
         let saved =
             SavedExport::install(pending.destination, &rendered.path, staging, &pending.plan)?;
         let result = ExportResult::Saved {

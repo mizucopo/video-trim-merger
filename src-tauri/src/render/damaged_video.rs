@@ -3,37 +3,78 @@
 use super::*;
 use std::collections::HashSet;
 
-pub(crate) fn exclude_bad_video(plan: &mut Plan, operation: &Operation) -> Result<(), String> {
+fn inspection_windows(edit: &Edit) -> Vec<Span> {
+    let clip = &edit.clip;
+    // ffconcat cuts on DTS. Reordered pictures can require packets
+    // outside the presentation interval and need the existing fallback.
+    if clip.video()["has_b_frames"] != 0
+        || !matches!(clip.video()["codec_name"].as_str(), Some("h264" | "hevc"))
+        || !clip.probe.is_mp4_family()
+    {
+        return Vec::new();
+    }
+    let mut windows = Vec::<Span>::new();
+    // Include preroll for decoding and lookahead for cuts near damaged
+    // pictures. Avoid decoding a long recording between distant cuts.
+    for span in &edit.kept {
+        let start = (span.start - 2.).max(0.);
+        let end = (span.end + 2.).min(clip.duration);
+        if let Some(prev) = windows.last_mut().filter(|w| w.end >= start) {
+            prev.end = end;
+        } else {
+            windows.push(Span { start, end });
+        }
+    }
+    windows
+}
+
+pub(crate) fn exclude_bad_video(
+    plan: &mut Plan,
+    operation: &Operation,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(), String> {
+    let (total, duration) = plan
+        .adopted_edits()
+        .flat_map(inspection_windows)
+        .fold((0_usize, 0.), |(count, seconds), window| {
+            (count + 1, seconds + window.length())
+        });
+    let mut completed = 0;
+    let mut processed = 0.;
+    let mut clock = ProgressClock::default();
     plan.exclude_bad_video(|edit| {
         let clip = &edit.clip;
-        // ffconcat cuts on DTS. Reordered pictures can require packets
-        // outside the presentation interval and need the existing fallback.
-        if clip.video()["has_b_frames"] != 0
-            || !matches!(clip.video()["codec_name"].as_str(), Some("h264" | "hevc"))
-            || !clip.probe.is_mp4_family()
-        {
-            return Ok(Vec::new());
-        }
         let mut damage = Vec::<Span>::new();
-        let mut windows = Vec::<Span>::new();
-        // Include preroll for decoding and lookahead for cuts near damaged
-        // pictures. Avoid decoding a long recording between distant cuts.
-        for span in &edit.kept {
-            let start = (span.start - 2.).max(0.);
-            let end = (span.end + 2.).min(clip.duration);
-            if let Some(prev) = windows.last_mut().filter(|w| w.end >= start) {
-                prev.end = end;
-            } else {
-                windows.push(Span { start, end });
-            }
-        }
-        for window in windows {
-            for gap in inspect(clip, window, operation)? {
+        let mut report = |completed, processed| {
+            progress(Progress::Timed {
+                label: "映像を検査中",
+                detail: format!("{total}区間のうち{completed}区間完了（{}）", clip.name),
+                processed,
+                duration,
+            });
+        };
+        for window in inspection_windows(edit) {
+            report(completed, (completed > 0).then_some(processed));
+            let gaps = inspect(clip, window, operation, |time| {
+                // Seeking may return earlier keyframes outside this window.
+                if time > window.start && time < window.end {
+                    let seconds = processed + (time - window.start);
+                    if clock.advance(seconds) {
+                        report(completed, Some(seconds));
+                    }
+                }
+            })?;
+            for gap in gaps {
                 if let Some(prev) = damage.last_mut().filter(|d| d.end >= gap.start) {
                     prev.end = prev.end.max(gap.end);
                 } else {
                     damage.push(gap);
                 }
+            }
+            processed += window.length();
+            completed += 1;
+            if completed == total {
+                report(completed, Some(processed));
             }
         }
         Ok(damage)
@@ -53,7 +94,7 @@ struct Scan {
     ambiguous: bool,
 }
 
-fn scan(reader: impl BufRead) -> io::Result<Scan> {
+fn scan(reader: impl BufRead, mut progress: impl FnMut(i64)) -> io::Result<Scan> {
     let mut scan = Scan::default();
     for line in reader.lines() {
         let line = line?;
@@ -66,6 +107,7 @@ fn scan(reader: impl BufRead) -> io::Result<Scan> {
             }
             if let (Some(pts), Some(duration)) = (number("pts="), number("duration=")) {
                 scan.ambiguous |= number("dts=") != Some(pts);
+                progress(pts);
                 scan.packets.push(Picture {
                     pts,
                     duration,
@@ -85,7 +127,12 @@ fn scan(reader: impl BufRead) -> io::Result<Scan> {
     Ok(scan)
 }
 
-fn inspect(clip: &Clip, window: Span, operation: &Operation) -> Result<Vec<Span>, String> {
+fn inspect(
+    clip: &Clip,
+    window: Span,
+    operation: &Operation,
+    mut progress: impl FnMut(f64),
+) -> Result<Vec<Span>, String> {
     let mut command = media::ffprobe()?;
     let origin = clip.video_start();
     let start = if window.start == 0. {
@@ -119,13 +166,22 @@ fn inspect(clip: &Clip, window: Span, operation: &Operation) -> Result<Vec<Span>
     ]))
     .arg("-i")
     .arg(&clip.path);
+    let time_base = clip.video()["time_base"]
+        .as_str()
+        .and_then(|s| ratio(s, '/'));
     // ffprobe can silently skip a picture, even with -err_detect explode.
     // Compare decoded PTS against independently demuxed samples.
     let (mut scan, diagnostics) = media::read_with_diagnostics(
         &mut command,
         Some(operation),
         None,
-        scan,
+        |reader| {
+            scan(reader, |pts| {
+                if let Some((num, den)) = time_base {
+                    progress(pts as f64 * f64::from(num) / f64::from(den) - origin);
+                }
+            })
+        },
         media::command_error,
     )?;
     let errors = String::from_utf8_lossy(&diagnostics);
@@ -138,10 +194,7 @@ fn inspect(clip: &Clip, window: Span, operation: &Operation) -> Result<Vec<Span>
             clip.name
         )
     };
-    let (num, den) = clip.video()["time_base"]
-        .as_str()
-        .and_then(|s| ratio(s, '/'))
-        .ok_or_else(invalid)?;
+    let (num, den) = time_base.ok_or_else(invalid)?;
     // Clip duration/start are reported to microseconds. At 30000/1001
     // the exact last tick can otherwise leave a fraction of a frame.
     let time = |pts: i64| {
@@ -253,4 +306,85 @@ pub(super) fn bounded_input(
     command.args(["-itsoffset", &format!("{:.6}", seek - offset)]);
     concat_input(command, &manifest, cfg!(unix));
     Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_only_packet_times_used_by_the_inspection() {
+        let mut times = Vec::new();
+        let output = b"packet|pts=0|dts=0|duration=10|flags=D\n\
+                       packet|pts=10|dts=10|duration=10|flags=K\n\
+                       frame|pts=10\n\
+                       packet|pts=20|dts=20|duration=10\n\
+                       packet|pts=N/A|dts=30|duration=10\n";
+        let scan = scan(&output[..], |pts| times.push(pts)).unwrap();
+        assert_eq!(times, [10, 20]);
+        assert!(scan.ambiguous);
+        assert_eq!(scan.decoded.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn measures_the_inspected_windows_across_one_or_more_clips() {
+        let input = tempfile::tempdir().unwrap();
+        for (name, duration) in [("long.mp4", 600), ("next.mp4", 12)] {
+            partial::tests::video_fixture(
+                &input.path().join(name),
+                &format!("color=red:size=64x48:rate=2:duration={duration}"),
+            );
+        }
+        let (clips, warnings) = media::discover(input.path()).unwrap();
+        let id = |name| clips.iter().find(|clip| clip.name == name).unwrap().id;
+        let edits = [
+            serde_json::json!({"id": id("long.mp4"), "exclusions": [
+                {"kind":"manual","start":1,"end":2},
+                {"kind":"manual","start":300,"end":500}
+            ]}),
+            serde_json::json!({"id": id("next.mp4"), "exclusions": []}),
+        ];
+        // Preroll and lookahead merge the first cut. Only [0,302) and
+        // [498,600) contribute time for the long clip.
+        for (count, expected) in [(1, 404.), (2, 416.)] {
+            let requests = serde_json::from_value(Value::Array(edits[..count].to_vec())).unwrap();
+            let mut plan = Plan::new(&clips, requests, &warnings).unwrap();
+            let kept = plan.duration;
+            let mut reports = Vec::new();
+            exclude_bad_video(&mut plan, &Operation::default(), &mut |event| {
+                let Progress::Timed {
+                    detail,
+                    processed,
+                    duration,
+                    ..
+                } = event
+                else {
+                    panic!("expected timed inspection progress");
+                };
+                assert_eq!(duration, expected);
+                reports.push((detail, processed));
+            })
+            .unwrap();
+            assert_eq!(plan.duration, kept);
+            assert_eq!(reports[0].1, None);
+            assert!(reports.iter().any(|(name, time)| {
+                name.contains("long.mp4") && time.is_some_and(|t| t > 0. && t < 302.)
+            }));
+            assert!(
+                reports
+                    .iter()
+                    .any(|(name, time)| name.contains("1区間完了") && *time == Some(302.))
+            );
+            if count == 2 {
+                assert!(
+                    reports
+                        .iter()
+                        .any(|(name, time)| name.contains("next.mp4") && *time == Some(404.))
+                );
+            }
+            assert!(reports.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+            assert_eq!(reports.last().unwrap().1, Some(expected));
+        }
+    }
 }

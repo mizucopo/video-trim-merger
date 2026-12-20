@@ -122,6 +122,7 @@ impl Section {
         range: Range<usize>,
         copy: bool,
         operation: Option<&Operation>,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<(), RenderError> {
         let clip = &edit.clip;
         let mut command = output_command()?;
@@ -184,7 +185,17 @@ impl Section {
                 "-1",
             ])
             .arg(path);
-        run_with_progress(&mut command, operation, None, |_| {})?;
+        let label = if copy {
+            "映像をコピー中"
+        } else {
+            "切り口をエンコード中"
+        };
+        run_with_progress(
+            &mut command,
+            operation,
+            None,
+            timed_progress(progress, label, &clip.name, 0., self.time(range.len())),
+        )?;
         Ok(())
     }
 
@@ -199,6 +210,7 @@ impl Section {
         edit: &Edit,
         parent: &Path,
         operation: Option<&Operation>,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<Option<tempfile::TempDir>, RenderError> {
         check_cancelled(operation)?;
         let lead = self.frames.start..self.copy_from;
@@ -207,7 +219,8 @@ impl Section {
         }
         let prepared = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
         let cut = prepared.path().join("cut.mp4");
-        self.write_piece(edit, &cut, lead.clone(), false, operation)?;
+        self.write_piece(edit, &cut, lead.clone(), false, operation, progress)?;
+        progress(Progress::step("切り口を検証中", &edit.clip.name));
         let packets = packet_tracks(&cut, &[Some(0)], false, operation)?;
         if packets[0].len() != lead.len()
             || packets[0].iter().enumerate().any(|(i, p)| {
@@ -228,7 +241,9 @@ impl Section {
                 self.copy_from..self.preview_end(),
                 true,
                 operation,
+                progress,
             )?;
+            progress(Progress::step("切り口のつなぎ目を検証中", &edit.clip.name));
             let mut target = edit.clip.video().clone();
             target["codec_tag_string"] = tag(edit.clip.video()).into();
             super::join::verify(&cut, &copy, &target, true, operation)?;
@@ -242,6 +257,7 @@ impl Section {
         folder: &Path,
         operation: Option<&Operation>,
         prepared: Option<&Path>,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, RenderError> {
         check_cancelled(operation)?;
         let mut list = String::from("ffconcat version 1.0\n");
@@ -254,7 +270,7 @@ impl Section {
             }
             let path = folder.join(name);
             if copy && (prepared.is_none() || self.preview_end() < self.frames.end) {
-                self.write_piece(edit, &path, range.clone(), true, operation)?;
+                self.write_piece(edit, &path, range.clone(), true, operation, progress)?;
             } else {
                 let prepared = prepared.ok_or("変換済みの切り口を確認できません。")?;
                 fs::rename(prepared.join(name), path).map_err(|e| e.to_string())?;
@@ -493,7 +509,10 @@ mod tests {
                 let edit = &mut plan.edits[0];
                 let section = sections(edit, &packets[0]).unwrap().pop().unwrap();
                 assert_eq!(section.copy_from, 30);
-                let prepared = section.prepare(edit, input.path(), None).unwrap().unwrap();
+                let prepared = section
+                    .prepare(edit, input.path(), None, &mut |_| {})
+                    .unwrap()
+                    .unwrap();
                 let cut = prepared.path().join("cut.mp4");
                 let encoded = fs::read(&cut).unwrap();
                 if end > 30 {
@@ -508,7 +527,7 @@ mod tests {
                 }
                 let stage = tempfile::tempdir_in(input.path()).unwrap();
                 section
-                    .stage(edit, stage.path(), None, Some(prepared.path()))
+                    .stage(edit, stage.path(), None, Some(prepared.path()), &mut |_| {})
                     .unwrap();
                 assert!(!cut.exists());
                 assert_eq!(fs::read(stage.path().join("cut.mp4")).unwrap(), encoded);
