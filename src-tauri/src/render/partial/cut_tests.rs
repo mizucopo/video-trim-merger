@@ -930,12 +930,19 @@ fn whole_clip_aac_padding_never_delays_the_next_tone() {
 #[test]
 #[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
 fn staging_the_edges_first_preserves_the_picture_sequence_and_audio_clock() {
-    for (length, fps) in [(5.12_f64, 25.), (6., 25.), (6.12, 30.)] {
+    // 301 pictures at 50 fps require 151 at 25 fps. The last half frame
+    // must round the same way before and after splitting off the two edges.
+    for (length, source_rate, fps) in [
+        (6.02_f64, 50., 25.),
+        (5.12, 25., 25.),
+        (6., 25., 25.),
+        (6.12, 25., 30.),
+    ] {
         let input = tempfile::tempdir().unwrap();
         let small = input.path().join("a.mp4");
         let large = input.path().join("b.mp4");
         for (path, size, duration, rate) in [
-            (&small, "160x96", length, 25.),
+            (&small, "160x96", length, source_rate),
             (&large, "320x192", 1.6, fps),
         ] {
             // Every other frame is bright. A single dropped or repeated

@@ -982,9 +982,7 @@ impl Partial {
         if stitched.is_none() {
             match &part.video {
                 Track::Copy(range) => copy_filter(&mut command, "v", range),
-                Track::Encode { .. } => {
-                    self.encode_video(&mut command, clip, part.span.length(), video)?
-                }
+                Track::Encode { .. } => self.encode_video(&mut command, clip, part, video)?,
             }
         }
         for (track, action) in part.audio.iter().enumerate() {
@@ -1051,7 +1049,7 @@ impl Partial {
         &self,
         command: &mut Command,
         clip: &Clip,
-        duration: f64,
+        part: &Part,
         video: &Video,
     ) -> Result<(), String> {
         let target = &self.video;
@@ -1066,7 +1064,8 @@ impl Partial {
         let w = fit(w, width);
         let h = fit(h, height);
         let (num, den) = target_fps(target).unwrap();
-        let frames = (duration * f64::from(num) / f64::from(den)).round() as u64;
+        let duration = part.span.length();
+        let frames = (part.duration * f64::from(num) / f64::from(den)).round() as u64;
         let filter = format!(
             "trim=start=0:end={duration:.6},scale={w}:{h},setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={num}/{den}:start_time=0,tpad=stop=1:stop_mode=clone,trim=end_frame={frames}{}",
             video.upload()

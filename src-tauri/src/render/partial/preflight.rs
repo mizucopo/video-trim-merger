@@ -71,10 +71,18 @@ impl Part {
                     Track::Encode { .. } => Some(Track::Encode { audio_end: None }),
                 })
                 .collect::<Option<Vec<_>>>()?;
+            // The two internal boundaries are exact output frames. Allocate
+            // the remainder from the original plan, never round a half-frame
+            // tail a second time after floating-point subtraction.
+            let duration = if piece == Piece::Tail && self.duration != self.span.length() {
+                self.duration - (span.start - self.span.start)
+            } else {
+                span.length()
+            };
             Some(Self {
                 source: self.source,
                 span,
-                duration: merge_duration(target, source.edit.clip.video(), span),
+                duration,
                 video: Track::Encode { audio_end: None },
                 splice: None,
                 audio,

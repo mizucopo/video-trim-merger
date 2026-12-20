@@ -133,6 +133,7 @@ impl Pending {
     ) -> Result<ExportAttempt, String> {
         let mut folder = staging.to_owned();
         let mut checked = render::CheckedParts::default();
+        let mut gpu_failure = None;
         loop {
             operation.check_cancelled()?;
             let gpu = if matches!(self.video, Video::Gpu(_)) {
@@ -173,6 +174,7 @@ impl Pending {
                 if let Some(gpu) = gpu {
                     let reused = checked.retain_for_retry(gpu.path(), &folder)?;
                     if reused > 0 {
+                        gpu_failure = Some(reason.clone());
                         reason.push_str(&format!(" 検証済みの {reused} 区間を再利用します。"));
                     }
                     close_staging(gpu)?;
@@ -207,9 +209,11 @@ impl Pending {
                     operation,
                 )?
             };
-            // If a partial CPU retry also failed, keep GPU disabled through
-            // the new approval instead of probing the failed device again.
-            if !matches!(self.video, Video::Fallback(_)) {
+            // Keep the failed GPU disabled, but reuse only applies to the
+            // partial attempt. A wider approval starts from original files.
+            if let Some(reason) = gpu_failure.take() {
+                self.video = Video::Fallback(reason);
+            } else if !matches!(self.video, Video::Fallback(_)) {
                 self.video = self.render.select_video(self.gpu_mode, operation)?;
             }
             if let Some(retry) = self.approval() {
