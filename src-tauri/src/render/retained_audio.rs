@@ -174,7 +174,7 @@ fn supported(clip: &Clip, stream: &Value) -> bool {
         (Some(2), Some("stereo")) => 2,
         _ => return false,
     };
-    simple_tracks(clip)
+    clip.probe.is_mp4_family() && simple_tracks(clip)
         && clip.video_start() == 0.0
         && stream["codec_name"] == "aac"
         && stream["codec_tag_string"] == "mp4a"
@@ -194,6 +194,11 @@ pub(super) fn for_full(
     operation: Option<&Operation>,
 ) -> Result<Option<Suffix>, String> {
     let clip = &edit.clip;
+    // The sample-clock checks below do not apply to containers such as
+    // Matroska, where rounding each 1024-sample unit to milliseconds is normal.
+    if !clip.probe.is_mp4_family() {
+        return Ok(None);
+    }
     let Some(stream) = clip.audio().filter(|s| s["codec_name"] == "aac") else {
         return Ok(None);
     };
@@ -234,9 +239,17 @@ pub(super) fn inspect(
 ) -> Result<(Option<f64>, Option<Suffix>), String> {
     let clip = &edit.clip;
     let origin = clip.video_start();
-    let last = packets.last().ok_or("音声パケットを取得できません。")?;
-    let read_end = last.pts + last.length;
     let kept_end = origin + edit.kept.last().unwrap().end;
+    let Some(last) = packets.last() else {
+        if !supported(clip, stream) {
+            return Err("音声パケットを取得できません。".into());
+        }
+        let end = round_to_samples(kept_end).div_ceil(AAC_FRAME) as usize;
+        let recovered = recovery::recover(clip, 0, end, operation)?;
+        return repair::inspect(edit, packets, Some(recovered), operation)
+            .map(|suffix| (None, suffix));
+    };
+    let read_end = last.pts + last.length;
     let truncated = truncated(stream, packets, read_end, origin);
     if supported(clip, stream) {
         let recovered = if truncated && kept_end > read_end + 0.000_001 {

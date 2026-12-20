@@ -266,6 +266,12 @@ impl Clip {
 }
 
 impl Probe {
+    pub(crate) fn is_mp4_family(&self) -> bool {
+        self.format["format_name"]
+            .as_str()
+            .is_some_and(|names| names.split(',').any(|name| name == "mov"))
+    }
+
     pub(crate) fn protected_features(&self, video: &Value) -> Vec<&'static str> {
         let sides = video["side_data_list"]
             .as_array()
@@ -628,10 +634,7 @@ pub(crate) fn probe_with_operation(
         operation,
     )?;
     let mut result: Probe = serde_json::from_slice(&output).map_err(|error| error.to_string())?;
-    if result.format["format_name"]
-        .as_str()
-        .is_some_and(|formats| formats.split(',').any(|format| format == "mov"))
-    {
+    if result.is_mp4_family() {
         let flags = container_metadata(path)
             .map_err(|error| format!("コンテナの付加情報を確認できません。({error})"))?;
         result.has_spatial_boxes = flags.spatial;

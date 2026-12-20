@@ -109,7 +109,12 @@ fn skips_only_an_independently_delimited_oversized_chunk() {
     assert_eq!(packets.len(), 1);
     assert_eq!(packets[0].offset, end);
     assert!(selected_chunks(audio(end - 1), &[], 8..end + 4, 1, 3).is_err());
-    assert!(selected_chunks(audio(end), &[], 8..end + 4, 1, 2).is_err());
+    // A cut inside the independently delimited bad packet needs only
+    // silence through the cut. No later payload should be read.
+    let (first, packets) = selected_chunks(audio(end), &[], 8..end + 4, 1, 2).unwrap();
+    assert_eq!(first, 2);
+    assert!(packets.is_empty());
+    assert!(selected_chunks(audio(end - 1), &[], 8..end + 4, 1, 2).is_err());
 }
 
 #[test]

@@ -10,9 +10,7 @@ pub(crate) fn exclude_bad_video(plan: &mut Plan, operation: &Operation) -> Resul
         // outside the presentation interval and need the existing fallback.
         if clip.video()["has_b_frames"] != 0
             || !matches!(clip.video()["codec_name"].as_str(), Some("h264" | "hevc"))
-            || !clip.probe.format["format_name"]
-                .as_str()
-                .is_some_and(|s| s.split(',').any(|f| f == "mp4"))
+            || !clip.probe.is_mp4_family()
         {
             return Ok(Vec::new());
         }
@@ -121,8 +119,8 @@ fn inspect(clip: &Clip, window: Span, operation: &Operation) -> Result<Vec<Span>
     ]))
     .arg("-i")
     .arg(&clip.path);
-    // ffprobe can exit successfully despite decoder errors. Never attribute
-    // a missing picture to corruption on the strength of a demux error alone.
+    // ffprobe can silently skip a picture, even with -err_detect explode.
+    // Compare decoded PTS against independently demuxed samples.
     let (mut scan, diagnostics) = media::read_with_diagnostics(
         &mut command,
         Some(operation),
@@ -131,10 +129,7 @@ fn inspect(clip: &Clip, window: Span, operation: &Operation) -> Result<Vec<Span>
         media::command_error,
     )?;
     let errors = String::from_utf8_lossy(&diagnostics);
-    if !errors
-        .lines()
-        .any(|line| line.starts_with("[hevc @") || line.starts_with("[h264 @"))
-    {
+    if !scan.ambiguous && scan.packets.iter().all(|p| scan.decoded.contains(&p.pts)) {
         return Ok(Vec::new());
     }
     let invalid = || {
@@ -157,7 +152,10 @@ fn inspect(clip: &Clip, window: Span, operation: &Operation) -> Result<Vec<Span>
     if scan.ambiguous
         || scan.packets.is_empty()
         || errors.to_ascii_lowercase().contains("input/output error")
-        || !errors.lines().any(|line| {
+        // With no decoder diagnostics require a working decoder and an
+        // independently decodable start, not just the absence of output.
+        || ((scan.decoded.is_empty() || !scan.packets[0].key || !errors.is_empty())
+        && !errors.lines().any(|line| {
             let lower = line.to_ascii_lowercase();
             (line.starts_with("[hevc @") || line.starts_with("[h264 @"))
                 && [
@@ -173,7 +171,7 @@ fn inspect(clip: &Clip, window: Span, operation: &Operation) -> Result<Vec<Span>
                 ]
                 .iter()
                 .any(|e| lower.contains(e))
-        })
+        }))
         || scan
             .packets
             .windows(2)

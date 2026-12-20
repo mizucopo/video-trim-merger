@@ -439,11 +439,12 @@ fn can_reuse_audio(sources: &[Source<'_>], stream: &Value, track: usize) -> bool
     // Even if a later span is copyable, a partial AAC frame before it would
     // put encoder padding in the middle of the track. Encode across that cut.
     let mut copied = false;
-    for source in sources {
+    for (source_index, source) in sources.iter().enumerate() {
         for (i, span) in source.edit.kept.iter().enumerate() {
             if source.audio_copy(stream, track, i).is_some() {
                 copied = true;
-            } else if i + 1 < source.edit.kept.len()
+            } else if (source_index + 1 < sources.len() || i + 1 < source.edit.kept.len())
+                && (!whole(source.edit, *span) || source.input.suffix.is_some())
                 && let Some((rate, _)) = aac_settings(stream)
                 && !((span.length() * f64::from(rate)).round() as u64).is_multiple_of(1024)
             {

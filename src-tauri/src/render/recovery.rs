@@ -63,7 +63,11 @@ pub(super) fn recover(
         || !matches!(audio["profile"].as_str(), None | Some("LC" | "unknown"))
         || audio["sample_rate"] != "48000"
         || audio["time_base"] != "1/48000"
-        || number(audio, "start_time") != Some(0.0)
+        // ffprobe has no start_time when even the first sample cannot
+        // be demuxed. samples() then proves a zero origin by requiring a
+        // single stts run and rejecting edit lists and composition offsets.
+        || !(number(audio, "start_time") == Some(0.0)
+            || (first_missing == 0 && audio["start_time"].is_null()))
         || !audio["extradata_hash"]
             .as_str()
             .is_some_and(|hash| matches_adts(channels, hash))
@@ -301,7 +305,8 @@ fn selected_chunks(
         }
         previous_audio_end = chunk.offset + chunk.size;
     }
-    require(first < end_exclusive)?;
+    // A verified oversized unit can be the last one the edit needs.
+    // An empty suffix then represents just that gap on the audio clock.
     audio.truncate(end_exclusive);
     let file_start = if first == first_missing {
         first.saturating_sub(1)

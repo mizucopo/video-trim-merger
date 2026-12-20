@@ -228,14 +228,17 @@ pub(super) fn inspect(
         channels,
         adts: false,
     };
-    let samples = source.decoded(
-        packets.iter().map(|p| p.location),
-        packets[0].discard,
-        operation,
-    )?;
+    let frames = if let Some(first) = packets.first() {
+        let samples =
+            source.decoded(packets.iter().map(|p| p.location), first.discard, operation)?;
+        mp4_frames(clip, packets, samples)?
+    } else if recovered.is_some() {
+        Vec::new()
+    } else {
+        return Err(INVALID.into());
+    };
     let stop = recovered.as_ref().map(|_| packets.len() as u64 * AAC_FRAME);
     let limit = stop.unwrap_or(end);
-    let frames = mp4_frames(clip, packets, samples)?;
     let mut gaps = coverage(&frames, 0..limit)?;
     let failed = frames.iter().any(|frame| frame.decoded == 0);
     if stop.is_none()

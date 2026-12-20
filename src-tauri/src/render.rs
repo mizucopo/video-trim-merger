@@ -1257,12 +1257,44 @@ fn verify_output(
         ));
     }
     let mut decode = media::ffmpeg()?;
+    let video = &output.streams[0];
+    let check_frames =
+        video["has_b_frames"] == 0 && matches!(video["codec_name"].as_str(), Some("h264" | "hevc"));
+    if check_frames {
+        decode.args(["-err_detect", "explode", "-ec", "0"]);
+    }
     media::input_options(decode.args(["-v", "error", "-xerror", "-nostdin"]));
-    decode
-        .arg("-i")
-        .arg(path)
-        .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"]);
-    media::run_with_operation(&mut decode, operation).map_err(RenderError::verification)?;
+    decode.arg("-i").arg(path).args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-fps_mode:v",
+        "passthrough",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-f",
+        "null",
+        "-",
+    ]);
+    // Some invalid NAL units are silently skipped even under -xerror. Do
+    // not publish that copy: retry with source packet/frame diagnostics.
+    let frames = media::run_streaming(&mut decode, operation, |reader| {
+        let mut frames = None;
+        for line in reader.lines() {
+            if let Some(count) = line?.strip_prefix("frame=") {
+                frames = count.trim().parse::<u64>().ok();
+            }
+        }
+        Ok(frames)
+    })
+    .map_err(RenderError::verification)?;
+    if check_frames && frames.is_none_or(|n| number(video, "nb_frames") != Some(n as f64)) {
+        return Err(RenderError::Invalid(
+            "書き出した映像の全フレームを復号できません。".into(),
+        ));
+    }
     Ok(output)
 }
 

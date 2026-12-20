@@ -205,3 +205,22 @@ fn handles_loss_at_both_edges_all_frames_and_the_entire_recovered_suffix() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn a_bad_first_sample_size_can_still_have_a_verified_payload_and_clock() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("first.mp4");
+    fixture(&path, "2.56", true);
+    let mut data = fs::read(&path).unwrap();
+    let bad = data.windows(4).rposition(|v| v == b"stsz").unwrap() + 16;
+    data[bad..bad + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    fs::write(&path, &data).unwrap();
+    let plan = plan(&path);
+    let edit = &plan.edits[0];
+    let suffix = super::super::for_full(edit, None).unwrap().unwrap();
+    assert!(suffix.gaps.is_empty());
+    let pcm = read_repaired(edit, &suffix);
+    assert!(pcm[1024..2048].iter().any(|s| s.unsigned_abs() > 1000));
+    assert!(pcm[90000..91000].iter().any(|s| s.unsigned_abs() > 1000));
+}

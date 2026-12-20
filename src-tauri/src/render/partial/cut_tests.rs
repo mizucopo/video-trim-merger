@@ -494,3 +494,99 @@ fn fractional_rate_damaged_tail_does_not_leave_a_sub_frame_sliver() {
         46
     );
 }
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn matroska_millisecond_rounding_does_not_block_an_ordinary_cut() {
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.mkv");
+    media::run(
+        output_command()
+            .unwrap()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x96:r=25:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=r=48000:d=3",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&path),
+    )
+    .unwrap();
+    let mut plan = cut(input.path(), &[(0.612, 1.421)]);
+    assert_eq!(plan.edits[0].clip.audio().unwrap()["time_base"], "1/1000");
+    let op = Operation::default();
+    let method = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    assert_eq!(method.approval().unwrap().kind, "full");
+    let stage = tempfile::tempdir().unwrap();
+    let output = method
+        .render(&plan, stage.path(), &Video::Cpu, &op, |_| {})
+        .unwrap();
+    assert_eq!(
+        media::probe(&output.path).unwrap().streams[1]["codec_name"],
+        "aac"
+    );
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC and AAC encoders"]
+fn padding_at_a_cut_cannot_shift_a_different_source() {
+    let input = tempfile::tempdir().unwrap();
+    fixture(&input.path().join("a.mp4"), &[]);
+    fixture(&input.path().join("b.mp4"), &[]);
+    let (clips, _) = media::discover(input.path()).unwrap();
+    let edits = serde_json::from_value(serde_json::json!([
+        {"id":clips[0].id,"exclusions":[{"start":1.2,"end":4.48,"kind":"manual"}]},
+        {"id":clips[1].id,"exclusions":[]}
+    ]))
+    .unwrap();
+    let plan = Plan::for_export(&clips, edits, &[]).unwrap();
+    let partial = Partial::new(&plan, "cut".into(), None).unwrap();
+    assert!(partial.continuous(0));
+    let stage = tempfile::tempdir().unwrap();
+    let result = partial
+        .render(&plan, stage.path(), &Video::Copy, None, |_| {})
+        .unwrap();
+    verify_audio(&result.path, -1.2, 284 * 960);
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC and AAC encoders"]
+fn copy_verification_catches_decoder_that_skips_pictures_without_failing() {
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.mp4");
+    fixture(&path, &[]);
+    let packets = packet_tracks(&path, &[Some(0)], false, None).unwrap();
+    let (pos, len) = packets[0][79].location.unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    // Keep the length prefix. The decoder can silently drop the rest of
+    // the GOP and return status 0 even under -xerror.
+    bytes[pos as usize + 4..pos as usize + len].fill(0xff);
+    fs::write(&path, bytes).unwrap();
+    let mut plan = cut(input.path(), &[(0.32, 0.64)]);
+    let op = Operation::default();
+    let method = ExportMethod::prepare(&mut plan, &op).unwrap();
+    assert!(matches!(method, ExportMethod::Copy));
+    let stage = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        method.render(&plan, stage.path(), &Video::Copy, &op, |_| {}),
+        Err(RenderError::Invalid(_))
+    ));
+    let next = ExportMethod::after_copy(&mut plan, "cut".into(), &op).unwrap();
+    assert!(
+        next.approval()
+            .unwrap()
+            .changes
+            .iter()
+            .any(|change| change.contains("自動除外"))
+    );
+    assert_eq!(plan.edits[0].kept[1].end, 1.58);
+    assert_eq!(plan.edits[0].kept[2].start, 1.60);
+}
