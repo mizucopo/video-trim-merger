@@ -414,6 +414,20 @@ describe("GPU assistance", () => {
     expect(window.localStorage.getItem(preference)).toBe("false");
   });
 
+  it("keeps a temporary GPU choice and dismisses the save error with OK", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw new Error("Storage unavailable");
+    });
+    click(".app-header [aria-label=設定]");
+    click("#settings-use-gpu");
+    const dismiss = find<HTMLButtonElement>(".gui-notice[open] button");
+    expect(dismiss.textContent).toBe("OK");
+    dismiss.click();
+    expect(dialog("settings").open).toBe(true);
+    expectOption(false, false);
+    expect(window.localStorage.getItem(preference)).toBeNull();
+  });
+
   it("persists both choices across restarts and a temporarily unavailable driver", async () => {
     toggleGpu();
     expectOption(false, false);
@@ -744,6 +758,25 @@ describe("cancelling a running operation", () => {
     scan.finish(emptyScan);
     await vi.waitFor(() => expect(find("#progress-label").textContent).toContain("検出しました"));
     expect(escape()).toBe(true);
+  });
+
+  it("restores keyboard cancellation after a failed stop request", async () => {
+    const scan = suspend("scan_caps");
+    const stop = suspend("cancel_operation");
+    click("#scan-caps");
+    scan.progress(scanProgress);
+    escape();
+    click(".gui-confirm[open] .gui-danger");
+    // jsdom does not blur the progress bar when its container becomes hidden.
+    find("#progress-bar").blur();
+    stop.fail("IPC failed");
+    await vi.waitFor(() => expect(find("#status").textContent).toContain("IPC failed"));
+    expect(document.activeElement).toBe(find("#progress-bar"));
+    expect(escape()).toBe(false);
+    expect(dialog("confirm").open).toBe(true);
+    escape();
+    scan.finish(emptyScan);
+    await vi.waitFor(() => expect(find("#progress-label").textContent).toContain("検出しました"));
   });
 
   it("waits for scan cleanup, keeps the applied exclusions, and allows a fresh scan", async () => {

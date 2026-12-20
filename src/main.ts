@@ -145,7 +145,6 @@ const gui = mountGui({
   settings,
   version: await getVersion().catch(() => "—"),
   translate(message) {
-    if (message === "OK") return "閉じる";
     if (message === "処理を中止しますか？" && activeOperation)
       return `${activeOperation.name}を中止しますか？`;
     return message;
@@ -310,6 +309,7 @@ async function cancelOperation(): Promise<void> {
     operation.phase = "running";
     gui.setStopAction(cancelOperation);
     ui.progress.hidden = false;
+    ui.progressBar.focus({ preventScroll: true });
     status(`中止を要求できませんでした。\n${String(error)}`, true);
   }
 }
@@ -563,6 +563,8 @@ function handleFileDrag(event: DragDropEvent): void {
         title: "追加できなかったファイル",
         message: failures.map(({ name, reason }) => `${name}：${reason}`).join("\n"),
       });
+      const dismiss = notice.querySelector("button");
+      if (dismiss) dismiss.textContent = "閉じる";
       notice.addEventListener("close", refreshUpdater, { once: true });
     }
   });
