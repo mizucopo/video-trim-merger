@@ -92,9 +92,9 @@ impl Operations {
     pub(crate) fn run<T>(
         &self,
         id: String,
+        operation: Arc<Operation>,
         run: impl FnOnce(&Operation) -> Result<T, String>,
     ) -> Result<T, String> {
-        let operation = Arc::new(Operation::default());
         let _registration = {
             let mut active = self.active.lock().unwrap();
             if active.is_some() {
@@ -128,13 +128,13 @@ mod tests {
     #[test]
     fn a_cancellation_cannot_outlive_its_operation() {
         let operations = Operations::default();
-        let first = operations.run("first".into(), |_| {
+        let first = operations.run("first".into(), Default::default(), |_| {
             assert_eq!(operations.cancel("first"), CancelStatus::Cancelling);
             Ok("partial result")
         });
         assert_eq!(first.unwrap_err(), CANCELLED);
         assert_eq!(operations.cancel("first"), CancelStatus::Finished);
-        let second = operations.run("second".into(), |operation| {
+        let second = operations.run("second".into(), Default::default(), |operation| {
             assert_eq!(operations.cancel("first"), CancelStatus::Finished);
             operation.finish()?;
             assert_eq!(operations.cancel("second"), CancelStatus::Finished);

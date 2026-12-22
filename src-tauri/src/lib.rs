@@ -14,7 +14,7 @@ mod update_policy;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use destination::{Destination, directory, suggested_name};
 use edit::{ClipEdits, Plan};
@@ -353,14 +353,27 @@ async fn task<T: Send + 'static>(
     .map_err(|error| error.to_string())?
 }
 
-async fn operation_task<T: Send + 'static>(
+async fn task_with_sound<T: sound::Completion + Send + 'static>(
+    app: AppHandle,
+    play_sound: bool,
+    run: impl FnOnce(&AppHandle, &mut AppState, Arc<Operation>) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let operation = Arc::new(Operation::default());
+    let worker = Arc::clone(&operation);
+    let result = task(app, move |app, state| run(app, state, worker)).await;
+    sound::notify(play_sound, &operation, &result);
+    result
+}
+
+async fn operation_task<T: sound::Completion + Send + 'static>(
     app: AppHandle,
     id: String,
+    play_sound: bool,
     run: impl FnOnce(&mut AppState, &Operation) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    task(app, move |app, state| {
+    task_with_sound(app, play_sound, move |app, state, operation| {
         app.state::<Operations>()
-            .run(id, |operation| run(state, operation))
+            .run(id, operation, |operation| run(state, operation))
     })
     .await
 }
@@ -447,7 +460,7 @@ async fn scan_caps(
     play_sound: bool,
     progress: Channel<Progress>,
 ) -> Result<Scan, String> {
-    let result = operation_task(app, operation_id, move |state, operation| {
+    operation_task(app, operation_id, play_sound, move |state, operation| {
         let source = state.source.as_ref().ok_or("動画を追加してください。")?;
         let mut seen = HashSet::new();
         let clips = ids
@@ -514,9 +527,7 @@ async fn scan_caps(
         state.saved = None;
         Ok(Scan { clips: outcomes })
     })
-    .await;
-    sound::notify(play_sound, &result);
-    result
+    .await
 }
 
 #[tauri::command]
@@ -627,7 +638,7 @@ async fn prepare_export(
     play_sound: bool,
     progress: Channel<Progress>,
 ) -> Result<Option<Assessment>, String> {
-    let result = task(app, move |app, state| {
+    task_with_sound(app, play_sound, move |app, state, operation| {
         state.pending = None;
         state.saved = None;
         let source = state.source.as_ref().ok_or("動画を追加してください。")?;
@@ -644,7 +655,8 @@ async fn prepare_export(
         else {
             return Ok(None);
         };
-        app.state::<Operations>().run(operation_id, |operation| {
+        let operations = app.state::<Operations>();
+        operations.run(operation_id, operation, |operation| {
             verify_sources(&plan, &mut report)?;
             report(Progress::step("保存先を確認中", ""));
             destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
@@ -668,9 +680,7 @@ async fn prepare_export(
             Ok(Some(assessment))
         })
     })
-    .await;
-    sound::notify(play_sound, &result);
-    result
+    .await
 }
 
 #[derive(Serialize)]
@@ -709,7 +719,7 @@ async fn export_video(
     play_sound: bool,
     progress: Channel<Progress>,
 ) -> Result<ExportResult, String> {
-    let result = operation_task(app, operation_id, move |state, operation| {
+    operation_task(app, operation_id, play_sound, move |state, operation| {
         state.saved = None;
         let mut report = |update| {
             let _ = progress.send(update);
@@ -772,9 +782,7 @@ async fn export_video(
         state.saved = Some(saved);
         Ok(result)
     })
-    .await;
-    sound::notify(play_sound, &result);
-    result
+    .await
 }
 
 #[tauri::command]

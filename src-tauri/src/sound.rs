@@ -3,7 +3,7 @@ use std::{f32::consts::TAU, num::NonZero, thread, time::Duration};
 
 use rodio::{DeviceSinkBuilder, buffer::SamplesBuffer, cpal::BufferSize};
 
-use crate::{Approval, Assessment, ExportResult, Scan, operation::CANCELLED};
+use crate::{Approval, Assessment, ExportResult, Operation, Scan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sound {
@@ -51,19 +51,27 @@ impl Completion for ExportResult {
     }
 }
 
-fn select(enabled: bool, result: &Result<impl Completion, String>) -> Option<Sound> {
-    if !enabled {
+fn select(
+    enabled: bool,
+    operation: &Operation,
+    result: &Result<impl Completion, String>,
+) -> Option<Sound> {
+    // Conversion diagnostics or cleanup errors can mask the original cancellation.
+    if !enabled || operation.is_cancelled() {
         return None;
     }
     match result {
         Ok(value) => value.completion_sound(),
-        Err(error) if error == CANCELLED => None,
         Err(_) => Some(Sound::Error),
     }
 }
 
-pub(super) fn notify(enabled: bool, result: &Result<impl Completion, String>) {
-    let Some(sound) = select(enabled, result) else {
+pub(super) fn notify(
+    enabled: bool,
+    operation: &Operation,
+    result: &Result<impl Completion, String>,
+) {
+    let Some(sound) = select(enabled, operation, result) else {
         return;
     };
     // Keep playback and device failures independent of the operation and its result.
@@ -133,30 +141,48 @@ mod tests {
         scan.clips[1].error = None;
         scan.clips[1].unscanned.push(span);
         assert_eq!(scan.completion_sound(), Some(Sound::Error));
-        assert_eq!(select(false, &Ok(scan)), None);
+        assert_eq!(select(false, &Operation::default(), &Ok(scan)), None);
+    }
+
+    #[test]
+    fn accepted_cancellation_stays_silent_when_conversion_adds_context() {
+        let operations = crate::Operations::default();
+        let operation = std::sync::Arc::new(Operation::default());
+        let result = operations.run("test".into(), operation.clone(), |operation| {
+            operations.cancel("test");
+            operation
+                .check_cancelled()
+                .map_err(|error| format!("全体変換\n{error}"))?;
+            Ok(None::<Assessment>)
+        });
+        assert_eq!(
+            result.as_ref().err().unwrap(),
+            "全体変換\noperation_cancelled"
+        );
+        assert_eq!(select(true, &operation, &result), None);
     }
 
     #[test]
     fn only_terminal_results_signal_when_enabled() {
-        assert_eq!(select(true, &Ok(None::<Assessment>)), None);
+        let operation = Operation::default();
+        assert_eq!(select(true, &operation, &Ok(None::<Assessment>)), None);
         let ready = Assessment {
             reencode: None,
             gpu_unavailable: None,
         };
-        assert_eq!(select(true, &Ok(Some(ready))), None);
-        for error in [CANCELLED, "failed"] {
-            let expected = (error != CANCELLED).then_some(Sound::Error);
-            assert_eq!(select(true, &Err::<Scan, _>(error.into())), expected);
-            assert_eq!(
-                select(true, &Err::<Option<Assessment>, _>(error.into())),
-                expected
-            );
-            assert_eq!(
-                select(true, &Err::<ExportResult, _>(error.into())),
-                expected
-            );
-            assert_eq!(select(false, &Err::<ExportResult, _>(error.into())), None);
+        assert_eq!(select(true, &operation, &Ok(Some(ready))), None);
+        fn check_failure<T: Completion>() {
+            let operation = Operation::default();
+            let failure = Err::<T, _>("failed".into());
+            assert_eq!(select(true, &operation, &failure), Some(Sound::Error));
+            assert_eq!(select(false, &operation, &failure), None);
+            operation.cancel();
+            let cancelled = Err::<T, _>(crate::operation::CANCELLED.into());
+            assert_eq!(select(true, &operation, &cancelled), None);
         }
+        check_failure::<Scan>();
+        check_failure::<Option<Assessment>>();
+        check_failure::<ExportResult>();
         let saved = Ok(ExportResult::Saved {
             path: "test.mp4".into(),
             record: String::new(),
@@ -165,8 +191,8 @@ mod tests {
             sources: vec![],
             post_export_actions: false,
         });
-        assert_eq!(select(false, &saved), None);
-        assert_eq!(select(true, &saved), Some(Sound::Success));
+        assert_eq!(select(false, &operation, &saved), None);
+        assert_eq!(select(true, &operation, &saved), Some(Sound::Success));
     }
 
     #[test]
