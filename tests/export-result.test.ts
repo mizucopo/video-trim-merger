@@ -71,6 +71,7 @@ function expectPreparation(clips: ClipEdits[] = untrimmedClips, gpuMode = "enabl
   expect(invoke).toHaveBeenCalledWith("prepare_export", {
     clips,
     gpuMode,
+    playSound: false,
     operationId: expect.any(String),
     progress: expect.anything(),
   });
@@ -265,6 +266,7 @@ describe("saving with exclusion edits", () => {
         {
           clips: [...untrimmedClips].reverse(),
           gpuMode: "enabled",
+          playSound: false,
           operationId: expect.any(String),
           progress: expect.anything(),
         },
@@ -274,6 +276,7 @@ describe("saving with exclusion edits", () => {
         {
           partial: false,
           reencode: false,
+          playSound: false,
           operationId: expect.any(String),
           progress: expect.anything(),
         },
@@ -488,18 +491,76 @@ it("updates the scan button as videos are deselected", () => {
   expect(find("#export").hasAttribute("aria-describedby")).toBe(false);
 });
 
+async function restart(): Promise<void> {
+  window.dispatchEvent(new Event("pagehide"));
+  vi.resetModules();
+  mountPage();
+  await import("../src/main");
+}
+
+describe("completion sound", () => {
+  const option = () => find<HTMLInputElement>("#settings-completion-sound");
+
+  function toggleSound(): void {
+    click(".app-header [aria-label=設定]");
+    option().click();
+    click(".gui-close");
+  }
+
+  it("starts silent and passes the saved choice to scans and both export commands", async () => {
+    responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges: [] }] }));
+    expect(option().checked).toBe(false);
+    expect(option().labels?.[0]?.textContent.trim()).toBe("処理終了時に効果音を鳴らす");
+    await scanVideos();
+    expect(invoke).toHaveBeenCalledWith("scan_caps", expect.objectContaining({ playSound: false }));
+
+    toggleSound();
+    await restart();
+    expect(option().checked).toBe(true);
+    await chooseTwoVideos();
+    const player = find<HTMLVideoElement>("#player");
+    player.volume = 0.25;
+    player.muted = true;
+    await scanVideos();
+    await saveSuccessfully();
+    for (const command of ["scan_caps", "prepare_export", "export_video"]) {
+      expect(invoke).toHaveBeenCalledWith(command, expect.objectContaining({ playSound: true }));
+    }
+    expect(player.volume).toBe(0.25);
+    expect(player.muted).toBe(true);
+    click("#keep-sources");
+    await expectKept();
+    toggleSound();
+    await restart();
+    expect(option().checked).toBe(false);
+  });
+
+  it("keeps the choice for this session when storage fails", async () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw new Error("Storage unavailable");
+    });
+    click(".app-header [aria-label=設定]");
+    option().click();
+    expect(find(".gui-notice[open]").textContent).toContain("効果音の設定を保存できませんでした");
+    click(".gui-notice[open] button");
+    click(".gui-close");
+    await saveSuccessfully();
+    expect(invoke).toHaveBeenCalledWith(
+      "export_video",
+      expect.objectContaining({ playSound: true }),
+    );
+    click("#keep-sources");
+    await expectKept();
+    await restart();
+    expect(option().checked).toBe(false);
+  });
+});
+
 describe("GPU assistance", () => {
   function expectOption(checked: boolean, disabled: boolean): void {
     const checkbox = find<HTMLInputElement>("#settings-use-gpu");
     expect(checkbox.checked).toBe(checked);
     expect(checkbox.disabled).toBe(disabled);
-  }
-
-  async function restart(): Promise<void> {
-    window.dispatchEvent(new Event("pagehide"));
-    vi.resetModules();
-    mountPage();
-    await import("../src/main");
   }
 
   const preference = "video-trim-merger.useGpu";
@@ -510,8 +571,8 @@ describe("GPU assistance", () => {
     expectOption(true, false);
     click(".app-header [aria-label=設定]");
     const section = find(".gui-settings-body .gui-section");
-    expect(section.textContent?.trim()).toBe("GPU支援を使う");
-    expect(section.querySelectorAll("input, button")).toHaveLength(1);
+    expect(section.querySelector("label")?.textContent.trim()).toBe("GPU支援を使う");
+    expect(section.querySelectorAll("input, button")).toHaveLength(2);
     expect(section.querySelector("[role=switch]")).toBe(find("#settings-use-gpu"));
     expect(section.querySelector("p, [role=status]")).toBeNull();
     click(".gui-close");
@@ -695,6 +756,7 @@ describe("save destination", () => {
     expect(invoke).toHaveBeenCalledWith("export_video", {
       partial: false,
       reencode: false,
+      playSound: false,
       operationId: expect.any(String),
       progress: expect.anything(),
     });
@@ -1026,7 +1088,7 @@ describe("operation progress and cancellation", () => {
     preparation.progress(check);
     expect(find("#progress-label").textContent).toBe(check.label);
     expect(find("#progress-percent").textContent).toBe("33%");
-    expect(find("#progress-scope").hidden).toBe(false);
+    expect(find(".progress-heading").textContent.trim().split(/\s+/)).toEqual([check.label, "33%"]);
     expect(find("#progress-bar").getAttribute("value")).toBe("33");
     expect(find("#progress-detail").textContent).toContain("12区間のうち4区間完了");
     expect(find("#progress-detail").textContent).toContain("first.mp4");
@@ -1038,7 +1100,7 @@ describe("operation progress and cancellation", () => {
     expect(find("#progress-label").textContent).toBe("音声を確認中");
     expect(find("#progress-detail").textContent).toBe("2 / 2 本目：second.mp4");
     expect(find("#progress-percent").textContent).toBe("");
-    expect(find("#progress-scope").hidden).toBe(true);
+    expect(find(".progress-heading").textContent.trim()).toBe("音声を確認中");
     expect(find("#progress-bar").hasAttribute("value")).toBe(false);
     preparation.finish({ reencode: null });
     await vi.waitFor(() => expect(exporting.operationId).toEqual(expect.any(String)));
@@ -1386,7 +1448,6 @@ describe("operation progress and cancellation", () => {
       expect(find("#status").hidden).toBe(true);
       expect(find("#progress-label").textContent).toBe("書き出しました。");
       expect(find("#progress-percent").textContent).toBe("100%");
-      expect(find("#progress-scope").hidden).toBe(true);
       click("#keep-sources");
       await expectKept();
     },

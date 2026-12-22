@@ -164,10 +164,7 @@
         <div id="task-progress" class="task-progress" hidden>
           <div class="progress-heading">
             <span id="progress-label" role="status"></span>
-            <span aria-hidden="true">
-              <span id="progress-scope" hidden>この工程</span>
-              <span id="progress-percent"></span>
-            </span>
+            <span id="progress-percent" aria-hidden="true"></span>
           </div>
           <progress
             id="progress-bar"
@@ -183,9 +180,13 @@
     </main>
 
     <section id="settings" class="gui-section" hidden>
-      <label class="gpu-option gui-label">
+      <label class="settings-option gui-label">
         GPU支援を使う
         <input id="settings-use-gpu" type="checkbox" role="switch" disabled />
+      </label>
+      <label class="settings-option gui-label">
+        処理終了時に効果音を鳴らす
+        <input id="settings-completion-sound" type="checkbox" role="switch" />
       </label>
     </section>
 

@@ -7,6 +7,7 @@ mod post_export;
 mod progress;
 mod render;
 mod save_dialog;
+mod sound;
 mod update_commands;
 mod update_policy;
 
@@ -443,9 +444,10 @@ async fn scan_caps(
     app: AppHandle,
     operation_id: String,
     ids: Vec<usize>,
+    play_sound: bool,
     progress: Channel<Progress>,
 ) -> Result<Scan, String> {
-    operation_task(app, operation_id, move |state, operation| {
+    let result = operation_task(app, operation_id, move |state, operation| {
         let source = state.source.as_ref().ok_or("動画を追加してください。")?;
         let mut seen = HashSet::new();
         let clips = ids
@@ -512,7 +514,9 @@ async fn scan_caps(
         state.saved = None;
         Ok(Scan { clips: outcomes })
     })
-    .await
+    .await;
+    sound::notify(play_sound, &result);
+    result
 }
 
 #[tauri::command]
@@ -620,9 +624,10 @@ async fn prepare_export(
     operation_id: String,
     clips: Vec<ClipEdits>,
     gpu_mode: GpuMode,
+    play_sound: bool,
     progress: Channel<Progress>,
 ) -> Result<Option<Assessment>, String> {
-    task(app, move |app, state| {
+    let result = task(app, move |app, state| {
         state.pending = None;
         state.saved = None;
         let source = state.source.as_ref().ok_or("動画を追加してください。")?;
@@ -663,7 +668,9 @@ async fn prepare_export(
             Ok(Some(assessment))
         })
     })
-    .await
+    .await;
+    sound::notify(play_sound, &result);
+    result
 }
 
 #[derive(Serialize)]
@@ -699,9 +706,10 @@ async fn export_video(
     operation_id: String,
     reencode: bool,
     partial: Option<bool>,
+    play_sound: bool,
     progress: Channel<Progress>,
 ) -> Result<ExportResult, String> {
-    operation_task(app, operation_id, move |state, operation| {
+    let result = operation_task(app, operation_id, move |state, operation| {
         state.saved = None;
         let mut report = |update| {
             let _ = progress.send(update);
@@ -764,7 +772,9 @@ async fn export_video(
         state.saved = Some(saved);
         Ok(result)
     })
-    .await
+    .await;
+    sound::notify(play_sound, &result);
+    result
 }
 
 #[tauri::command]

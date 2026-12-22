@@ -93,6 +93,7 @@ function element<K extends keyof HTMLElementTagNameMap>(
 const ui = {
   chooseFolder: element("button", "choose-folder"),
   settingsUseGpu: element("input", "settings-use-gpu"),
+  settingsCompletionSound: element("input", "settings-completion-sound"),
   folderGuide: element("p", "folder-guide"),
   folderInfo: element("div", "folder-info"),
   folderPath: element("strong", "folder-path"),
@@ -137,7 +138,6 @@ const ui = {
   status: element("p", "status"),
   progress: element("div", "task-progress"),
   progressLabel: element("span", "progress-label"),
-  progressScope: element("span", "progress-scope"),
   progressPercent: element("span", "progress-percent"),
   progressBar: element("progress", "progress-bar"),
   progressDetail: element("p", "progress-detail"),
@@ -244,7 +244,6 @@ function status(message = "", error = false): void {
 
 function showProgress(label: string, percentage: number | null = null, detail = ""): void {
   if (ui.progressLabel.textContent !== label) ui.progressLabel.textContent = label;
-  ui.progressScope.hidden = percentage === null || percentage === 100;
   ui.progressPercent.textContent = percentage === null ? "" : `${percentage}%`;
   if (percentage === null) ui.progressBar.removeAttribute("value");
   else ui.progressBar.value = percentage;
@@ -315,7 +314,12 @@ async function invokeWithProgress<Result>(
     }
   });
   try {
-    return await invoke<Result>(command, { ...args, operationId: operation.id, progress });
+    return await invoke<Result>(command, {
+      ...args,
+      operationId: operation.id,
+      playSound: ui.settingsCompletionSound.checked,
+      progress,
+    });
   } finally {
     progress.onmessage = () => {};
     activeOperation = null;
@@ -394,7 +398,7 @@ function renderButtons(): void {
   ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
   ui.apply.disabled = busy || order.length === 0;
-  renderGpuControls();
+  renderSettings();
   ui.export.disabled = busy || order.length === 0 || needsExclusion;
   let exportHint = "";
   if (needsExclusion) exportHint = "動画を1本だけ保存するには、除外区間を設定してください";
@@ -1580,18 +1584,36 @@ async function showExportResult(result: SavedExport): Promise<void> {
 }
 
 const gpuPreferenceKey = "video-trim-merger.useGpu";
-// Only an absent choice follows the probe. Older versions also stored "false"
-// after a failed probe, which cannot be distinguished from a manual opt-out.
-function readGpuPreference(): boolean | null {
+const soundPreferenceKey = "video-trim-merger.completionSound";
+
+function readPreference(key: string): boolean | null {
   try {
-    const saved = window.localStorage.getItem(gpuPreferenceKey);
+    const saved = window.localStorage.getItem(key);
     return saved === null ? null : saved === "true";
   } catch {
     return false;
   }
 }
 
-let gpuPreference = readGpuPreference();
+function savePreference(key: string, enabled: boolean, label: string): void {
+  try {
+    window.localStorage.setItem(key, String(enabled));
+  } catch {
+    gui.notify({
+      title: `${label}の設定を保存できませんでした`,
+      message: "今回の起動中のみ適用します。",
+    });
+  }
+}
+
+ui.settingsCompletionSound.checked = readPreference(soundPreferenceKey) ?? false;
+ui.settingsCompletionSound.addEventListener("change", () => {
+  savePreference(soundPreferenceKey, ui.settingsCompletionSound.checked, "効果音");
+});
+
+// Only an absent choice follows the probe. Older versions also stored "false"
+// after a failed probe, which cannot be distinguished from a manual opt-out.
+let gpuPreference = readPreference(gpuPreferenceKey);
 let gpuStatus: GpuStatus | null = null;
 
 function exportGpuMode(): GpuMode {
@@ -1600,28 +1622,22 @@ function exportGpuMode(): GpuMode {
   return gpuStatus.available ? "enabled" : "unavailable";
 }
 
-function renderGpuControls(): void {
+function renderSettings(): void {
   ui.settingsUseGpu.checked = gpuPreference ?? !!gpuStatus?.available;
   ui.settingsUseGpu.disabled = busy || !gpuStatus?.available;
+  ui.settingsCompletionSound.disabled = busy;
   if (gui.settingsButton) gui.settingsButton.disabled = busy;
 }
 
 async function checkGpu(): Promise<void> {
   gpuStatus = await invoke<GpuStatus>("gpu_status").catch(() => ({ available: false }));
-  renderGpuControls();
+  renderSettings();
 }
 
 ui.settingsUseGpu.addEventListener("change", () => {
   if (ui.settingsUseGpu.disabled) return;
   gpuPreference = ui.settingsUseGpu.checked;
-  try {
-    window.localStorage.setItem(gpuPreferenceKey, String(gpuPreference));
-  } catch {
-    gui.notify({
-      title: "GPU支援の設定を保存できませんでした",
-      message: "今回の起動中のみ適用します。",
-    });
-  }
+  savePreference(gpuPreferenceKey, gpuPreference, "GPU支援");
 });
 
 ui.export.addEventListener("click", () => {
