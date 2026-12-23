@@ -93,6 +93,25 @@ fn fractional_joins_preserve_hevc_and_the_entire_audio_sample_sequence() {
                 .arg(input.path().join(format!("{i}.mp4"))),
         )
         .unwrap();
+        // Some cameras leave hvcC reserved bits and the completeness flags
+        // for VPS/SPS/PPS clear. The MP4 muxer sets them on hvc1 copies.
+        let path = input.path().join(format!("{i}.mp4"));
+        let mut file = fs::read(&path).unwrap();
+        let start = file.windows(4).position(|b| b == b"hvcC").unwrap() + 4;
+        let config = &mut file[start..];
+        config[13] &= 0x0f;
+        config[15] &= 0x03;
+        config[16] &= 0x03;
+        config[17] &= 0x07;
+        config[18] &= 0x07;
+        let mut pos = 23;
+        for kind in 32..=34 {
+            assert_eq!(config[pos] & 0x3f, kind);
+            config[pos] = kind;
+            assert_eq!(&config[pos + 1..pos + 3], &[0, 1]);
+            pos += 5 + usize::from(u16::from_be_bytes([config[pos + 3], config[pos + 4]]));
+        }
+        fs::write(path, file).unwrap();
     }
     let (clips, warnings) = media::discover(input.path()).unwrap();
     assert!(warnings.is_empty());
