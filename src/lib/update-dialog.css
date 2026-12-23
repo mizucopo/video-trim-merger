@@ -1,3 +1,41 @@
+.gui-version {
+  position: relative;
+}
+
+.gui-version > button {
+  all: unset;
+  cursor: pointer;
+}
+
+.gui-version > button:is(:hover, :focus-visible) {
+  color: var(--gui-primary);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.gui-version > .gui-tip {
+  inset-inline-end: 0;
+  bottom: calc(100% + 10px);
+  padding-inline: var(--gui-space);
+  border: none;
+  background: var(--gui-help);
+  color: var(--gui-on-color);
+  text-align: start;
+}
+
+.gui-version > .gui-tip::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 1.25rem;
+  top: 100%;
+  border: 6px solid transparent;
+  border-top-color: var(--gui-help);
+}
+
+.gui-version > button:hover + .gui-tip {
+  display: block;
+}
+
 #app-update-dialog {
   box-sizing: border-box;
   width: 39rem;
