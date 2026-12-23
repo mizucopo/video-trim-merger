@@ -1,6 +1,8 @@
 use super::retained_audio::Suffix;
 use super::*;
 use crate::merge_audio::padding_filter;
+mod continuous_audio;
+mod hvc1;
 mod join;
 mod preflight;
 pub(crate) use preflight::CheckedParts;
@@ -19,6 +21,7 @@ const COLOR_FIELDS: &[&str] = &[
 pub(crate) struct Partial {
     pub(crate) approval: Option<Approval>,
     video: Value,
+    muxed_hvc1_hash: Option<String>,
     audio: Vec<AudioTarget>,
     parts: Vec<Part>,
     inputs: Vec<Input>,
@@ -347,6 +350,26 @@ impl Partial {
         if copies && !changes.is_empty() {
             changes.push("上記以外の映像と音声はストリームコピーします。".into());
         }
+        // With identical hvc1 sources we can predict the exact configuration
+        // written by the MP4 muxer without changing any video packet.
+        let muxed_hvc1_hash = if !in_band
+            && parts
+                .iter()
+                .all(|part| matches!(part.video, Track::Copy(_)))
+            && sources.iter().all(|s| {
+                let stream = s.edit.clip.video();
+                stream["codec_name"] == "hevc"
+                    && stream["codec_tag_string"] == "hvc1"
+                    && stream["extradata_hash"] == video["extradata_hash"]
+            }) {
+            let config = first.edit.clip.video_extradata(operation);
+            check_cancelled(operation)?;
+            config
+                .ok()
+                .and_then(|bytes| hvc1::muxed_hash(bytes, video["extradata_hash"].as_str()?))
+        } else {
+            None
+        };
         Ok(Self {
             approval: (!changes.is_empty()).then_some(Approval {
                 kind: if copy_only { "exclude" } else { "partial" },
@@ -357,6 +380,7 @@ impl Partial {
                 unverified_audio_sources: Vec::new(),
             }),
             video: video.clone(),
+            muxed_hvc1_hash,
             audio,
             parts,
             in_band,
@@ -757,6 +781,7 @@ impl Partial {
         let mut entries: Vec<TimelineEntry<'_>> = Vec::new();
         let mut list = String::from("ffconcat version 1.0\n");
         let mut expected = vec![Vec::new(); 1 + self.audio.len()];
+        let mut audio_samples = vec![0; self.audio.len()];
         let mut drop_priming = vec![Vec::new(); self.audio.len()];
         let mut cursor = 0.0;
         let mut offset = 0.0_f64;
@@ -782,6 +807,24 @@ impl Partial {
             let staged = ready.remove(&index).unwrap().packets;
             for (track, (actual, expected)) in staged.iter().zip(&mut expected).enumerate() {
                 check_cancelled(operation)?;
+                if track > 0 && self.continuous(track - 1) {
+                    let (rate, _) = aac_settings(&self.audio[track - 1].stream).unwrap();
+                    let samples = &mut audio_samples[track - 1];
+                    *samples = continuous_audio::append(
+                        actual,
+                        rate,
+                        *samples,
+                        continuous_audio::trim_duration(part, clip, track - 1),
+                        cursor + duration,
+                    )
+                    .map_err(|reason| {
+                        RenderError::Incompatible(format!(
+                            "音声トラック {track} の区間 {}。{reason}",
+                            index + 1
+                        ))
+                    })?;
+                    continue;
+                }
                 let mut kept = actual.as_slice();
                 if track > 0 && actual.first().is_some_and(|packet| packet.discard) {
                     if index == 0 {
@@ -855,6 +898,11 @@ impl Partial {
                             "192k"
                         };
                         command.args([
+                            // ffconcat timestamps each part on the rounded video
+                            // clock. Keep the checked ALAC samples contiguous,
+                            // preserving the initial offset of other tracks.
+                            &format!("-filter:a:{track}"),
+                            "asettb=1/sr,asetpts=STARTPTS+N",
                             &format!("-c:a:{track}"),
                             "aac",
                             &format!("-b:a:{track}"),
@@ -902,21 +950,14 @@ impl Partial {
         for (track, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
             check_cancelled(operation)?;
             if track > 0 && self.continuous(track - 1) {
-                let span = Span {
-                    start: 0.0,
-                    end: cursor,
-                };
                 let (rate, _) = aac_settings(&self.audio[track - 1].stream).unwrap();
-                if copy_range(actual, span, false) != Some(0..actual.len())
-                    || actual
-                        .iter()
-                        .take(actual.len().saturating_sub(1))
-                        .any(|p| (p.length * f64::from(rate)).round() != 1024.)
-                {
-                    return Err(RenderError::Incompatible(
-                        "連結後の AAC の時刻とサンプル数が一致しません。".into(),
-                    ));
-                }
+                continuous_audio::verify(actual, rate, audio_samples[track - 1]).map_err(
+                    |reason| {
+                        RenderError::Incompatible(format!(
+                            "連結後の AAC トラック {track}。{reason}"
+                        ))
+                    },
+                )?;
                 continue;
             }
             verify_packets(expected, actual, 0.0).map_err(|reason| {
@@ -1190,14 +1231,23 @@ impl Partial {
         }
     }
 
+    fn matches_video(&self, actual: &Value) -> bool {
+        if self.in_band {
+            return splice::matches(&self.video, actual);
+        }
+        VIDEO_FIELDS.iter().all(|&key| {
+            self.video[key] == actual[key]
+                || (key == "extradata_hash"
+                    && actual["codec_tag_string"] == "hvc1"
+                    && self
+                        .muxed_hvc1_hash
+                        .as_ref()
+                        .is_some_and(|hash| actual[key] == *hash))
+        })
+    }
+
     fn check_streams(&self, probe: &media::Probe, staged: bool) -> Result<(), RenderError> {
-        if probe.streams.len() != 1 + self.audio.len()
-            || if !self.in_band {
-                !equal_stream(&self.video, &probe.streams[0], VIDEO_FIELDS)
-            } else {
-                !splice::matches(&self.video, &probe.streams[0])
-            }
-        {
+        if probe.streams.len() != 1 + self.audio.len() || !self.matches_video(&probe.streams[0]) {
             return Err(RenderError::Invalid(
                 "変換後の映像設定またはトラック数がコピーする素材と一致しません。".into(),
             ));

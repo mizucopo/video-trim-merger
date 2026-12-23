@@ -32,10 +32,11 @@ fn table(kind: &[u8; 4], words: &[u32]) -> Vec<u8> {
     )
 }
 
-fn track(kind: &[u8; 4], table: Vec<u8>) -> Vec<u8> {
+fn track(kind: &[u8; 4], samples: Vec<u8>) -> Vec<u8> {
+    let mdhd = table(b"mdhd", &[0, 0, 0, 48_000, 5 * 1024, 0]);
     let hdlr = atom(b"hdlr", &[&[0; 8][..], kind].concat());
-    let minf = atom(b"minf", &atom(b"stbl", &table));
-    atom(b"trak", &atom(b"mdia", &[hdlr, minf].concat()))
+    let minf = atom(b"minf", &atom(b"stbl", &samples));
+    atom(b"trak", &atom(b"mdia", &[mdhd, hdlr, minf].concat()))
 }
 
 fn fixture() -> Cursor<Vec<u8>> {
@@ -64,6 +65,47 @@ fn fixture() -> Cursor<Vec<u8>> {
     );
     data.extend(atom(b"moov", &[audio, video].concat()));
     Cursor::new(data)
+}
+
+fn replace(input: &mut Cursor<Vec<u8>>, kind: &[u8; 4], word: usize, value: u32) {
+    let data = input.get_mut();
+    let pos = data.windows(4).position(|tag| tag == kind).unwrap() + 4 + 4 * word;
+    data[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+#[test]
+fn complete_requires_matching_media_clock_and_every_recorded_packet() {
+    let mut input = fixture();
+    replace(&mut input, b"stsz", 4, 4);
+    replace(&mut input, b"stsz", 7, 4);
+    let packets = (0..5)
+        .map(|i| Packet {
+            location: Some((16 + i * 8, 4)),
+            pts: (i * 1024) as f64 / 48_000.,
+            length: 1024. / 48_000.,
+            hash: String::new(),
+            key: true,
+            discard: false,
+            skip_samples: 0,
+        })
+        .collect::<Vec<_>>();
+    verify_complete(&mut input, &packets).unwrap();
+    assert!(verify_complete(&mut input, &packets[..4]).is_err());
+    for (kind, word, value) in [
+        (b"mdhd", 3, 44_100),
+        (b"mdhd", 4, 5121),
+        (b"stts", 3, 1025),
+        (b"stsz", 4, 3),
+        (b"stsz", 7, 3),
+        (b"co64", 11, 47),
+    ] {
+        let mut bad = input.clone();
+        replace(&mut bad, kind, word, value);
+        assert!(
+            verify_complete(&mut bad, &packets).is_err(),
+            "{kind:?} {word}"
+        );
+    }
 }
 
 #[test]
@@ -168,9 +210,7 @@ fn rejects_ambiguous_timing_offsets_and_box_lengths() {
         (b"stco", 1, u32::MAX),
     ] {
         let mut input = fixture();
-        let bytes = input.get_mut();
-        let position = bytes.windows(4).position(|tag| tag == kind).unwrap() + 4 + word * 4;
-        bytes[position..position + 4].copy_from_slice(&value.to_be_bytes());
+        replace(&mut input, kind, word, value);
         assert!(samples(&mut input, 1, 4).is_err(), "{kind:?} {word}");
     }
     let mut input = fixture();

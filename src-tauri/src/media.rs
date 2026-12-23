@@ -254,6 +254,33 @@ impl Clip {
             .unwrap_or(0.0)
     }
 
+    pub(crate) fn video_extradata(&self, operation: Option<&Operation>) -> Result<Vec<u8>, String> {
+        let index = self.video_index().to_string();
+        run_with_operation(
+            input_options(ffmpeg()?.args([
+                "-v",
+                "error",
+                "-nostdin",
+                &format!("-dump_attachment:{index}"),
+                "pipe:1",
+            ]))
+            .arg("-i")
+            .arg(&self.path)
+            .args([
+                "-map",
+                &format!("0:{index}"),
+                "-frames:v",
+                "0",
+                "-c",
+                "copy",
+                "-f",
+                "null",
+                "-",
+            ]),
+            operation,
+        )
+    }
+
     pub(crate) fn verify(&self) -> Result<(), String> {
         self.identity
             .verify(&self.path)
