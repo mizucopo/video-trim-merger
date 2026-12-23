@@ -154,7 +154,21 @@ input[type="range"] {
   min-height: 0;
 }
 .library .panel-heading {
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px var(--gui-gap) 3px 14px;
   border-bottom: 1px solid var(--gui-line);
+}
+#refresh-folder {
+  border: none;
+  background: transparent;
+}
+#refresh-folder:enabled {
+  color: var(--gui-help);
+}
+#refresh-folder:hover:enabled {
+  color: var(--gui-primary-hover);
+  background: var(--gui-surface);
 }
 .library-body {
   flex: 1 1 0;

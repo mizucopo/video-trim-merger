@@ -36,6 +36,49 @@ struct AppState {
 }
 
 impl AppState {
+    fn load_folder(
+        &mut self,
+        root: PathBuf,
+        refresh: Option<&Operation>,
+    ) -> Result<Folder, String> {
+        media::check_tools_with_operation(refresh)?;
+        let (clips, warnings) = media::discover_folder(&root, refresh)?;
+        let response = Folder {
+            name: root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            root: root.clone(),
+            clips: clips.clone(),
+            warnings: warnings.clone(),
+        };
+        let source = Source::new(Some(root), clips, warnings)?;
+        if let Some(operation) = refresh {
+            // An accepted cancellation must never leave the UI and native cache out of sync.
+            operation.finish()?;
+        }
+        *self = Self {
+            source: Some(source),
+            ..Self::default()
+        };
+        Ok(response)
+    }
+
+    fn refresh_folder(&mut self, operation: &Operation) -> Result<Folder, String> {
+        let root = self
+            .source
+            .as_ref()
+            .and_then(|source| source.root.as_ref())
+            .ok_or("フォルダを選択してください。")?;
+        // Do not follow a link that replaced the previously selected directory.
+        let current = directory(root)?;
+        if &current != root {
+            return Err("選択したフォルダの場所が変わりました。".into());
+        }
+        self.load_folder(current, Some(operation))
+    }
+
     fn add_dropped(
         &mut self,
         paths: Vec<PathBuf>,
@@ -404,23 +447,23 @@ async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
             return Ok(None);
         };
         let root = directory(&picked.into_path().map_err(|error| error.to_string())?)?;
-        media::check_tools()?;
-        let (clips, warnings) = media::discover(&root)?;
-        let response = Folder {
-            name: root
-                .file_name()
-                .unwrap_or(root.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
-            root: root.clone(),
-            clips: clips.clone(),
-            warnings: warnings.clone(),
-        };
-        *state = AppState {
-            source: Some(Source::new(Some(root), clips, warnings)?),
-            ..AppState::default()
-        };
-        Ok(Some(response))
+        state.load_folder(root, None).map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn refresh_folder(
+    app: AppHandle,
+    operation_id: String,
+    progress: Channel<Progress>,
+) -> Result<Folder, String> {
+    task(app, move |app, state| {
+        app.state::<Operations>()
+            .run(operation_id, Arc::default(), |operation| {
+                let _ = progress.send(Progress::step("動画一覧を更新中", ""));
+                state.refresh_folder(operation)
+            })
     })
     .await
 }
@@ -838,6 +881,7 @@ pub fn run() {
             update_commands::skip_update,
             update_commands::download_update,
             open_folder,
+            refresh_folder,
             add_dropped_videos,
             cancel_operation,
             scan_caps,

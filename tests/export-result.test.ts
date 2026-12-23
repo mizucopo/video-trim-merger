@@ -1044,9 +1044,44 @@ describe("operation progress and cancellation", () => {
   };
   const emptyScan = { clips: [{ id: 0, ranges: [] }] };
 
+  it("cancels a refresh by operation ID without replacing the edited list", async () => {
+    vi.spyOn(document.documentElement, "lang", "get").mockReturnValue("en");
+    await restart();
+    await chooseTwoVideos();
+    click("#add-range");
+    const player = find<HTMLVideoElement>("#player");
+    player.currentTime = 1;
+    const refresh = find<HTMLButtonElement>("#refresh-folder");
+    const pending = suspend("refresh_folder");
+    responses.set("cancel_operation", () => "cancelling");
+    refresh.click();
+    click(".gui-confirm[open] .gui-primary");
+    expect(pending.operationId).toEqual(expect.any(String));
+    pending.progress({ stage: "step", label: "", detail: "" });
+    expect(document.activeElement).toBe(find("#progress-bar"));
+    expect(find("#progress-bar").hasAttribute("value")).toBe(false);
+    expect(find("#progress-label").textContent).toContain("Refreshing video list");
+    expect(escape()).toBe(false);
+    expect(dialog("confirm").getAttribute("aria-label")).toBe("Stop refreshing the video list?");
+    expect(find(".gui-confirm[open] [autofocus]").textContent).toBe("Continue");
+    expect(stopButton()?.textContent).toBe("Stop");
+    click(".gui-confirm[open] .gui-danger");
+    expect(invoke).toHaveBeenCalledWith("cancel_operation", { operationId: pending.operationId });
+    expect(refresh.disabled).toBe(true);
+    pending.fail("operation_cancelled");
+    await vi.waitFor(() => expect(refresh.disabled).toBe(false));
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    expect(find("#task-progress").hidden).toBe(true);
+    expect(document.querySelectorAll("#clips input:checked")).toHaveLength(2);
+    expect(find("#apply-state").textContent).toBe("除外未適用");
+    expect(find("#range-controls").hidden).toBe(false);
+    expect(player.currentTime).toBe(1);
+  });
+
   it("shows scan targets before the first sample and keeps measured progress across clips", async () => {
     const scan = suspend("scan_caps");
     click("#scan-caps");
+    expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(true);
     expect(find("#progress-label").textContent).toContain("スキャン");
     expect(find("#progress-detail").textContent).toContain("2本");
     expect(find("#progress-bar").hasAttribute("value")).toBe(false);
@@ -1104,6 +1139,7 @@ describe("operation progress and cancellation", () => {
     expect(find("#progress-bar").hasAttribute("value")).toBe(false);
     preparation.finish({ reencode: null });
     await vi.waitFor(() => expect(exporting.operationId).toEqual(expect.any(String)));
+    expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(true);
     exporting.progress({ ...check, completed: 7 });
     expect(find("#progress-percent").textContent).toBe("58%");
     exporting.finish({ retry });
@@ -1474,6 +1510,33 @@ describe("operation progress and cancellation", () => {
 });
 
 describe("export cleanup confirmation", () => {
+  it.each(["unchanged", "selection", "order", "exclusion"])(
+    "checks for unsaved changes before refreshing after an export (%s)",
+    async (edit) => {
+      await saveSuccessfully();
+      click("#keep-sources");
+      await expectKept();
+      responses.set("refresh_folder", () => ({ root, clips: [], warnings: [] }));
+      if (edit === "selection") click(".clip-row:last-child input");
+      if (edit === "order") {
+        find(".order-card").dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowRight", altKey: true }),
+        );
+      }
+      if (edit === "exclusion") click("#add-range");
+      click("#refresh-folder");
+      if (edit === "unchanged") {
+        expect(document.querySelector("dialog[open]")).toBeNull();
+        await vi.waitFor(() => expect(find("#library-empty").hidden).toBe(false));
+        expect(invoke).toHaveBeenCalledWith("refresh_folder", expect.anything());
+      } else {
+        expect(dialog("confirm").getAttribute("aria-label")).toBe("動画一覧を更新しますか？");
+        click(".gui-confirm[open] [autofocus]");
+        expect(invoke).not.toHaveBeenCalledWith("refresh_folder", expect.anything());
+      }
+    },
+  );
+
   it("lists the saved export's original files and defaults to keeping them", async () => {
     await saveSuccessfully();
     expect(find("#result-path").textContent).toBe(result.path);

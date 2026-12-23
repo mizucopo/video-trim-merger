@@ -128,6 +128,7 @@ it("previews, trims and exports a batch dropped before choosing a folder", async
   await emit(TauriEvent.DRAG_DROP, { paths, position });
   await vi.waitFor(() => expect(find<HTMLInputElement>(".clip-row input").disabled).toBe(false));
   expect(document.querySelectorAll(".clip-row")).toHaveLength(2);
+  expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(true);
   expect(add).toHaveBeenCalledWith({ paths });
   expect(preview).toHaveBeenCalledWith({ id: 5, proxy: false });
   expect(find("#library-empty").hidden).toBe(true);

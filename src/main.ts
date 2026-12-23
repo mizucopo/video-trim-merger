@@ -67,6 +67,7 @@ type ProgressUpdate =
   | ({ stage: "concat" | "encode"; detail?: string } & TimedProgress);
 type Operation = {
   id: string;
+  command: string;
   name: string;
   phase: "starting" | "running" | "cancelling" | "finalizing" | "finished";
 };
@@ -81,6 +82,10 @@ type DraggedRange = {
 const unappliedExclusionsMessage =
   "除外区間に未適用の変更があります。『除外区間を適用』を押してから保存してください";
 
+function displayText(ja: string, en: string): string {
+  return /^en(-|$)/i.test(document.documentElement.lang) ? en : ja;
+}
+
 function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   id: string,
@@ -92,6 +97,7 @@ function element<K extends keyof HTMLElementTagNameMap>(
 
 const ui = {
   chooseFolder: element("button", "choose-folder"),
+  refreshFolder: element("button", "refresh-folder"),
   settingsUseGpu: element("input", "settings-use-gpu"),
   settingsCompletionSound: element("input", "settings-completion-sound"),
   folderGuide: element("p", "folder-guide"),
@@ -158,16 +164,25 @@ const ui = {
   trashSources: element("button", "trash-sources"),
 };
 
+ui.refreshFolder.title = displayText("動画一覧を更新", "Refresh video list");
+ui.refreshFolder.setAttribute("aria-label", ui.refreshFolder.title);
 const volume = createPreviewVolume(ui.player);
 element("div", "transport").append(volume.element);
 const settings = element("section", "settings");
 const appVersion = await getVersion().catch(() => null);
+let activeOperation: Operation | null = null;
 const gui = mountGui({
   main: element("main", "main"),
   header: element("header", "header"),
   settings,
   version: appVersion ?? "—",
   translate(message) {
+    if (activeOperation?.command === "refresh_folder") {
+      if (message === "処理を中止しますか？")
+        return displayText("動画一覧の更新を中止しますか？", "Stop refreshing the video list?");
+      if (message === "続ける") return displayText(message, "Continue");
+      if (message === "中止する") return displayText(message, "Stop");
+    }
     if (message === "処理を中止しますか？" && activeOperation)
       return `${activeOperation.name}を中止しますか？`;
     return message;
@@ -188,6 +203,7 @@ let folder: Folder | null = null;
 let clips = new Map<number, Clip>();
 let order: number[] = [];
 let manuallyOrdered = false;
+let exportedEdits: string | null = null;
 let activeId: number | null = null;
 let activeRange = -1;
 let draggingFiles = false;
@@ -196,7 +212,6 @@ const exclusions = new Map<number, Exclusion[]>();
 const unappliedExclusions = new Set<number>();
 let appliedDuration: number | null = null;
 let busy = false;
-let activeOperation: Operation | null = null;
 let folderVersion = 0;
 let previewVersion = 0;
 let proxy = false;
@@ -226,6 +241,13 @@ function selectedClips(): Clip[] {
 
 function selectedEdits(): { id: number; exclusions: Exclusion[] }[] {
   return order.map((id) => ({ id, exclusions: rangesFor(id) }));
+}
+
+function hasUnsavedEdits(): boolean {
+  // Unchecking a clip does not discard its exclusions or include them in the export.
+  if (unappliedExclusions.size || [...exclusions.keys()].some((id) => !order.includes(id)))
+    return true;
+  return order.length > 0 && JSON.stringify(selectedEdits()) !== exportedEdits;
 }
 
 function hasUnappliedExclusions(): boolean {
@@ -289,6 +311,7 @@ async function invokeWithProgress<Result>(
 ): Promise<Result> {
   const operation: Operation = {
     id: crypto.getRandomValues(new Uint32Array(2)).join("-"),
+    command,
     name,
     phase: "starting",
   };
@@ -309,7 +332,7 @@ async function invokeWithProgress<Result>(
     }
     if (value.stage === "save") showFinalizing(operation);
     else if (operation.phase === "running") {
-      update(value);
+      if (command !== "refresh_folder") update(value);
       // The initiating button is disabled. Give the stop dialog a focus target to return to.
       if (starting) ui.progressBar.focus({ preventScroll: true });
     }
@@ -318,7 +341,7 @@ async function invokeWithProgress<Result>(
     return await invoke<Result>(command, {
       ...args,
       operationId: operation.id,
-      playSound: ui.settingsCompletionSound.checked,
+      ...(command === "refresh_folder" ? {} : { playSound: ui.settingsCompletionSound.checked }),
       progress,
     });
   } finally {
@@ -334,7 +357,7 @@ async function cancelOperation(): Promise<void> {
   if (operation?.phase !== "running") return;
   operation.phase = "cancelling";
   ui.progress.hidden = true;
-  status("中止中…");
+  status(displayText("中止中…", "Stopping…"));
   try {
     const result = await invoke<CancelResult>("cancel_operation", { operationId: operation.id });
     if (activeOperation !== operation || operation.phase !== "cancelling") return;
@@ -350,7 +373,13 @@ async function cancelOperation(): Promise<void> {
     gui.setStopAction(cancelOperation);
     ui.progress.hidden = false;
     ui.progressBar.focus({ preventScroll: true });
-    status(`中止を要求できませんでした。\n${String(error)}`, true);
+    if (operation.command === "refresh_folder") {
+      status();
+      gui.notify({
+        title: displayText("中止を要求できませんでした", "Could not request cancellation"),
+        message: String(error),
+      });
+    } else status(`中止を要求できませんでした。\n${String(error)}`, true);
   }
 }
 
@@ -370,7 +399,7 @@ async function run(message: string, operation: () => Promise<void>): Promise<voi
     await operation();
   } catch (error) {
     ui.progress.hidden = true;
-    if (error === "operation_cancelled") status("中止しました。");
+    if (error === "operation_cancelled") status(displayText("中止しました。", "Stopped."));
     else status(String(error), true);
   } finally {
     setBusy(false);
@@ -395,6 +424,7 @@ function renderButtons(): void {
   const unapplied = hasUnappliedExclusions();
   const hasExclusions = order.some((id) => rangesFor(id).length > 0);
   ui.chooseFolder.disabled = busy;
+  ui.refreshFolder.disabled = busy || !folder;
   ui.scan.disabled = busy || order.length === 0;
   ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
@@ -519,7 +549,7 @@ function clipDetails(clip: Clip, full: boolean): HTMLElement {
 function renderLibrary(): void {
   ui.libraryEmpty.hidden = clips.size > 0;
   ui.libraryEmpty.textContent = folder
-    ? "このフォルダに対応する動画はありません。"
+    ? displayText("このフォルダに対応する動画はありません。", "No supported videos in this folder.")
     : "ここに動画をドロップして追加できます。";
   clearThumbnails(ui.clips);
   appendRows(clips.values());
@@ -1033,7 +1063,9 @@ async function loadPreview(clip: Clip, version: number): Promise<void> {
   previewMessage(proxy ? "再生用のプレビューを準備しています…" : "プレビューを読み込んでいます…");
   try {
     const path = await invoke<string>("preview_path", { id: clip.id, proxy });
-    if (version === previewVersion) ui.player.src = convertFileSrc(path);
+    // A replacement can have the same path as the video cached by the webview.
+    if (version === previewVersion)
+      ui.player.src = `${convertFileSrc(path)}?folder=${folderVersion}`;
   } catch (error) {
     if (version === previewVersion) previewMessage(`プレビューを読み込めません。${String(error)}`);
   }
@@ -1112,32 +1144,80 @@ ui.speed.addEventListener("change", () => {
   ui.player.playbackRate = Number(ui.speed.value);
 });
 
+function showFolder(next: Folder): void {
+  folder = next;
+  folderVersion++;
+  thumbnailObserver.disconnect();
+  thumbnails.clear();
+  thumbnailQueue.clear();
+  clips = new Map(next.clips.map((clip) => [clip.id, clip]));
+  order = [];
+  manuallyOrdered = false;
+  exportedEdits = null;
+  exclusions.clear();
+  unappliedExclusions.clear();
+  clearAppliedDuration();
+  ui.folderPath.textContent = next.root;
+  ui.folderGuide.hidden = true;
+  ui.folderInfo.hidden = false;
+  ui.folderPath.scrollTop = 0;
+  renderLibrary();
+  ui.clips.scrollTop = 0;
+  renderOrder();
+  selectClip(next.clips[0]?.id ?? null, true);
+  status(next.warnings.join("\n"), next.warnings.length > 0);
+}
+
 ui.chooseFolder.addEventListener("click", () => {
   void run("動画一覧を読み込んでいます…", async () => {
     const next = await invoke<Folder | null>("open_folder");
-    if (!next) {
-      status();
+    if (next) showFolder(next);
+    else status();
+  });
+});
+
+async function refreshFolder(): Promise<void> {
+  await run("", async () => {
+    status();
+    showProgress(displayText("動画一覧を更新中", "Refreshing video list…"));
+    let next: Folder;
+    try {
+      next = await invokeWithProgress<Folder>("refresh_folder", "動画一覧の更新", {});
+    } catch (error) {
+      if (error === "operation_cancelled") throw error;
+      const notice = gui.notify({
+        title: displayText("動画一覧を更新できませんでした", "Could not refresh the video list"),
+        message: String(error),
+      });
+      notice.addEventListener("close", () => {
+        ui.refreshFolder.focus({ preventScroll: true });
+        refreshUpdater();
+      });
       return;
+    } finally {
+      ui.progress.hidden = true;
     }
-    folder = next;
-    folderVersion++;
-    thumbnailObserver.disconnect();
-    thumbnails.clear();
-    thumbnailQueue.clear();
-    clips = new Map(next.clips.map((clip) => [clip.id, clip]));
-    order = [];
-    manuallyOrdered = false;
-    exclusions.clear();
-    unappliedExclusions.clear();
-    clearAppliedDuration();
-    ui.folderPath.textContent = next.root;
-    ui.folderGuide.hidden = true;
-    ui.folderInfo.hidden = false;
-    ui.folderPath.scrollTop = 0;
-    renderLibrary();
-    renderOrder();
-    selectClip(next.clips[0]?.id ?? null, true);
-    status(next.warnings.join("\n"), next.warnings.length > 0);
+    showFolder(next);
+  });
+  if (!document.querySelector("dialog[open]")) ui.refreshFolder.focus({ preventScroll: true });
+}
+
+ui.refreshFolder.addEventListener("click", (event) => {
+  if (!folder || busy || event.detail > 1 || document.querySelector("dialog[open]")) return;
+  if (!hasUnsavedEdits()) {
+    void refreshFolder();
+    return;
+  }
+  ui.refreshFolder.focus({ preventScroll: true });
+  gui.confirm({
+    title: displayText("動画一覧を更新しますか？", "Refresh video list?"),
+    message: displayText(
+      "保存されていない編集内容は失われます。現在のフォルダを再検索します。",
+      "Unsaved edits will be lost. The current folder will be scanned again.",
+    ),
+    cancelLabel: displayText("キャンセル", "Cancel"),
+    confirmLabel: displayText("更新する", "Refresh"),
+    onConfirm: () => void refreshFolder(),
   });
 });
 
@@ -1678,6 +1758,7 @@ ui.export.addEventListener("click", () => {
         continue;
       }
       showProgress("書き出しました。", 100, result.path);
+      exportedEdits = JSON.stringify(edits);
       await showExportResult(result);
       return;
     }
