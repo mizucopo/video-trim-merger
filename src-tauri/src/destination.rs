@@ -579,7 +579,7 @@ mod tests {
         let operations = Operations::default();
         let (staging, _) = stage();
         let staging_path = staging.path().to_owned();
-        let result = operations.run("cancelled".into(), |operation| {
+        let result = operations.run("cancelled".into(), Default::default(), |operation| {
             assert_eq!(operations.cancel("cancelled"), CancelStatus::Cancelling);
             let finalizing = operation.begin_finalizing();
             crate::close_staging(staging)?;
@@ -593,7 +593,7 @@ mod tests {
         let (staging, output) = stage();
         let staging_path = staging.path().to_owned();
         operations
-            .run("retry".into(), |operation| {
+            .run("retry".into(), Default::default(), |operation| {
                 operation.begin_finalizing()?;
                 assert_eq!(operations.cancel("retry"), CancelStatus::Finalizing);
                 assert_eq!(operations.cancel("cancelled"), CancelStatus::Finished);
@@ -614,7 +614,7 @@ mod tests {
         fs::write(&staging_path, b"replacement").unwrap();
 
         let operations = Operations::default();
-        let result = operations.run("cancelled".into(), |_| {
+        let result = operations.run("cancelled".into(), Default::default(), |_| {
             assert_eq!(operations.cancel("cancelled"), CancelStatus::Cancelling);
             crate::close_staging(staging)
         });

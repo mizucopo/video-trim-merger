@@ -621,15 +621,19 @@ video {
   color: var(--gui-primary-hover);
   background: var(--selected);
 }
-.gpu-option {
+.settings-option {
   justify-content: space-between;
   cursor: pointer;
 }
-.gpu-option:has(:disabled) {
+.settings-option + .settings-option {
+  border-top: 1px solid var(--gui-line);
+  padding-top: 0.55rem;
+}
+.settings-option:has(:disabled) {
   color: var(--gui-disabled);
   cursor: default;
 }
-#settings-use-gpu {
+.settings-option [role="switch"] {
   appearance: none;
   width: 44px;
   height: 24px;
@@ -638,7 +642,7 @@ video {
   background: var(--gui-control-line);
   cursor: inherit;
 }
-#settings-use-gpu::before {
+.settings-option [role="switch"]::before {
   content: "";
   display: block;
   width: 18px;
@@ -647,17 +651,17 @@ video {
   border-radius: 50%;
   background: var(--gui-on-color);
 }
-#settings-use-gpu:checked {
+.settings-option [role="switch"]:checked {
   background: var(--gui-primary);
 }
-#settings-use-gpu:checked::before {
+.settings-option [role="switch"]:checked::before {
   transform: translateX(20px);
 }
-#settings-use-gpu:disabled {
+.settings-option [role="switch"]:disabled {
   background: var(--gui-disabled);
 }
 @media (forced-colors: active) {
-  #settings-use-gpu {
+  .settings-option [role="switch"] {
     appearance: auto;
   }
 }
@@ -673,11 +677,6 @@ video {
   gap: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-}
-#progress-scope {
-  color: var(--gui-muted);
-  font-size: var(--gui-note);
-  font-weight: 400;
 }
 #progress-percent {
   color: var(--gui-primary);

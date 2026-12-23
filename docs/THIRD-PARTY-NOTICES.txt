@@ -46,6 +46,21 @@ Source: https://github.com/dropbox/rust-alloc-no-stdlib
 Source: https://github.com/dropbox/rust-alloc-no-stdlib/blob/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE
 Notice 009: alloc-stdlib-BSD-3-Clause.txt
 
+alsa 0.11.0 (Cargo)
+License: Apache-2.0/MIT
+Source: https://crates.io/crates/alsa/0.11.0
+Source: https://github.com/diwic/alsa-rs
+Targets: x86_64-unknown-linux-gnu
+Notice 001: LICENSE-APACHE
+Notice 255: LICENSE-MIT
+
+alsa-sys 0.4.0 (Cargo)
+License: MIT
+Source: https://crates.io/crates/alsa-sys/0.4.0
+Source: https://github.com/diwic/alsa-sys
+Targets: x86_64-unknown-linux-gnu
+Notice 256: LICENSE
+
 anyhow 1.0.105 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/anyhow/1.0.105
@@ -346,6 +361,20 @@ Targets: aarch64-apple-darwin
 Notice 011: LICENSE-APACHE
 Notice 033: LICENSE-MIT
 
+coreaudio-rs 0.14.2 (Cargo)
+License: MIT/Apache-2.0
+Source: https://crates.io/crates/coreaudio-rs/0.14.2
+Source: https://github.com/RustAudio/coreaudio-rs.git
+Targets: aarch64-apple-darwin
+Notice 011: LICENSE-APACHE
+Notice 130: LICENSE-MIT
+
+cpal 0.18.2 (Cargo)
+License: Apache-2.0
+Source: https://crates.io/crates/cpal/0.18.2
+Source: https://github.com/RustAudio/cpal
+Notice 056: LICENSE
+
 cpufeatures 0.3.1 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/cpufeatures/0.3.1
@@ -418,6 +447,15 @@ License: MIT
 Source: https://crates.io/crates/darling_macro/0.24.1
 Source: https://github.com/TedDriggs/darling
 Notice 041: LICENSE
+
+dasp_sample 0.11.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/dasp_sample/0.11.0
+Source: https://github.com/rustaudio/sample.git
+Source: https://github.com/RustAudio/dasp/blob/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-APACHE
+Source: https://github.com/RustAudio/dasp/blob/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-MIT
+Notice 257: dasp_sample-LICENSE-APACHE.txt
+Notice 258: dasp_sample-LICENSE-MIT.txt
 
 dbus 0.9.12 (Cargo)
 License: Apache-2.0/MIT
@@ -1255,6 +1293,15 @@ Notice 056: LICENSE-APACHE
 Notice 237: LICENSE-MIT
 Notice 238: LICENSE-ZLIB
 
+mach2 0.6.0 (Cargo)
+License: BSD-2-Clause OR MIT OR Apache-2.0
+Source: https://crates.io/crates/mach2/0.6.0
+Source: https://github.com/JohnTitor/mach2
+Targets: aarch64-apple-darwin
+Notice 010: LICENSE-APACHE
+Notice 259: LICENSE-BSD
+Notice 260: LICENSE-MIT
+
 markup5ever 0.40.0 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/markup5ever/0.40.0
@@ -1322,12 +1369,33 @@ Source: https://crates.io/crates/new_debug_unreachable/1.0.6
 Source: https://github.com/mbrubeck/rust-debug-unreachable
 Notice 110: LICENSE-MIT
 
+num-bigint 0.4.8 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/num-bigint/0.4.8
+Source: https://github.com/rust-num/num-bigint
+Notice 011: LICENSE-APACHE
+Notice 018: LICENSE-MIT
+
 num-conv 0.2.2 (Cargo)
 License: MIT OR Apache-2.0
 Source: https://crates.io/crates/num-conv/0.2.2
 Source: https://github.com/jhpratt/num-conv
 Notice 001: LICENSE-Apache
 Notice 111: LICENSE-MIT
+
+num-integer 0.1.47 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/num-integer/0.1.47
+Source: https://github.com/rust-num/num-integer
+Notice 011: LICENSE-APACHE
+Notice 018: LICENSE-MIT
+
+num-rational 0.4.2 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/num-rational/0.4.2
+Source: https://github.com/rust-num/num-rational
+Notice 011: LICENSE-APACHE
+Notice 018: LICENSE-MIT
 
 num-traits 0.2.19 (Cargo)
 License: MIT OR Apache-2.0
@@ -1347,6 +1415,30 @@ Notice 021: objc2-upstream.txt
 objc2-app-kit 0.3.2 (Cargo)
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://crates.io/crates/objc2-app-kit/0.3.2
+Source: https://github.com/madsmtm/objc2
+Source: https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+Targets: aarch64-apple-darwin
+Notice 021: objc2-upstream.txt
+
+objc2-audio-toolbox 0.3.2 (Cargo)
+License: Zlib OR Apache-2.0 OR MIT
+Source: https://crates.io/crates/objc2-audio-toolbox/0.3.2
+Source: https://github.com/madsmtm/objc2
+Source: https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+Targets: aarch64-apple-darwin
+Notice 021: objc2-upstream.txt
+
+objc2-core-audio 0.3.2 (Cargo)
+License: Zlib OR Apache-2.0 OR MIT
+Source: https://crates.io/crates/objc2-core-audio/0.3.2
+Source: https://github.com/madsmtm/objc2
+Source: https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+Targets: aarch64-apple-darwin
+Notice 021: objc2-upstream.txt
+
+objc2-core-audio-types 0.3.2 (Cargo)
+License: Zlib OR Apache-2.0 OR MIT
+Source: https://crates.io/crates/objc2-core-audio-types/0.3.2
 Source: https://github.com/madsmtm/objc2
 Source: https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
 Targets: aarch64-apple-darwin
@@ -1703,6 +1795,13 @@ Notice 207: LICENSE
 Notice 208: LICENSE-BoringSSL
 Notice 209: LICENSE-other-bits
 Notice 210: LICENSE-MIT
+
+rodio 0.23.0 (Cargo)
+License: MIT OR Apache-2.0
+Source: https://crates.io/crates/rodio/0.23.0
+Source: https://github.com/RustAudio/rodio
+Notice 001: LICENSE-APACHE
+Notice 261: LICENSE-MIT
 
 rustc-hash 2.1.3 (Cargo)
 License: Apache-2.0 OR MIT
@@ -19109,3 +19208,173 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+===== Notice 255 =====
+
+MIT License
+
+Copyright (c) 2015-2021 David Henningsson, and other contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===== Notice 256 =====
+
+MIT License
+
+Copyright (c) 2018 diwic
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===== Notice 257 =====
+
+Copyright 2016 RustAudio Developers
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+===== Notice 258 =====
+
+The MIT License (MIT)
+
+Copyright (c) 2016 RustAudio Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===== Notice 259 =====
+
+Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+===== Notice 260 =====
+
+Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+===== Notice 261 =====
+
+Copyright (c) The Rodio Project Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

@@ -1501,6 +1501,34 @@ mod tests {
     use crate::operation::CANCELLED;
 
     #[test]
+    fn export_approval_only_signals_an_error_when_it_blocks_the_export() {
+        use crate::sound::{Completion, Sound};
+        use crate::{Assessment, ExportResult};
+
+        for blocked in [false, true] {
+            let approval = Approval {
+                kind: "full",
+                reason: String::new(),
+                changes: vec![],
+                excluded_ranges: 0,
+                silenced_ranges: 0,
+                unverified_audio_sources: if blocked { vec![1] } else { vec![] },
+            };
+            let plan = Some(Assessment {
+                reencode: Some(approval.clone()),
+                gpu_unavailable: None,
+            });
+            let retry = ExportResult::Retry {
+                retry: approval,
+                gpu_unavailable: Some("CPU fallback".into()),
+            };
+            let expected = blocked.then_some(Sound::Error);
+            assert_eq!(plan.completion_sound(), expected);
+            assert_eq!(retry.completion_sound(), expected);
+        }
+    }
+
+    #[test]
     fn counts_aac_padding_once_per_track_across_ffmpeg_versions() {
         // ffprobe 9.1 reports padding for both full and already shortened AAC packets.
         let probe = b"packet|stream_index=2|pts_time=1.984000|dts_time=1.984000|duration_time=0.021333|side_datum/skip_samples:discard_padding=256\n\
