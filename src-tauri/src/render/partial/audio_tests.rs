@@ -27,6 +27,36 @@ fn checks_each_lossless_part_before_retiming_its_samples() {
 }
 
 #[test]
+fn keeps_the_sum_of_individually_rounded_samples_for_a_long_recording() {
+    // Reproduce a 30000/1001 fps join using only frame and sample counts.
+    // The last two boundaries fall one sample before the end of the ALAC data
+    // when the cumulative video duration is rounded to the audio clock.
+    let mut video_end = 0.;
+    let mut total = 0;
+    for (frames, samples) in [
+        (48_621, 77_871_394),
+        (46_313, 74_174_901),
+        (45_603, 73_037_765),
+    ] {
+        let duration = f64::from(frames) * 1001. / 30000.;
+        video_end += duration;
+        let packets = (0..samples)
+            .step_by(4096)
+            .map(|pts| audio_packet(pts, (samples - pts).min(4096)))
+            .collect::<Vec<_>>();
+        total = continuous_audio::append(&packets, 48000, total, duration, video_end).unwrap();
+    }
+    assert_eq!((video_end * 48000.).round() as i64, 225_084_059);
+    assert_eq!(total, 225_084_060);
+    let aac = (0..total)
+        .step_by(1024)
+        .map(|pts| audio_packet(pts, (total - pts).min(1024)))
+        .collect::<Vec<_>>();
+    continuous_audio::verify(&aac, 48000, total).unwrap();
+    assert!(continuous_audio::verify(&aac, 48000, total - 1).is_err());
+}
+
+#[test]
 fn distinguishes_aac_delay_and_tail_padding_from_missing_or_retimed_samples() {
     let mut output = [
         Packet {
