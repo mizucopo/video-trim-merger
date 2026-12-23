@@ -1,5 +1,17 @@
 # 更新画面から配布 ZIP を保存する
 
+## 手動で更新を確認する
+
+設定内容の末尾の右下（設定がない場合はメイン画面の右下）にある現在のバージョンにマウスを重ねると「新しいバージョンを確認」と表示され、離すと消えます。クリックするか、Tab で選んで Enter または Space を押します。
+
+- 新しい安定版がない場合は「最新版を使用しています」と現在のバージョンを通知します。
+- 更新がある場合は、スキップした版も含めて起動時と同じ更新画面を開きます。「ダウンロード」を選ぶまで ZIP は取得しません。
+- 通信や版の確認に失敗した場合は「バージョンを確認できませんでした」と通知します。時間をおいてもう一度お試しください。
+
+通知は「OK」か Esc で閉じます。背後の設定は開いたままです。
+
+## 更新画面の操作
+
 Windows・macOS・Linux で操作は共通です。[Tauri GUI ガイド](tauri-gui.md#アプリの更新)に従い、右上に × は置きません。フッターには次の順でボタンを並べます。狭い画面では同じ順で縦に並びます。
 
 - 左端の「あとで」は通常色で、最初にフォーカスが当たります。通常表示中の Esc も同じく、ダウンロードもスキップもせずに更新画面だけを閉じます。
@@ -29,16 +41,25 @@ macOS ARM64 の Homebrew Cask も同じ製品 ZIP を使います。Cask で導�
 
 1. `src-tauri/Cargo.toml` に `tauri-plugin-dialog = "2"` を追加し、Tauri のビルダーに `.plugin(tauri_plugin_dialog::init())` を一度だけ登録します。既存の登録があればそのまま使います。保存ダイアログは Rust から開くため、WebView にファイル書き込み権限を付ける必要はありません。
 2. `src-tauri/src/lib.rs` で `mod update_commands;` と `mod update_policy;` を宣言します。`src-tauri/src/update_commands.rs` の `update_commands::check_update`、`update_commands::skip_update`、`update_commands::download_update` を全 OS で既存の `tauri::generate_handler!` に登録します。
-3. ラベルが `main` の画面のマウント後に `src/lib/updater.ts` の `startUpdater(isBusy)` を一度呼びます。キャンセルに使う `core:resources:allow-close` は既定の `core:default` に含まれます。作業中は `isBusy()` が真を返すようにし、作業状態が変わるたびに戻り値の関数を呼んで表示を更新します。候補の選択、取得、保存、結果表示は共通処理に任せます。
+3. ラベルが `main` の画面で、既存の `mountGui` の戻り値を `src/lib/updater.ts` の `startUpdater` に渡します。従来の `startUpdater(isBusy)` は起動時の確認だけを行うので、呼び出しを下記の形に変更します。登録は一度だけです。作業中は `isBusy()` が真を返すようにし、作業状態が変わるたびに戻り値の関数を呼んで表示を更新します。キャンセルに使う `core:resources:allow-close` は既定の `core:default` に含まれます。
 4. 多言語アプリでは次のように表示言語と翻訳関数を渡します。言語変更時にも `refreshUpdater()` を呼びます。配色は `#app-update-dialog` の `--update-primary`、`--update-line`、`--update-surface` などで調整できます。
 
 ```ts
-const refreshUpdater = startUpdater(isBusy, { getLocale, translate: t });
+import { getVersion } from "@tauri-apps/api/app";
+import { mountGui } from "./lib/tauri-gui.js";
+import { startUpdater } from "./lib/updater.js";
+
+const gui = mountGui({ main, header, settings, version: await getVersion(), translate: t });
+const refreshUpdater = startUpdater(isBusy, { gui, getLocale, translate: t });
 ```
+
+生成時の見本は `getVersion()` で現在の版を取得します。WebView から版を取得できない場合も、起動時の更新確認は行います。
 
 ### 更新候補とスキップ設定
 
-起動時に公開リポジトリ `mizucopo/video-trim-merger` の GitHub Releases API で `/releases/latest` を確認します。`src-tauri/src/update_policy.rs` は現在の版より新しい安定版だけを候補にします。起動時に通信できない場合は作業を妨げません。
+起動時と手動確認のどちらも、公開リポジトリ `mizucopo/video-trim-merger` の GitHub Releases API で `/releases/latest` を確認します。`src-tauri/src/update_policy.rs` は現在の版より新しい安定版だけを候補にします。取得失敗や安定版として解釈できないタグは確認失敗として扱います。起動時は確認失敗や新版なしの通知を出しません。
+
+起動時の確認中に手動確認した場合は、同じ通信の結果を手動確認に使います。連打しても通信や更新画面は重複しません。手動確認では起動時のスキップ判定だけを適用しません。スキップした版が引き続き最新の更新候補なら、同じ画面からダウンロードできます。手動確認や画面を閉じる操作で保存済みの設定は解除されません。
 
 「このバージョンはスキップ」を選ぶと、表示中の版を `app_local_data_dir()/skipped-update-version` に保存します。次の新版は再び案内します。既存のアプリ識別子を維持してください。ファイルを読めない場合は同じ WebView の `localStorage` にある旧設定 `tauri-updater.skipped-version` を参照します。「あとで」やダウンロードではこの設定を変更しません。
 

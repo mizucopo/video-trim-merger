@@ -363,5 +363,15 @@ export function mountGui({ main, header, settings, version, translate: t = japan
     settingsDialog?.remove();
     badge.remove();
   }
-  return { settingsButton, settingsDialog, confirm, notify, setStopAction, confirmStop, dispose };
+  return {
+    settingsButton,
+    settingsDialog,
+    version,
+    versionBadge: badge,
+    confirm,
+    notify,
+    setStopAction,
+    confirmStop,
+    dispose,
+  };
 }

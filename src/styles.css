@@ -33,7 +33,7 @@ input,
 select {
   font: inherit;
 }
-button:where(:not(.gui-button)),
+:where(.app-shell) button:where(:not(.gui-button)),
 select,
 input:not([type="range"], [type="checkbox"]) {
   min-height: 34px;
@@ -50,11 +50,11 @@ select {
 button {
   cursor: pointer;
 }
-button:where(:not(.gui-button)):hover:enabled,
+:where(.app-shell) button:where(:not(.gui-button)):hover:enabled,
 select:hover:not(:disabled) {
   background: var(--selected);
 }
-button:where(:not(.gui-button)):disabled,
+:where(.app-shell) button:where(:not(.gui-button)):disabled,
 input:not([type="range"], [type="checkbox"]):disabled,
 select:disabled {
   background: var(--gui-surface);
@@ -749,7 +749,6 @@ dialog.export-approval[open] {
   white-space: pre-line;
 }
 dialog.export-approval .gui-actions {
-  justify-content: flex-end;
   flex-wrap: wrap;
   margin-top: auto;
   border-top: 1px solid var(--gui-line);

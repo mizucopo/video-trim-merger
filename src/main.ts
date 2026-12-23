@@ -161,11 +161,12 @@ const ui = {
 const volume = createPreviewVolume(ui.player);
 element("div", "transport").append(volume.element);
 const settings = element("section", "settings");
+const appVersion = await getVersion().catch(() => null);
 const gui = mountGui({
   main: element("main", "main"),
   header: element("header", "header"),
   settings,
-  version: await getVersion().catch(() => "—"),
+  version: appVersion ?? "—",
   translate(message) {
     if (message === "処理を中止しますか？" && activeOperation)
       return `${activeOperation.name}を中止しますか？`;
@@ -1339,9 +1340,7 @@ async function approveReencode(plan: Reencode, previousMode?: ExportMode): Promi
       });
   dialog.classList.add("export-approval");
   const footer = dialog.querySelector("footer")!;
-  if (blocked) {
-    footer.querySelector("button")!.textContent = "閉じる";
-  } else {
+  if (!blocked) {
     const effects = [];
     if (plan.excludedRanges > 0)
       effects.push(`読み取れない区間を映像・音声ごと除外：${plan.excludedRanges}区間`);
@@ -1599,10 +1598,11 @@ function savePreference(key: string, enabled: boolean, label: string): void {
   try {
     window.localStorage.setItem(key, String(enabled));
   } catch {
-    gui.notify({
+    const notice = gui.notify({
       title: `${label}の設定を保存できませんでした`,
       message: "今回の起動中のみ適用します。",
     });
+    notice.addEventListener("close", refreshUpdater, { once: true });
   }
 }
 
@@ -1684,14 +1684,23 @@ ui.export.addEventListener("click", () => {
   });
 });
 
-const refreshUpdater = startUpdater(
-  () =>
-    busy ||
-    !!document.querySelector("dialog.gui-dialog[open]") ||
-    order.length > 0 ||
-    exclusions.size > 0,
-);
-gui.settingsDialog?.addEventListener("close", refreshUpdater);
+let requestedInSettings = false;
+function deferUpdate(): boolean {
+  if (busy || document.querySelector("dialog.gui-dialog[open]:not(.gui-settings)")) return true;
+  if (gui.settingsDialog?.open) return !requestedInSettings;
+  return order.length > 0 || exclusions.size > 0;
+}
+
+const refreshUpdater = startUpdater(deferUpdate, appVersion ? { gui } : {});
+gui.versionBadge.querySelector("button")?.addEventListener("click", () => {
+  // A startup offer may already be waiting behind settings or the current edit.
+  requestedInSettings = true;
+  refreshUpdater();
+});
+gui.settingsDialog?.addEventListener("close", () => {
+  requestedInSettings = false;
+  refreshUpdater();
+});
 void checkGpu();
 renderTransport();
 renderButtons();

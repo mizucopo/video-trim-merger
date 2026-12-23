@@ -860,7 +860,7 @@ describe("export approval", () => {
       expect(notice.textContent).toContain("音声を失うおそれ");
       expect(notice.querySelector(":scope > ul")).toBeNull();
       expect(Array.from(notice.querySelectorAll("button"), (button) => button.textContent)).toEqual(
-        ["閉じる"],
+        ["OK"],
       );
       const details = find<HTMLDetailsElement>(".gui-notice details");
       expect(details.open).toBe(false);
