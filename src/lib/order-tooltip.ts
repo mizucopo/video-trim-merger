@@ -19,6 +19,10 @@ export function createOrderTooltip(tip: HTMLElement) {
     tip.style.top = Math.max(gap, Math.min(top, innerHeight - tip.offsetHeight - gap)) + "px";
   }
 
+  function reposition() {
+    if (owner) position(owner.getBoundingClientRect());
+  }
+
   function show(card: HTMLElement, name: string) {
     if (owner === card) return;
     hide();
@@ -26,7 +30,7 @@ export function createOrderTooltip(tip: HTMLElement) {
     tip.textContent = name;
     tip.hidden = false;
     card.setAttribute("aria-describedby", tip.id);
-    position(card.getBoundingClientRect());
+    reposition();
 
     listeners = new AbortController();
     const { signal } = listeners;
@@ -76,5 +80,5 @@ export function createOrderTooltip(tip: HTMLElement) {
     });
   }
 
-  return { bind, hide };
+  return { bind, hide, reposition };
 }

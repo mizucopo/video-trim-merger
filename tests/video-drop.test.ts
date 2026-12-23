@@ -331,6 +331,25 @@ it("keeps the focused filename inside the viewport and follows keyboard reorderi
   expect(tip.hidden).toBe(true);
 });
 
+it("repositions the focused filename when selecting a clip collapses the range editor", async () => {
+  await openFolder();
+  for (const check of document.querySelectorAll<HTMLInputElement>("#clips input")) check.click();
+  find("#add-range").click();
+  const controls = find("#range-controls");
+  expect(controls.hidden).toBe(false);
+  const card = find(".order-card:last-child");
+  vi.spyOn(card, "getBoundingClientRect").mockImplementation(
+    () => new DOMRect(250, controls.hidden ? 420 : 510, 180, 60),
+  );
+  card.focus();
+  const tip = find(".order-tip");
+  const top = parseFloat(tip.style.top);
+  card.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  expect(controls.hidden).toBe(true);
+  expect(tip.hidden).toBe(false);
+  expect(parseFloat(tip.style.top)).toBe(top - 90);
+});
+
 it("keeps card drag reordering separate from file drops and handles pointer cancellation", async () => {
   await openFolder();
   for (const check of document.querySelectorAll<HTMLInputElement>("#clips input")) check.click();

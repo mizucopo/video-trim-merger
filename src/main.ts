@@ -933,6 +933,8 @@ function renderRanges(): void {
     ui.ranges.append(item);
   }
   renderRangeInputs();
+  // Changing the editor height moves the order cards without scrolling the window.
+  orderTip.reposition();
 }
 
 function renderRangeInputs(): void {
