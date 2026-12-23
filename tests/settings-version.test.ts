@@ -2,6 +2,9 @@
 import { readFileSync } from "node:fs";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, expect, it, vi } from "vitest";
+import { mockDialogs } from "./dialogs";
+
+mockDialogs();
 
 const page = readFileSync("index.html", "utf8");
 
@@ -25,6 +28,21 @@ it.each(["1.2.3", "1.3.0-rc.1"])(
 
     await import("../src/main");
     const footer = document.querySelector(".gui-settings-body > :last-child");
-    expect(footer?.textContent).toBe(`v${version}`);
+    const action = footer?.querySelector<HTMLButtonElement>("button");
+    expect(action?.textContent).toBe(`v${version}`);
+    expect(footer?.querySelector(".gui-tip")?.textContent).toBe("新しいバージョンを確認");
+    await vi.waitFor(() => expect(document.querySelector(".gui-notice")).toBeNull());
+    const settings = document.querySelector<HTMLDialogElement>(".gui-settings")!;
+    settings.showModal();
+    action?.click();
+    await vi.waitFor(() =>
+      expect(document.querySelector(".gui-notice")?.textContent).toContain(
+        "バージョンを確認できませんでした",
+      ),
+    );
+    const notice = document.querySelector<HTMLDialogElement>(".gui-notice")!;
+    notice.querySelector<HTMLButtonElement>("button")?.click();
+    await vi.waitFor(() => expect(notice.isConnected).toBe(false));
+    expect(settings.open).toBe(true);
   },
 );

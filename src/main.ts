@@ -1687,9 +1687,10 @@ ui.export.addEventListener("click", () => {
 const refreshUpdater = startUpdater(
   () =>
     busy ||
-    !!document.querySelector("dialog.gui-dialog[open]") ||
+    !!document.querySelector("dialog.gui-dialog[open]:not(.gui-settings)") ||
     order.length > 0 ||
     exclusions.size > 0,
+  gui.version === "—" ? {} : { gui },
 );
 gui.settingsDialog?.addEventListener("close", refreshUpdater);
 void checkGpu();

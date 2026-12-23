@@ -1,3 +1,5 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { startUpdater } from "../lib/updater.js";
 import { createApiKeyField, createPreviewVolume, mountGui } from "../lib/tauri-gui.js";
 
 const options = new URLSearchParams(location.search);
@@ -61,6 +63,20 @@ const gui = mountGui({
   version: "1.2.3",
   ...(options.has("no-settings") ? {} : { settings }),
 });
+
+// Exercise the real updater without a network request, a saved skip or a file dialog.
+mockIPC((command) => {
+  if (command !== "check_update") return null;
+  switch (options.get("update")) {
+    case "available":
+      return { rid: 1, currentVersion: gui.version, version: "1.3.0", skipped: true };
+    case "error":
+      throw new Error("Offline");
+    default:
+      return null;
+  }
+});
+startUpdater(() => false, { gui });
 
 const about = settings.querySelector<HTMLButtonElement>("#about")!;
 about.addEventListener("click", () => {
