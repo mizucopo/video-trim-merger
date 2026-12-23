@@ -82,10 +82,6 @@ type DraggedRange = {
 const unappliedExclusionsMessage =
   "除外区間に未適用の変更があります。『除外区間を適用』を押してから保存してください";
 
-function displayText(ja: string, en: string): string {
-  return /^en(-|$)/i.test(document.documentElement.lang) ? en : ja;
-}
-
 function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   id: string,
@@ -164,25 +160,16 @@ const ui = {
   trashSources: element("button", "trash-sources"),
 };
 
-ui.refreshFolder.title = displayText("動画一覧を更新", "Refresh video list");
-ui.refreshFolder.setAttribute("aria-label", ui.refreshFolder.title);
 const volume = createPreviewVolume(ui.player);
 element("div", "transport").append(volume.element);
 const settings = element("section", "settings");
 const appVersion = await getVersion().catch(() => null);
-let activeOperation: Operation | null = null;
 const gui = mountGui({
   main: element("main", "main"),
   header: element("header", "header"),
   settings,
   version: appVersion ?? "—",
   translate(message) {
-    if (activeOperation?.command === "refresh_folder") {
-      if (message === "処理を中止しますか？")
-        return displayText("動画一覧の更新を中止しますか？", "Stop refreshing the video list?");
-      if (message === "続ける") return displayText(message, "Continue");
-      if (message === "中止する") return displayText(message, "Stop");
-    }
     if (message === "処理を中止しますか？" && activeOperation)
       return `${activeOperation.name}を中止しますか？`;
     return message;
@@ -212,6 +199,7 @@ const exclusions = new Map<number, Exclusion[]>();
 const unappliedExclusions = new Set<number>();
 let appliedDuration: number | null = null;
 let busy = false;
+let activeOperation: Operation | null = null;
 let folderVersion = 0;
 let previewVersion = 0;
 let proxy = false;
@@ -316,7 +304,7 @@ async function invokeWithProgress<Result>(
     phase: "starting",
   };
   activeOperation = operation;
-  const update = progressHandler();
+  const update = progressHandler(command === "refresh_folder" ? "" : selectedVideosDetail());
   const progress = new Channel<ProgressUpdate>((value) => {
     // The native picker runs before the backend registers a cancellable operation.
     if (value.stage === "select_destination") {
@@ -332,7 +320,7 @@ async function invokeWithProgress<Result>(
     }
     if (value.stage === "save") showFinalizing(operation);
     else if (operation.phase === "running") {
-      if (command !== "refresh_folder") update(value);
+      update(value);
       // The initiating button is disabled. Give the stop dialog a focus target to return to.
       if (starting) ui.progressBar.focus({ preventScroll: true });
     }
@@ -357,7 +345,7 @@ async function cancelOperation(): Promise<void> {
   if (operation?.phase !== "running") return;
   operation.phase = "cancelling";
   ui.progress.hidden = true;
-  status(displayText("中止中…", "Stopping…"));
+  status("中止中…");
   try {
     const result = await invoke<CancelResult>("cancel_operation", { operationId: operation.id });
     if (activeOperation !== operation || operation.phase !== "cancelling") return;
@@ -375,10 +363,7 @@ async function cancelOperation(): Promise<void> {
     ui.progressBar.focus({ preventScroll: true });
     if (operation.command === "refresh_folder") {
       status();
-      gui.notify({
-        title: displayText("中止を要求できませんでした", "Could not request cancellation"),
-        message: String(error),
-      });
+      refreshError("中止を要求できませんでした", error);
     } else status(`中止を要求できませんでした。\n${String(error)}`, true);
   }
 }
@@ -399,7 +384,7 @@ async function run(message: string, operation: () => Promise<void>): Promise<voi
     await operation();
   } catch (error) {
     ui.progress.hidden = true;
-    if (error === "operation_cancelled") status(displayText("中止しました。", "Stopped."));
+    if (error === "operation_cancelled") status("中止しました。");
     else status(String(error), true);
   } finally {
     setBusy(false);
@@ -549,7 +534,7 @@ function clipDetails(clip: Clip, full: boolean): HTMLElement {
 function renderLibrary(): void {
   ui.libraryEmpty.hidden = clips.size > 0;
   ui.libraryEmpty.textContent = folder
-    ? displayText("このフォルダに対応する動画はありません。", "No supported videos in this folder.")
+    ? "このフォルダに対応する動画はありません。"
     : "ここに動画をドロップして追加できます。";
   clearThumbnails(ui.clips);
   appendRows(clips.values());
@@ -1176,23 +1161,24 @@ ui.chooseFolder.addEventListener("click", () => {
   });
 });
 
+function refreshError(title: string, error: unknown): void {
+  const notice = gui.notify({ title, message: String(error) });
+  notice.addEventListener("close", () => {
+    if (!busy) ui.refreshFolder.focus({ preventScroll: true });
+    refreshUpdater();
+  });
+}
+
 async function refreshFolder(): Promise<void> {
   await run("", async () => {
     status();
-    showProgress(displayText("動画一覧を更新中", "Refreshing video list…"));
+    showProgress("動画一覧を更新中");
     let next: Folder;
     try {
       next = await invokeWithProgress<Folder>("refresh_folder", "動画一覧の更新", {});
     } catch (error) {
       if (error === "operation_cancelled") throw error;
-      const notice = gui.notify({
-        title: displayText("動画一覧を更新できませんでした", "Could not refresh the video list"),
-        message: String(error),
-      });
-      notice.addEventListener("close", () => {
-        ui.refreshFolder.focus({ preventScroll: true });
-        refreshUpdater();
-      });
+      refreshError("動画一覧を更新できませんでした", error);
       return;
     } finally {
       ui.progress.hidden = true;
@@ -1210,13 +1196,9 @@ ui.refreshFolder.addEventListener("click", (event) => {
   }
   ui.refreshFolder.focus({ preventScroll: true });
   gui.confirm({
-    title: displayText("動画一覧を更新しますか？", "Refresh video list?"),
-    message: displayText(
-      "保存されていない編集内容は失われます。現在のフォルダを再検索します。",
-      "Unsaved edits will be lost. The current folder will be scanned again.",
-    ),
-    cancelLabel: displayText("キャンセル", "Cancel"),
-    confirmLabel: displayText("更新する", "Refresh"),
+    title: "動画一覧を更新しますか？",
+    message: "保存されていない編集内容は失われます。現在のフォルダを再検索します。",
+    confirmLabel: "更新する",
     onConfirm: () => void refreshFolder(),
   });
 });
@@ -1455,9 +1437,8 @@ async function approveReencode(plan: Reencode, previousMode?: ExportMode): Promi
   return approved;
 }
 
-function progressHandler(): (update: ProgressUpdate) => void {
+function progressHandler(selection: string): (update: ProgressUpdate) => void {
   let encoding = "エンコード中";
-  const selection = selectedVideosDetail();
   return (update) => {
     switch (update.stage) {
       case "scan": {
@@ -1659,6 +1640,8 @@ async function showExportResult(result: SavedExport): Promise<void> {
   ui.keepSources.focus();
   await closed;
   listeners.abort();
+  // Only the sources still in the library can be edited after post-export cleanup.
+  exportedEdits = JSON.stringify(selectedEdits());
   await invoke("dismiss_export_result");
 }
 
@@ -1758,7 +1741,6 @@ ui.export.addEventListener("click", () => {
         continue;
       }
       showProgress("書き出しました。", 100, result.path);
-      exportedEdits = JSON.stringify(edits);
       await showExportResult(result);
       return;
     }

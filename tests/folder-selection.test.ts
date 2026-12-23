@@ -21,7 +21,6 @@ beforeEach(() => {
   invoke.mockReset();
   window.localStorage.clear();
   const page = readFileSync("index.html", "utf8");
-  document.documentElement.lang = "ja";
   document.body.innerHTML = new DOMParser().parseFromString(page, "text/html").body.innerHTML;
   mockDialogs();
   vi.stubGlobal(
@@ -247,17 +246,11 @@ it("warns about applied exclusions even after deselection and reloads reused IDs
   expect(find("#apply-state").textContent).toBe("除外区間なし");
 });
 
-it("uses the English display language and confirms selection alone", async () => {
-  document.documentElement.lang = "en";
+it("confirms selection alone and clears it on success", async () => {
   const { refresh, rescan } = await loadVideos();
-  expect(refresh.getAttribute("aria-label")).toBe("Refresh video list");
-  expect(refresh.title).toBe("Refresh video list");
   find("#clips input").click();
   refresh.click();
-  expect(find(".gui-confirm .gui-heading").textContent).toBe("Refresh video list?");
-  expect(find(".gui-confirm .gui-message").textContent).toMatch(/unsaved/i);
-  expect(find(".gui-confirm [autofocus]").textContent).toBe("Cancel");
-  expect(find(".gui-confirm .gui-primary").textContent).toBe("Refresh");
+  expect(rescan).not.toHaveBeenCalled();
   find(".gui-confirm .gui-primary").click();
   await vi.waitFor(() => expect(refresh.disabled).toBe(false));
   expect(rescan).toHaveBeenCalledOnce();

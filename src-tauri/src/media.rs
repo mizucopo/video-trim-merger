@@ -1464,6 +1464,26 @@ mod tests {
     }
 
     #[test]
+    fn refresh_can_be_cancelled_while_a_preview_holds_the_library() {
+        let state = std::sync::Mutex::new(crate::AppState::default());
+        let preview = state.lock().unwrap();
+        let operation = Operation::default();
+        thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let pending = &operation;
+            let library = &state;
+            scope.spawn(move || {
+                send.send(crate::refresh_library(library, pending).err())
+                    .unwrap();
+            });
+            assert_eq!(operation.cancel(), CancelStatus::Cancelling);
+            let result = receive.recv_timeout(Duration::from_secs(3));
+            drop(preview);
+            assert_eq!(result.unwrap().as_deref(), Some(CANCELLED));
+        });
+    }
+
+    #[test]
     fn refresh_folder_requires_a_selected_directory_and_preserves_state_on_failure() {
         let mut state = crate::AppState::default();
         assert!(state.refresh_folder(&Operation::default()).is_err());

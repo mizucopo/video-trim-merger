@@ -1045,9 +1045,6 @@ describe("operation progress and cancellation", () => {
   const emptyScan = { clips: [{ id: 0, ranges: [] }] };
 
   it("cancels a refresh by operation ID without replacing the edited list", async () => {
-    vi.spyOn(document.documentElement, "lang", "get").mockReturnValue("en");
-    await restart();
-    await chooseTwoVideos();
     click("#add-range");
     const player = find<HTMLVideoElement>("#player");
     player.currentTime = 1;
@@ -1057,14 +1054,15 @@ describe("operation progress and cancellation", () => {
     refresh.click();
     click(".gui-confirm[open] .gui-primary");
     expect(pending.operationId).toEqual(expect.any(String));
-    pending.progress({ stage: "step", label: "", detail: "" });
+    pending.progress({ stage: "step", label: "動画一覧を更新中", detail: "" });
+    expect(find("#progress-detail").hidden).toBe(true);
     expect(document.activeElement).toBe(find("#progress-bar"));
     expect(find("#progress-bar").hasAttribute("value")).toBe(false);
-    expect(find("#progress-label").textContent).toContain("Refreshing video list");
+    expect(find("#progress-label").textContent).toContain("動画一覧を更新中");
     expect(escape()).toBe(false);
-    expect(dialog("confirm").getAttribute("aria-label")).toBe("Stop refreshing the video list?");
-    expect(find(".gui-confirm[open] [autofocus]").textContent).toBe("Continue");
-    expect(stopButton()?.textContent).toBe("Stop");
+    expect(dialog("confirm").getAttribute("aria-label")).toBe("動画一覧の更新を中止しますか？");
+    expect(find(".gui-confirm[open] [autofocus]").textContent).toBe("続ける");
+    expect(stopButton()?.textContent).toBe("中止する");
     click(".gui-confirm[open] .gui-danger");
     expect(invoke).toHaveBeenCalledWith("cancel_operation", { operationId: pending.operationId });
     expect(refresh.disabled).toBe(true);
@@ -1626,6 +1624,11 @@ describe("export cleanup confirmation", () => {
     expect(find("#trash-sources").hidden).toBe(true);
     click("#keep-sources");
     expect(dialog("result").open).toBe(false);
+    await vi.waitFor(() => expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(false));
+    responses.set("refresh_folder", () => ({ root, clips: [], warnings: [] }));
+    click("#refresh-folder");
+    expect(document.querySelector(".gui-confirm[open]")).toBeNull();
+    await vi.waitFor(() => expect(find("#library-empty").hidden).toBe(false));
   });
 
   it("does not prompt after a scan", async () => {

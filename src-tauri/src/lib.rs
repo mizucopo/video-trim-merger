@@ -14,7 +14,7 @@ mod update_policy;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use destination::{Destination, directory, suggested_name};
 use edit::{ClipEdits, Plan};
@@ -458,14 +458,29 @@ async fn refresh_folder(
     operation_id: String,
     progress: Channel<Progress>,
 ) -> Result<Folder, String> {
-    task(app, move |app, state| {
+    spawn_blocking(move || {
         app.state::<Operations>()
             .run(operation_id, Arc::default(), |operation| {
                 let _ = progress.send(Progress::step("動画一覧を更新中", ""));
-                state.refresh_folder(operation)
+                refresh_library(&app.state::<Mutex<AppState>>(), operation)
             })
     })
     .await
+    .map_err(|error| error.to_string())?
+}
+
+fn refresh_library(state: &Mutex<AppState>, operation: &Operation) -> Result<Folder, String> {
+    // A preview conversion or thumbnail may still hold the library when refresh starts.
+    loop {
+        operation.check_cancelled()?;
+        match state.try_lock() {
+            Ok(mut state) => return state.refresh_folder(operation),
+            Err(TryLockError::Poisoned(error)) => return Err(error.to_string()),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
+        }
+    }
 }
 
 #[tauri::command]
