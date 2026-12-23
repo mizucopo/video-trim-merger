@@ -814,7 +814,7 @@ impl Partial {
                         actual,
                         rate,
                         *samples,
-                        duration,
+                        continuous_audio::trim_duration(part, clip, track - 1),
                         cursor + duration,
                     )
                     .map_err(|reason| {

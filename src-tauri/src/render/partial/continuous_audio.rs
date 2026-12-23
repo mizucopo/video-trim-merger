@@ -1,10 +1,30 @@
 //! ALAC parts are individually trimmed to whole samples, while their video
 //! boundaries can be fractional samples. Check both clocks before replacing
 //! concat's timestamps, then account for every sample in the final AAC track.
-use super::{Packet, TICK};
+use super::{Clip, Packet, Part, TICK, Track, number};
 
 fn samples(seconds: f64, rate: u32) -> i64 {
     (seconds * f64::from(rate)).round() as i64
+}
+
+// stage() trims on the input sample clock before resampling. Only a
+// subsequent padding_filter sets an explicit length on the output clock.
+pub(super) fn trim_duration(part: &Part, clip: &Clip, track: usize) -> f64 {
+    if part.duration == part.span.length()
+        && matches!(part.audio[track], Track::Encode { audio_end: None })
+        && let Some(rate) = clip
+            .probe
+            .streams
+            .iter()
+            .filter(|s| s["codec_type"] == "audio")
+            .nth(track)
+            .and_then(|s| number(s, "sample_rate"))
+            .filter(|&rate| rate > 0.)
+    {
+        let seconds = (part.duration * 1_000_000.).round() / 1_000_000.;
+        return (seconds * rate).round() / rate;
+    }
+    part.duration
 }
 
 pub(super) fn append(
