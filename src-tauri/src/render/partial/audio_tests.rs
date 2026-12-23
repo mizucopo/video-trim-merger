@@ -1,5 +1,163 @@
 use super::*;
 
+fn audio_packet(start: i64, length: i64) -> Packet {
+    Packet {
+        pts: start as f64 / 48_000.,
+        length: length as f64 / 48_000.,
+        hash: String::new(),
+        location: None,
+        key: true,
+        discard: false,
+        skip_samples: 0,
+    }
+}
+
+#[test]
+fn checks_each_lossless_part_before_retiming_its_samples() {
+    let mut part = [audio_packet(0, 4096), audio_packet(4096, 704)];
+    let append =
+        |packets: &[Packet], previous| continuous_audio::append(packets, 48000, previous, 0.1, 0.2);
+    assert_eq!(append(&part, 4801), Ok(9601));
+    assert!(append(&part, 4850).unwrap_err().contains("累積時刻差"));
+    assert!(append(&part[..1], 4800).is_err());
+    part[1] = audio_packet(4097, 703);
+    assert!(append(&part, 4800).unwrap_err().contains("不連続"));
+    part[1] = audio_packet(4095, 705);
+    assert!(append(&part, 4800).is_err());
+}
+
+#[test]
+fn distinguishes_aac_delay_and_tail_padding_from_missing_or_retimed_samples() {
+    let mut output = [
+        Packet {
+            discard: true,
+            skip_samples: 1024,
+            ..audio_packet(-1024, 1024)
+        },
+        audio_packet(0, 1024),
+        audio_packet(1024, 1024),
+        audio_packet(2048, 400),
+    ];
+    let verify = |packets: &[Packet]| continuous_audio::verify(packets, 48000, 2448);
+    verify(&output).unwrap();
+    assert!(verify(&output[..3]).is_err());
+    output[0].skip_samples = 1023;
+    assert!(verify(&output).unwrap_err().contains("破棄"));
+    output[0].skip_samples = 1024;
+    output[2] = audio_packet(1025, 1024);
+    assert!(verify(&output).unwrap_err().contains("開始"));
+    for length in [1023, 1025] {
+        output[2] = audio_packet(1024, length);
+        output[3] = audio_packet(1024 + length, 1424 - length);
+        let error = verify(&output).unwrap_err();
+        assert!(error.contains(&length.to_string()) && error.contains("1024"));
+    }
+    output[2] = audio_packet(1024, 1024);
+    output[3] = audio_packet(2048, 399);
+    assert!(verify(&output).is_err());
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with HEVC, AAC and ALAC encoders"]
+fn fractional_joins_preserve_hevc_and_the_entire_audio_sample_sequence() {
+    // 21 and 13 frames at 30000/1001 fps give 33633.6 and 20820.8 samples.
+    // The third part starts at sample 54455, but ffconcat rounds the combined
+    // video duration to 54454. Passing on that PTS made one AAC packet 1023.
+    let input = tempfile::tempdir().unwrap();
+    let tones = [440, 660, 880];
+    for (i, frames) in [21, 13, 13].into_iter().enumerate() {
+        let duration = f64::from(frames) * 1001. / 30000.;
+        media::run(
+            output_command()
+                .unwrap()
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=s=160x96:r=30000/1001:d={:.6}", duration - 0.001),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=f={}:r=48000:d={duration:.6}", tones[i]),
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "log-level=error:bframes=0:open-gop=0",
+                    "-tag:v",
+                    "hvc1",
+                    "-c:a",
+                    "aac",
+                    "-movie_timescale",
+                    "1000000",
+                ])
+                .arg(input.path().join(format!("{i}.mp4"))),
+        )
+        .unwrap();
+    }
+    let (clips, warnings) = media::discover(input.path()).unwrap();
+    assert!(warnings.is_empty());
+    let requests = (0..3)
+        .map(|i| {
+            let clip = clips.iter().find(|c| c.name == format!("{i}.mp4")).unwrap();
+            serde_json::json!({"id": clip.id, "exclusions": []})
+        })
+        .collect::<Vec<_>>();
+    let mut plan = Plan::for_export(
+        &clips,
+        serde_json::from_value(requests.into()).unwrap(),
+        &[],
+    )
+    .unwrap();
+    let partial = Partial::new(&mut plan, "join".into(), None, &mut |_| {}).unwrap();
+    assert!(partial.continuous(0));
+    assert!(partial.target().is_none());
+    let stage = tempfile::tempdir().unwrap();
+    let result = partial
+        .render(&plan, stage.path(), &Video::Copy, None, |_| {})
+        .unwrap();
+    let streams = media::probe(&result.path).unwrap().streams;
+    assert_eq!(streams[0]["codec_name"], "hevc");
+    assert_eq!(streams[1]["duration_ts"], 75276);
+    let packets = packet_tracks(&result.path, &[Some(0), Some(1)], true, None).unwrap();
+    let mut pos = 0;
+    for (part, source) in partial.inputs.iter().enumerate() {
+        let end = pos + source.packets[0].len();
+        verify_packets(
+            &source.packets[0],
+            &packets[0][pos..end],
+            [0., 21., 34.][part] * 1001. / 30000.,
+        )
+        .unwrap();
+        pos = end;
+    }
+    assert_eq!(pos, packets[0].len());
+    let decoded = media::run(
+        output_command()
+            .unwrap()
+            .arg("-i")
+            .arg(&result.path)
+            .args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"]),
+    )
+    .unwrap();
+    let pcm = decoded.as_chunks::<2>().0;
+    // Correlate with the original phases on both sides of each join.
+    for ((start, end), hz) in [(0, 33634), (33634, 54455), (54455, 75276)]
+        .into_iter()
+        .zip(tones)
+    {
+        let phase = pcm[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                f64::from(i16::from_le_bytes(*s))
+                    * (std::f64::consts::TAU * f64::from(hz) * i as f64 / 48000.).sin()
+            })
+            .sum::<f64>()
+            / (end - start) as f64;
+        assert!(phase > 1200., "{hz} Hz: {phase}");
+    }
+}
+
 fn fixture(path: &Path, color: &str, tone: u32, rate: u32, audio_duration: f64) {
     media::run(
         output_command()
