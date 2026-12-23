@@ -67,6 +67,7 @@ type ProgressUpdate =
   | ({ stage: "concat" | "encode"; detail?: string } & TimedProgress);
 type Operation = {
   id: string;
+  command: string;
   name: string;
   phase: "starting" | "running" | "cancelling" | "finalizing" | "finished";
 };
@@ -92,6 +93,7 @@ function element<K extends keyof HTMLElementTagNameMap>(
 
 const ui = {
   chooseFolder: element("button", "choose-folder"),
+  refreshFolder: element("button", "refresh-folder"),
   settingsUseGpu: element("input", "settings-use-gpu"),
   settingsCompletionSound: element("input", "settings-completion-sound"),
   folderGuide: element("p", "folder-guide"),
@@ -188,6 +190,7 @@ let folder: Folder | null = null;
 let clips = new Map<number, Clip>();
 let order: number[] = [];
 let manuallyOrdered = false;
+let exportedEdits: string | null = null;
 let activeId: number | null = null;
 let activeRange = -1;
 let draggingFiles = false;
@@ -226,6 +229,13 @@ function selectedClips(): Clip[] {
 
 function selectedEdits(): { id: number; exclusions: Exclusion[] }[] {
   return order.map((id) => ({ id, exclusions: rangesFor(id) }));
+}
+
+function hasUnsavedEdits(): boolean {
+  // Unchecking a clip does not discard its exclusions or include them in the export.
+  if (unappliedExclusions.size || [...exclusions.keys()].some((id) => !order.includes(id)))
+    return true;
+  return order.length > 0 && JSON.stringify(selectedEdits()) !== exportedEdits;
 }
 
 function hasUnappliedExclusions(): boolean {
@@ -289,11 +299,12 @@ async function invokeWithProgress<Result>(
 ): Promise<Result> {
   const operation: Operation = {
     id: crypto.getRandomValues(new Uint32Array(2)).join("-"),
+    command,
     name,
     phase: "starting",
   };
   activeOperation = operation;
-  const update = progressHandler();
+  const update = progressHandler(command === "refresh_folder" ? "" : selectedVideosDetail());
   const progress = new Channel<ProgressUpdate>((value) => {
     // The native picker runs before the backend registers a cancellable operation.
     if (value.stage === "select_destination") {
@@ -318,7 +329,7 @@ async function invokeWithProgress<Result>(
     return await invoke<Result>(command, {
       ...args,
       operationId: operation.id,
-      playSound: ui.settingsCompletionSound.checked,
+      ...(command === "refresh_folder" ? {} : { playSound: ui.settingsCompletionSound.checked }),
       progress,
     });
   } finally {
@@ -350,7 +361,10 @@ async function cancelOperation(): Promise<void> {
     gui.setStopAction(cancelOperation);
     ui.progress.hidden = false;
     ui.progressBar.focus({ preventScroll: true });
-    status(`中止を要求できませんでした。\n${String(error)}`, true);
+    if (operation.command === "refresh_folder") {
+      status();
+      refreshError("中止を要求できませんでした", error);
+    } else status(`中止を要求できませんでした。\n${String(error)}`, true);
   }
 }
 
@@ -395,6 +409,7 @@ function renderButtons(): void {
   const unapplied = hasUnappliedExclusions();
   const hasExclusions = order.some((id) => rangesFor(id).length > 0);
   ui.chooseFolder.disabled = busy;
+  ui.refreshFolder.disabled = busy || !folder;
   ui.scan.disabled = busy || order.length === 0;
   ui.scan.textContent = `選択した${scanTarget}から不要な区間を探す`;
   ui.addRange.disabled = busy || !selected;
@@ -1033,7 +1048,9 @@ async function loadPreview(clip: Clip, version: number): Promise<void> {
   previewMessage(proxy ? "再生用のプレビューを準備しています…" : "プレビューを読み込んでいます…");
   try {
     const path = await invoke<string>("preview_path", { id: clip.id, proxy });
-    if (version === previewVersion) ui.player.src = convertFileSrc(path);
+    // A replacement can have the same path as the video cached by the webview.
+    if (version === previewVersion)
+      ui.player.src = `${convertFileSrc(path)}?folder=${folderVersion}`;
   } catch (error) {
     if (version === previewVersion) previewMessage(`プレビューを読み込めません。${String(error)}`);
   }
@@ -1112,32 +1129,77 @@ ui.speed.addEventListener("change", () => {
   ui.player.playbackRate = Number(ui.speed.value);
 });
 
+function showFolder(next: Folder): void {
+  folder = next;
+  folderVersion++;
+  thumbnailObserver.disconnect();
+  thumbnails.clear();
+  thumbnailQueue.clear();
+  clips = new Map(next.clips.map((clip) => [clip.id, clip]));
+  order = [];
+  manuallyOrdered = false;
+  exportedEdits = null;
+  exclusions.clear();
+  unappliedExclusions.clear();
+  clearAppliedDuration();
+  ui.folderPath.textContent = next.root;
+  ui.folderGuide.hidden = true;
+  ui.folderInfo.hidden = false;
+  ui.folderPath.scrollTop = 0;
+  renderLibrary();
+  ui.clips.scrollTop = 0;
+  renderOrder();
+  selectClip(next.clips[0]?.id ?? null, true);
+  status(next.warnings.join("\n"), next.warnings.length > 0);
+}
+
 ui.chooseFolder.addEventListener("click", () => {
   void run("動画一覧を読み込んでいます…", async () => {
     const next = await invoke<Folder | null>("open_folder");
-    if (!next) {
-      status();
+    if (next) showFolder(next);
+    else status();
+  });
+});
+
+function refreshError(title: string, error: unknown): void {
+  const notice = gui.notify({ title, message: String(error) });
+  notice.addEventListener("close", () => {
+    if (!busy) ui.refreshFolder.focus({ preventScroll: true });
+    refreshUpdater();
+  });
+}
+
+async function refreshFolder(): Promise<void> {
+  await run("", async () => {
+    status();
+    showProgress("動画一覧を更新中");
+    let next: Folder;
+    try {
+      next = await invokeWithProgress<Folder>("refresh_folder", "動画一覧の更新", {});
+    } catch (error) {
+      if (error === "operation_cancelled") throw error;
+      refreshError("動画一覧を更新できませんでした", error);
       return;
+    } finally {
+      ui.progress.hidden = true;
     }
-    folder = next;
-    folderVersion++;
-    thumbnailObserver.disconnect();
-    thumbnails.clear();
-    thumbnailQueue.clear();
-    clips = new Map(next.clips.map((clip) => [clip.id, clip]));
-    order = [];
-    manuallyOrdered = false;
-    exclusions.clear();
-    unappliedExclusions.clear();
-    clearAppliedDuration();
-    ui.folderPath.textContent = next.root;
-    ui.folderGuide.hidden = true;
-    ui.folderInfo.hidden = false;
-    ui.folderPath.scrollTop = 0;
-    renderLibrary();
-    renderOrder();
-    selectClip(next.clips[0]?.id ?? null, true);
-    status(next.warnings.join("\n"), next.warnings.length > 0);
+    showFolder(next);
+  });
+  if (!document.querySelector("dialog[open]")) ui.refreshFolder.focus({ preventScroll: true });
+}
+
+ui.refreshFolder.addEventListener("click", (event) => {
+  if (!folder || busy || event.detail > 1 || document.querySelector("dialog[open]")) return;
+  if (!hasUnsavedEdits()) {
+    void refreshFolder();
+    return;
+  }
+  ui.refreshFolder.focus({ preventScroll: true });
+  gui.confirm({
+    title: "動画一覧を更新しますか？",
+    message: "保存されていない編集内容は失われます。現在のフォルダを再検索します。",
+    confirmLabel: "更新する",
+    onConfirm: () => void refreshFolder(),
   });
 });
 
@@ -1375,9 +1437,8 @@ async function approveReencode(plan: Reencode, previousMode?: ExportMode): Promi
   return approved;
 }
 
-function progressHandler(): (update: ProgressUpdate) => void {
+function progressHandler(selection: string): (update: ProgressUpdate) => void {
   let encoding = "エンコード中";
-  const selection = selectedVideosDetail();
   return (update) => {
     switch (update.stage) {
       case "scan": {
@@ -1579,6 +1640,8 @@ async function showExportResult(result: SavedExport): Promise<void> {
   ui.keepSources.focus();
   await closed;
   listeners.abort();
+  // Only the sources still in the library can be edited after post-export cleanup.
+  exportedEdits = JSON.stringify(selectedEdits());
   await invoke("dismiss_export_result");
 }
 

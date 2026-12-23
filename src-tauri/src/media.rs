@@ -449,8 +449,13 @@ pub(crate) fn ffprobe() -> Result<Command, String> {
 }
 
 pub(crate) fn check_tools() -> Result<(), String> {
+    check_tools_with_operation(None)
+}
+
+pub(crate) fn check_tools_with_operation(operation: Option<&Operation>) -> Result<(), String> {
+    check_cancelled(operation)?;
     for mut command in [ffprobe()?, ffmpeg()?] {
-        run_tool_check(command.arg("-version"), None)?;
+        run_tool_check(command.arg("-version"), operation)?;
     }
     Ok(())
 }
@@ -637,6 +642,7 @@ fn wait_for_child(
     child.wait()
 }
 
+#[cfg(test)]
 pub(crate) fn probe(path: &Path) -> Result<Probe, String> {
     probe_with_operation(path, None)
 }
@@ -808,6 +814,15 @@ fn capture_date(probe: &Probe, video: &Value) -> Option<Capture> {
 }
 
 fn clip(root: &Path, path: PathBuf, id: usize) -> Result<(Clip, Option<NaiveDateTime>), String> {
+    clip_with_operation(root, path, id, None)
+}
+
+fn clip_with_operation(
+    root: &Path,
+    path: PathBuf,
+    id: usize,
+    operation: Option<&Operation>,
+) -> Result<(Clip, Option<NaiveDateTime>), String> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -824,7 +839,7 @@ fn clip(root: &Path, path: PathBuf, id: usize) -> Result<(Clip, Option<NaiveDate
     let relative_path = relative.to_owned();
     let identity = FileIdentity::read(&path).map_err(|error| error.to_string())?;
     let folder_identity = directory_identity(path.parent().ok_or("フォルダがありません。")?)?;
-    let probe = probe(&path)?;
+    let probe = probe_with_operation(&path, operation)?;
     let video_position =
         best_stream(&probe.streams, "video").ok_or("映像トラックがありません。")?;
     let audio_position = best_stream(&probe.streams, "audio");
@@ -982,14 +997,23 @@ pub(crate) fn dropped_clips(
     DroppedClips { clips, failures }
 }
 
+#[cfg(test)]
 pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> {
+    discover_folder(root, None)
+}
+
+pub(crate) fn discover_folder(
+    root: &Path,
+    refresh: Option<&Operation>,
+) -> Result<(Vec<Clip>, Vec<String>), String> {
     let mut folders = vec![root.to_path_buf()];
     let mut warnings = Vec::new();
     let mut clips = Vec::new();
     while let Some(folder) = folders.pop() {
+        check_cancelled(refresh)?;
         let entries = match fs::read_dir(&folder) {
             Ok(entries) => entries,
-            Err(error) if folder == root => return Err(error.to_string()),
+            Err(error) if folder == root || refresh.is_some() => return Err(error.to_string()),
             Err(error) => {
                 warnings.push(format!(
                     "{}: {error}",
@@ -999,8 +1023,10 @@ pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> 
             }
         };
         for entry in entries {
+            check_cancelled(refresh)?;
             let entry = match entry {
                 Ok(entry) => entry,
+                Err(error) if refresh.is_some() => return Err(error.to_string()),
                 Err(error) => {
                     warnings.push(error.to_string());
                     continue;
@@ -1014,15 +1040,25 @@ pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> 
                 if kind.is_dir() && !name.starts_with(STAGING_PREFIX) {
                     folders.push(path.clone());
                 } else if kind.is_file() && video_candidate(&path) {
-                    clips.push(clip(root, path.clone(), clips.len())?);
+                    clips.push(clip_with_operation(
+                        root,
+                        path.clone(),
+                        clips.len(),
+                        refresh,
+                    )?);
                 }
                 Ok(())
             })();
             if let Err(error) = result {
+                check_cancelled(refresh)?;
                 let path = path.strip_prefix(root).unwrap_or(&path);
                 warnings.push(format!("{}: {error}", path.display()));
             }
         }
+    }
+    // Failed reads must not turn a refresh into an apparently empty library.
+    if refresh.is_some() && clips.is_empty() && !warnings.is_empty() {
+        return Err(warnings.join("\n"));
     }
     clips.sort_by(|(left, left_time), (right, right_time)| {
         (left_time.is_none(), left_time, &left.relative_path).cmp(&(
@@ -1410,7 +1446,7 @@ mod tests {
         );
     }
 
-    fn make_drop_video(path: &Path) {
+    fn make_test_video(path: &Path, size: &str) {
         run(ffmpeg()
             .unwrap()
             .args([
@@ -1419,12 +1455,113 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=size=160x90:duration=1",
+                &format!("color=size={size}:duration=1"),
                 "-c:v",
                 "libx264",
             ])
             .arg(path))
         .unwrap();
+    }
+
+    #[test]
+    fn refresh_can_be_cancelled_while_a_preview_holds_the_library() {
+        let state = std::sync::Mutex::new(crate::AppState::default());
+        let preview = state.lock().unwrap();
+        let operation = Operation::default();
+        thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let pending = &operation;
+            let library = &state;
+            scope.spawn(move || {
+                send.send(crate::refresh_library(library, pending).err())
+                    .unwrap();
+            });
+            assert_eq!(operation.cancel(), CancelStatus::Cancelling);
+            let result = receive.recv_timeout(Duration::from_secs(3));
+            drop(preview);
+            assert_eq!(result.unwrap().as_deref(), Some(CANCELLED));
+        });
+    }
+
+    #[test]
+    fn refresh_folder_requires_a_selected_directory_and_preserves_state_on_failure() {
+        let mut state = crate::AppState::default();
+        assert!(state.refresh_folder(&Operation::default()).is_err());
+        let source = crate::Source::new(None, vec![], vec!["original".into()]).unwrap();
+        let cache = source.cache.path().to_owned();
+        state.source = Some(source);
+        assert!(state.refresh_folder(&Operation::default()).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        state.source.as_mut().unwrap().root = Some(dir.path().canonicalize().unwrap());
+        let operation = Operation::default();
+        operation.cancel();
+        assert!(matches!(state.refresh_folder(&operation), Err(error) if error == CANCELLED));
+        dir.close().unwrap();
+        assert!(state.refresh_folder(&Operation::default()).is_err());
+        let source = state.source.unwrap();
+        assert_eq!(source.warnings, ["original"]);
+        assert_eq!(source.cache.path(), cache);
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn refresh_folder_reprobes_changes_and_replaces_the_cache_only_on_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("library");
+        fs::create_dir(&root).unwrap();
+        let changed = root.join("a.mp4");
+        let removed = root.join("b.mp4");
+        make_test_video(&changed, "160x90");
+        fs::copy(&changed, &removed).unwrap();
+        let mut state = crate::AppState::default();
+        let initial = state.load_folder(root.clone(), None).unwrap();
+        assert_eq!(initial.clips.len(), 2);
+        assert_eq!(initial.clips[0].width, 160);
+        let source = state.source.as_mut().unwrap();
+        let cache = source.cache.path().to_owned();
+        source.thumbnails.insert((0, 0), cache.join("old.jpg"));
+        source.previews.insert(0, cache.join("old.mp4"));
+
+        let nested = root.join("camera");
+        fs::create_dir(&nested).unwrap();
+        let added = nested.join("output.mp4");
+        fs::rename(removed, &added).unwrap();
+        let original = fs::read(&added).unwrap();
+        let outside = base.join("outside.mp4");
+        fs::rename(&changed, &outside).unwrap();
+        state.add_dropped(vec![outside.clone()], |_| true).unwrap();
+        make_test_video(&changed, "320x180");
+        let replacement = fs::read(&changed).unwrap();
+
+        let operation = Operation::default();
+        let updated = state.refresh_folder(&operation).unwrap();
+        assert_eq!(operation.cancel(), CancelStatus::Finished);
+        assert!(updated.warnings.is_empty());
+        assert_eq!(updated.root, root);
+        assert_eq!(updated.clips.len(), 2);
+        assert_eq!(updated.clips[0].relative_path, "a.mp4");
+        assert_eq!(updated.clips[0].width, 320);
+        assert_eq!(updated.clips[1].relative_path, "camera/output.mp4");
+        let source = state.source.as_ref().unwrap();
+        assert_eq!(source.next_id, 2);
+        assert_ne!(source.cache.path(), cache);
+        assert!(source.thumbnails.is_empty() && source.previews.is_empty());
+        assert_eq!(fs::read(&changed).unwrap(), replacement);
+        assert_eq!(fs::read(&added).unwrap(), original);
+        assert_eq!(fs::read(outside).unwrap(), original);
+
+        fs::remove_file(changed).unwrap();
+        fs::remove_file(added).unwrap();
+        let broken = root.join("broken.mp4");
+        fs::write(&broken, b"not a video").unwrap();
+        assert!(state.refresh_folder(&Operation::default()).is_err());
+        assert_eq!(state.source.as_ref().unwrap().clips.len(), 2);
+        fs::remove_file(broken).unwrap();
+        let empty = state.refresh_folder(&Operation::default()).unwrap();
+        assert!(empty.clips.is_empty() && empty.warnings.is_empty());
+        assert_eq!(state.source.unwrap().root, Some(root));
     }
 
     #[test]
@@ -1436,7 +1573,7 @@ mod tests {
         fs::create_dir(&other).unwrap();
         let first = base.join("clip.mp4");
         let second = other.join("clip.mp4");
-        make_drop_video(&first);
+        make_test_video(&first, "160x90");
         fs::copy(&first, &second).unwrap();
         let mut state = crate::AppState::default();
         let rejected = state.add_dropped(vec![other.clone()], |_| true).unwrap();
@@ -1508,7 +1645,7 @@ mod tests {
             fs::create_dir_all(directory).unwrap();
         }
         let original = root.join("clip.MP4");
-        make_drop_video(&original);
+        make_test_video(&original, "160x90");
         let a = first.join("clip.MP4");
         let b = second.join("clip.MP4");
         let unsupported = first.join("clip.txt");
