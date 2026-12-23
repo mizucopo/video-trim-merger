@@ -1,7 +1,7 @@
 //! ALAC parts are individually trimmed to whole samples, while their video
 //! boundaries can be fractional samples. Check both clocks before replacing
 //! concat's timestamps, then account for every sample in the final AAC track.
-use super::{Clip, Packet, Part, TICK, Track, number};
+use super::{Clip, Packet, Part, TICK, Track};
 
 fn samples(seconds: f64, rate: u32) -> i64 {
     (seconds * f64::from(rate)).round() as i64
@@ -18,11 +18,14 @@ pub(super) fn trim_duration(part: &Part, clip: &Clip, track: usize) -> f64 {
             .iter()
             .filter(|s| s["codec_type"] == "audio")
             .nth(track)
-            .and_then(|s| number(s, "sample_rate"))
-            .filter(|&rate| rate > 0.)
+            .and_then(|s| s["sample_rate"].as_str()?.parse::<u32>().ok())
+            .filter(|&rate| rate > 0)
     {
-        let seconds = (part.duration * 1_000_000.).round() / 1_000_000.;
-        return (seconds * rate).round() / rate;
+        // atrim takes integer microseconds. Convert directly so a half
+        // sample (1.14 s at 11025 Hz) cannot round down in binary float.
+        let micros = (part.duration * 1_000_000.).round() as u64;
+        let frames = (u128::from(micros) * u128::from(rate) + 500_000) / 1_000_000;
+        return frames as f64 / f64::from(rate);
     }
     part.duration
 }

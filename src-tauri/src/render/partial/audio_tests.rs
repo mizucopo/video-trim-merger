@@ -180,52 +180,58 @@ fn fractional_joins_preserve_hevc_and_the_entire_audio_sample_sequence() {
 #[test]
 #[ignore = "requires local FFmpeg with H.264, AAC and ALAC encoders"]
 fn rounds_the_audio_trim_on_the_input_clock_before_resampling() {
-    let input = tempfile::tempdir().unwrap();
-    for (name, rate, frames) in [("first", 48000, 100), ("second", 8000, 31)] {
-        let duration = f64::from(frames) / 30.;
-        media::run(
-            output_command()
-                .unwrap()
-                .args([
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("color=s=160x96:r=30:d={:.6}", duration - 0.001),
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("sine=r={rate}:d={duration:.6}"),
-                    "-c:v",
-                    "libx264",
-                    "-bf",
-                    "0",
-                    "-c:a",
-                    "aac",
-                    "-movie_timescale",
-                    "1000000",
-                ])
-                .arg(input.path().join(format!("{name}.mp4"))),
-        )
+    // 31 frames at 30 fps give 8267 input samples. At 50 fps the trim
+    // lands on 12568.5 samples and must round up before resampling.
+    for (fps, frames, source_rate, expected) in [(30, 31, 8000, 49602), (50, 57, 11025, 54723)] {
+        let input = tempfile::tempdir().unwrap();
+        for (name, rate, count) in [("first", 48000, 100), ("second", source_rate, frames)] {
+            let duration = f64::from(count) / f64::from(fps);
+            media::run(
+                output_command()
+                    .unwrap()
+                    .args([
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("color=s=160x96:r={fps}:d={:.6}", duration - 0.001),
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("sine=r={rate}:d={duration:.6}"),
+                        "-c:v",
+                        "libx264",
+                        "-bf",
+                        "0",
+                        "-c:a",
+                        "aac",
+                        "-movie_timescale",
+                        "1000000",
+                    ])
+                    .arg(input.path().join(format!("{name}.mp4"))),
+            )
+            .unwrap();
+        }
+        let (clips, warnings) = media::discover(input.path()).unwrap();
+        let id = |name| clips.iter().find(|clip| clip.name == name).unwrap().id;
+        let requests = serde_json::from_value(serde_json::json!([
+            {"id":id("first.mp4"),"exclusions":[]},
+            {"id":id("second.mp4"),"exclusions":[]}
+        ]))
         .unwrap();
+        let mut plan = Plan::for_export(&clips, requests, &warnings).unwrap();
+        let partial = Partial::new(&mut plan, "join".into(), None, &mut |_| {}).unwrap();
+        assert!(partial.continuous(0));
+        let stage = tempfile::tempdir().unwrap();
+        let result = partial
+            .render(&plan, stage.path(), &Video::Copy, None, |_| {})
+            .unwrap();
+        let probe = media::probe(&result.path).unwrap();
+        assert_eq!(probe.streams[1]["sample_rate"], "48000");
+        assert_eq!(
+            probe.streams[1]["duration_ts"],
+            100 * 48_000 / fps + expected
+        );
     }
-    let (clips, warnings) = media::discover(input.path()).unwrap();
-    let id = |name| clips.iter().find(|clip| clip.name == name).unwrap().id;
-    let requests = serde_json::from_value(serde_json::json!([
-        {"id":id("first.mp4"),"exclusions":[]},
-        {"id":id("second.mp4"),"exclusions":[]}
-    ]))
-    .unwrap();
-    let mut plan = Plan::for_export(&clips, requests, &warnings).unwrap();
-    let partial = Partial::new(&mut plan, "join".into(), None, &mut |_| {}).unwrap();
-    assert!(partial.continuous(0));
-    let stage = tempfile::tempdir().unwrap();
-    let result = partial
-        .render(&plan, stage.path(), &Video::Copy, None, |_| {})
-        .unwrap();
-    let probe = media::probe(&result.path).unwrap();
-    // 31 frames at 30 fps round to 8267 input samples, or 49602 at 48 kHz.
-    assert_eq!(probe.streams[1]["sample_rate"], "48000");
-    assert_eq!(probe.streams[1]["duration_ts"], 160000 + 8267 * 6);
 }
 
 fn fixture(path: &Path, color: &str, tone: u32, rate: u32, audio_duration: f64) {
