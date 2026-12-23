@@ -58,17 +58,22 @@ export function startUpdater(isBusy: () => boolean, options: UpdaterOptions = {}
 
     if (!update) {
       if (!requested || !gui) return;
-      notice = gui.notify(
-        update === null
-          ? {
-              title: t("最新版を使用しています"),
-              message: t("現在のバージョン：{version}").replace("{version}", "v" + gui.version),
-            }
-          : {
-              title: t("バージョンを確認できませんでした"),
-              message: t("時間をおいて、もう一度お試しください。"),
-            },
-      );
+      refreshDialog = () => {
+        if (isBusy()) return;
+        refreshDialog = undefined;
+        notice = gui.notify(
+          update === null
+            ? {
+                title: t("最新版を使用しています"),
+                message: t("現在のバージョン：{version}").replace("{version}", "v" + gui.version),
+              }
+            : {
+                title: t("バージョンを確認できませんでした"),
+                message: t("時間をおいて、もう一度お試しください。"),
+              },
+        );
+      };
+      refreshDialog();
       return;
     }
     const { rid, version, currentVersion } = update;

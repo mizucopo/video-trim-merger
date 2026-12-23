@@ -76,7 +76,12 @@ mockIPC((command) => {
       return null;
   }
 });
-startUpdater(() => false, { gui });
+const refreshUpdater = startUpdater(
+  () => !stop.hidden || !!document.querySelector(".gui-confirm[open], .gui-notice[open]"),
+  { gui },
+);
+// Dialog close events do not bubble.
+document.addEventListener("close", refreshUpdater, true);
 
 const about = settings.querySelector<HTMLButtonElement>("#about")!;
 about.addEventListener("click", () => {
@@ -119,6 +124,7 @@ function startConversion() {
   start.hidden = true;
   stop.hidden = false;
   stop.focus();
+  refreshUpdater();
 
   const timer = setInterval(() => {
     progress.value++;
@@ -133,6 +139,7 @@ function startConversion() {
     stop.hidden = true;
     start.hidden = false;
     if (!gui.settingsDialog?.open) start.focus();
+    refreshUpdater();
   }
   gui.setStopAction(() => finish("変換を中止しました"));
 }

@@ -95,6 +95,46 @@ describe("ZIP updater", () => {
       expect(ipc).toHaveBeenCalledTimes(3);
     });
 
+    it.each([
+      { result: null, title: "最新版を使用しています", dismiss: "OK" },
+      { result: new Error("timeout"), title: "バージョンを確認できませんでした", dismiss: "OK" },
+      { result: offer, title: "新しいバージョンがあります", dismiss: "あとで" },
+    ])("shows $title once after work finishes", async ({ result, title, dismiss }) => {
+      let busy = false;
+      ipc.mockRejectedValueOnce(new Error("offline"));
+      const refresh = await start(() => busy, { gui });
+      expect(document.querySelector("dialog")).toBeNull();
+
+      let respond!: () => void;
+      ipc.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            respond = () => (result instanceof Error ? reject(result) : resolve(result));
+          }),
+      );
+      click();
+      busy = true;
+      refresh();
+      respond();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(document.querySelector("dialog")).toBeNull();
+      click();
+      refresh();
+      expect(document.querySelector("dialog")).toBeNull();
+      expect(ipc).toHaveBeenCalledTimes(2);
+
+      busy = false;
+      refresh();
+      refresh();
+      click();
+      expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+      expect(document.querySelector("dialog h2")?.textContent).toBe(title);
+      getButton(dismiss).click();
+      refresh();
+      expect(document.querySelector("dialog")).toBeNull();
+      expect(ipc).toHaveBeenCalledTimes(2);
+    });
+
     it("can download a skipped version without clearing the startup preference", async () => {
       const key = "tauri-updater.skipped-version";
       localStorage.setItem(key, "1.2.1");

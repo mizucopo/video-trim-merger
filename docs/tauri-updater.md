@@ -8,7 +8,7 @@
 - 更新がある場合は、スキップした版も含めて起動時と同じ更新画面を開きます。「ダウンロード」を選ぶまで ZIP は取得しません。
 - 通信や版の確認に失敗した場合は「バージョンを確認できませんでした」と通知します。時間をおいてもう一度お試しください。
 
-通知は「OK」か Esc で閉じます。背後の設定は開いたままです。
+作業中や別の確認画面が開いている間に届いた結果は、作業や確認が終わってから一度だけ表示します。通知は「OK」か Esc で閉じます。背後の設定は開いたままです。
 
 ## 更新画面の操作
 
@@ -41,7 +41,7 @@ macOS ARM64 の Homebrew Cask も同じ製品 ZIP を使います。Cask で導�
 
 1. `src-tauri/Cargo.toml` に `tauri-plugin-dialog = "2"` を追加し、Tauri のビルダーに `.plugin(tauri_plugin_dialog::init())` を一度だけ登録します。既存の登録があればそのまま使います。保存ダイアログは Rust から開くため、WebView にファイル書き込み権限を付ける必要はありません。
 2. `src-tauri/src/lib.rs` で `mod update_commands;` と `mod update_policy;` を宣言します。`src-tauri/src/update_commands.rs` の `update_commands::check_update`、`update_commands::skip_update`、`update_commands::download_update` を全 OS で既存の `tauri::generate_handler!` に登録します。
-3. ラベルが `main` の画面で、既存の `mountGui` の戻り値を `src/lib/updater.ts` の `startUpdater` に渡します。従来の `startUpdater(isBusy)` は起動時の確認だけを行うので、呼び出しを下記の形に変更します。登録は一度だけです。作業中は `isBusy()` が真を返すようにし、作業状態が変わるたびに戻り値の関数を呼んで表示を更新します。キャンセルに使う `core:resources:allow-close` は既定の `core:default` に含まれます。
+3. ラベルが `main` の画面で、既存の `mountGui` の戻り値を `src/lib/updater.ts` の `startUpdater` に渡します。従来の `startUpdater(isBusy)` は起動時の確認だけを行うので、呼び出しを下記の形に変更します。登録は一度だけです。キャンセルに使う `core:resources:allow-close` は既定の `core:default` に含まれます。
 4. 多言語アプリでは次のように表示言語と翻訳関数を渡します。言語変更時にも `refreshUpdater()` を呼びます。配色は `#app-update-dialog` の `--update-primary`、`--update-line`、`--update-surface` などで調整できます。
 
 ```ts
@@ -52,6 +52,8 @@ import { startUpdater } from "./lib/updater.js";
 const gui = mountGui({ main, header, settings, version: await getVersion(), translate: t });
 const refreshUpdater = startUpdater(isBusy, { gui, getLocale, translate: t });
 ```
+
+作業中や別の確認画面が開いている間は `isBusy()` が `true` を返すようにします。作業の開始・終了時と確認画面の `close` イベントで `refreshUpdater()` を呼びます。`isBusy()` が `false` に戻った時点で、保留していた通知または更新画面を再通信せずに表示します。手動確認を始めた設定画面は開いたまま結果を表示できるようにします。
 
 生成時の見本は `getVersion()` で現在の版を取得します。WebView から版を取得できない場合も、起動時の更新確認は行います。
 
