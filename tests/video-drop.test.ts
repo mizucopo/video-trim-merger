@@ -3,12 +3,13 @@ import { readFileSync } from "node:fs";
 import { emit, TauriEvent } from "@tauri-apps/api/event";
 import { clearMocks, mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Clip } from "../src/lib/edits";
 import { mockDialogs } from "./dialogs";
 
 const page = readFileSync("index.html", "utf8");
 const position = { x: 200, y: 320 };
 const paths = ["/a/clip.mp4", "/b/clip.mp4"];
-const clip = (id: number, relativePath: string) => ({
+const clip = (id: number, relativePath: string): Clip => ({
   id,
   relativePath,
   name: "clip.mp4",
@@ -260,6 +261,95 @@ it("reports only failed files and preserves additions and existing edits after E
   expect(find(".order-card:last-child").dataset.clip).toBe("6");
 });
 
+function hover(part: Element): void {
+  part.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, movementX: 3 }));
+}
+
+it("shows only the full filename over every part of a card and keeps library titles", async () => {
+  const name = "春の旅行  風景と街並み " + "abcdefghij".repeat(8) + ".mp4";
+  const video = { ...clip(7, "撮影分/" + name), name, capturedAt: "2026-12-21T13:45:00Z" };
+  add.mockReturnValueOnce({ clips: [video, ...additions], failures: [] });
+  await emit(TauriEvent.DRAG_DROP, { paths, position });
+  await vi.waitFor(() => expect(find<HTMLInputElement>(".clip-row input").disabled).toBe(false));
+  for (const check of document.querySelectorAll<HTMLInputElement>("#clips input")) check.click();
+  expect(find(".clip-target").title).toBe(video.relativePath);
+  expect(find(".clip-target small").title).toBe(video.capturedAt);
+  expect(document.querySelector("#order [title]")).toBeNull();
+
+  const first = find(".order-card");
+  const tip = find(".order-tip[role=tooltip]");
+  expect(tip.hidden).toBe(true);
+  for (const part of [first, ...first.querySelectorAll("*")]) {
+    hover(part);
+    expect(tip.hidden).toBe(false);
+    expect(tip.textContent).toBe(name);
+    expect(first.getAttribute("aria-describedby")).toBe(tip.id);
+    first.dispatchEvent(new PointerEvent("pointerleave"));
+    expect(tip.hidden).toBe(true);
+    expect(first.hasAttribute("aria-describedby")).toBe(false);
+  }
+  hover(first);
+  find("#order").dispatchEvent(new Event("scroll"));
+  expect(tip.hidden).toBe(true);
+  const last = find(".order-card:last-child");
+  last.dispatchEvent(new PointerEvent("pointermove"));
+  expect(tip.hidden).toBe(true);
+  hover(last);
+  expect(tip.textContent).toBe("clip.mp4");
+  find(".clip-row input").click();
+  expect(tip.hidden).toBe(true);
+});
+
+it("keeps the focused filename inside the viewport and follows keyboard reordering", async () => {
+  await openFolder();
+  for (const check of document.querySelectorAll<HTMLInputElement>("#clips input")) check.click();
+  const tip = find(".order-tip");
+  const card = find(".order-card");
+  vi.spyOn(tip, "offsetWidth", "get").mockReturnValue(280);
+  vi.spyOn(tip, "offsetHeight", "get").mockReturnValue(80);
+  vi.spyOn(card, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(innerWidth - 90, innerHeight - 60, 180, 60),
+  );
+  card.focus();
+  expect(tip.hidden).toBe(false);
+  expect(parseFloat(tip.style.left) + 280).toBeLessThan(innerWidth);
+  expect(parseFloat(tip.style.top) + 80).toBeLessThan(innerHeight - 60);
+  vi.spyOn(find("#order"), "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, innerHeight - 60, innerWidth, 60),
+  );
+  find("#order").dispatchEvent(new Event("scroll"));
+  find(".order-card:last-child").dispatchEvent(new PointerEvent("pointermove"));
+  expect(card.getAttribute("aria-describedby")).toBe(tip.id);
+  card.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", altKey: true }));
+  const moved = find(".order-card:last-child");
+  expect(moved.dataset.clip).toBe("0");
+  expect(document.activeElement).toBe(moved);
+  expect(moved.getAttribute("aria-describedby")).toBe(tip.id);
+  expect(parseFloat(tip.style.left)).toBeGreaterThan(0);
+  expect(parseFloat(tip.style.top)).toBeGreaterThan(0);
+  moved.blur();
+  expect(tip.hidden).toBe(true);
+});
+
+it("repositions the focused filename when selecting a clip collapses the range editor", async () => {
+  await openFolder();
+  for (const check of document.querySelectorAll<HTMLInputElement>("#clips input")) check.click();
+  find("#add-range").click();
+  const controls = find("#range-controls");
+  expect(controls.hidden).toBe(false);
+  const card = find(".order-card:last-child");
+  vi.spyOn(card, "getBoundingClientRect").mockImplementation(
+    () => new DOMRect(250, controls.hidden ? 420 : 510, 180, 60),
+  );
+  card.focus();
+  const tip = find(".order-tip");
+  const top = parseFloat(tip.style.top);
+  card.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  expect(controls.hidden).toBe(true);
+  expect(tip.hidden).toBe(false);
+  expect(parseFloat(tip.style.top)).toBe(top - 90);
+});
+
 it("keeps card drag reordering separate from file drops and handles pointer cancellation", async () => {
   await openFolder();
   for (const check of document.querySelectorAll<HTMLInputElement>("#clips input")) check.click();
@@ -267,9 +357,21 @@ it("keeps card drag reordering separate from file drops and handles pointer canc
   first.setPointerCapture = vi.fn();
   hit.mockReturnValue(find(".order-card:last-child strong"));
   const pointer = (type: string, clientX: number) =>
-    first.dispatchEvent(new PointerEvent(type, { isPrimary: true, pointerId: 2, clientX }));
+    first.dispatchEvent(
+      new PointerEvent(type, {
+        isPrimary: true,
+        pointerId: 2,
+        clientX,
+        buttons: type === "pointermove" ? 1 : 0,
+      }),
+    );
+  const tip = find(".order-tip");
+  hover(first);
+  expect(tip.hidden).toBe(false);
   pointer("pointerdown", 10);
+  expect(tip.hidden).toBe(true);
   pointer("pointermove", 200);
+  expect(tip.hidden).toBe(true);
   expect(find(".drop-target").dataset.clip).toBe("1");
   expect(find("#drop-hint").hidden).toBe(true);
   pointer("pointercancel", 200);
@@ -278,6 +380,7 @@ it("keeps card drag reordering separate from file drops and handles pointer canc
   pointer("pointerdown", 10);
   pointer("pointermove", 200);
   pointer("pointerup", 200);
+  expect(tip.hidden).toBe(true);
   expect(find(".order-card").dataset.clip).toBe("1");
   expect(find(".order-card:last-child").dataset.clip).toBe("0");
   expect(add).not.toHaveBeenCalled();

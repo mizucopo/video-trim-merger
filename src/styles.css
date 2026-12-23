@@ -217,6 +217,26 @@ input[type="range"] {
   background: var(--selected);
   box-shadow: inset 3px 0 var(--gui-primary);
 }
+/* WKWebView can keep the inactive window's gray checkmark after a scan. */
+@media not (forced-colors: active) {
+  .clip-row input[type="checkbox"]:enabled:checked {
+    appearance: none;
+    display: grid;
+    place-content: center;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: var(--gui-primary);
+  }
+  .clip-row input[type="checkbox"]:enabled:checked::before {
+    content: "";
+    width: 6px;
+    height: 11px;
+    border: solid var(--gui-on-color);
+    border-width: 0 2px 2px 0;
+    transform: translateY(-1px) rotate(36deg);
+  }
+}
 .clip-target {
   flex: 1;
   min-width: 0;
@@ -590,6 +610,14 @@ video {
   color: var(--gui-muted);
   position: absolute;
   left: calc(100% + 3px);
+  pointer-events: none;
+}
+.gui-tip.order-tip:not([hidden]) {
+  display: block;
+  position: fixed;
+  z-index: 4;
+  max-width: min(32rem, calc(100vw - 2 * var(--gui-gap)));
+  white-space: pre-wrap;
 }
 .order-card[aria-current="true"] {
   border-color: var(--gui-primary);

@@ -1044,6 +1044,41 @@ describe("operation progress and cancellation", () => {
   };
   const emptyScan = { clips: [{ id: 0, ranges: [] }] };
 
+  it("locks every checkbox during scans and restores the primary color only on selected rows", async () => {
+    const style = document.createElement("style");
+    style.textContent = ["src/lib/tauri-gui.css", "src/styles.css"]
+      .map((path) => readFileSync(path, "utf8"))
+      .join("\n");
+    document.body.append(style);
+    const checks = [...document.querySelectorAll<HTMLInputElement>("#clips input")];
+    const selection = () => checks.map((check) => check.checked);
+    const colors = () => checks.map((check) => getComputedStyle(check).backgroundColor);
+    const primary = getComputedStyle(find("#scan-caps")).backgroundColor;
+    const unchecked = getComputedStyle(find("#clips input:not(:checked)")).backgroundColor;
+    expect(unchecked).not.toBe(primary);
+    for (const error of [null, "operation_cancelled", "スキャン失敗", null]) {
+      const scan = suspend("scan_caps");
+      click("#scan-caps");
+      expect(checks.every((check) => check.disabled)).toBe(true);
+      expect(colors()).not.toContain(primary);
+      for (const check of checks) check.click();
+      expect(selection()).toEqual([true, true, false]);
+      if (error) scan.fail(error);
+      else scan.finish(emptyScan);
+      await vi.waitFor(() => expect(find<HTMLButtonElement>("#scan-caps").disabled).toBe(false));
+      expect(checks.every((check) => check.isConnected && !check.disabled)).toBe(true);
+      expect(selection()).toEqual([true, true, false]);
+      expect(colors()).toEqual([primary, primary, unchecked]);
+    }
+    click(".clip-row:first-child input");
+    click(".clip-row:last-child input");
+    expect(selection()).toEqual([false, true, true]);
+    expect(colors()).toEqual([unchecked, primary, primary]);
+    expect(
+      [...document.querySelectorAll<HTMLElement>(".order-card")].map((card) => card.dataset.clip),
+    ).toEqual(["1", "2"]);
+  });
+
   it("cancels a refresh by operation ID without replacing the edited list", async () => {
     click("#add-range");
     const player = find<HTMLVideoElement>("#player");
