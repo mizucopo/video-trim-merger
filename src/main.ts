@@ -2,6 +2,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { createPreviewVolume, mountGui } from "./lib/tauri-gui.js";
+import { createOrderTooltip } from "./lib/order-tooltip";
 import { startUpdater } from "./lib/updater.js";
 import {
   addRange,
@@ -161,6 +162,7 @@ const ui = {
 };
 
 const volume = createPreviewVolume(ui.player);
+const orderTip = createOrderTooltip(element("span", "order-tip"));
 element("div", "transport").append(volume.element);
 const settings = element("section", "settings");
 const appVersion = await getVersion().catch(() => null);
@@ -182,6 +184,7 @@ window.addEventListener(
     if (event.persisted) return;
     gui.dispose();
     volume.dispose();
+    orderTip.hide();
   },
   { once: true },
 );
@@ -516,9 +519,9 @@ function clipDetails(clip: Clip, full: boolean): HTMLElement {
   title.textContent = clip.name;
   const dates = document.createElement("small");
   dates.textContent = `${clip.captureDay ?? "撮影日不明"}　${formatTime(clip.duration)}`;
-  if (clip.capturedAt) dates.title = clip.capturedAt;
   info.append(title, dates);
   if (full) {
+    if (clip.capturedAt) dates.title = clip.capturedAt;
     const details = document.createElement("small");
     details.textContent = `${clip.width} × ${clip.height}`;
     info.append(details);
@@ -699,7 +702,10 @@ function bindOrderPointer(card: HTMLElement, id: number): void {
         if (event.pointerId !== start.pointerId) return;
         cancel();
         const to = moved ? hit(event) : null;
-        if (to) reorder(id, Number(to.dataset.clip));
+        if (to) {
+          reorder(id, Number(to.dataset.clip));
+          orderTip.hide();
+        }
       },
       options,
     );
@@ -716,6 +722,7 @@ function bindOrderPointer(card: HTMLElement, id: number): void {
 }
 
 function renderOrder(): void {
+  orderTip.hide();
   ui.orderEmpty.hidden = order.length > 0;
   ui.reorderHint.hidden = order.length < 2;
   clearThumbnails(ui.order);
@@ -724,7 +731,7 @@ function renderOrder(): void {
     card.className = "order-card";
     card.dataset.clip = String(clip.id);
     card.tabIndex = 0;
-    card.title = clip.relativePath;
+    orderTip.bind(card, clip.name);
     card.setAttribute("aria-current", clip.id === activeId ? "true" : "false");
     const number = document.createElement("span");
     number.className = "order-number";

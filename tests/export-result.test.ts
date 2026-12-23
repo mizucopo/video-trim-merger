@@ -1044,6 +1044,29 @@ describe("operation progress and cancellation", () => {
   };
   const emptyScan = { clips: [{ id: 0, ranges: [] }] };
 
+  it("locks every checkbox only during a scan and preserves selection across repeated scans", async () => {
+    const checks = [...document.querySelectorAll<HTMLInputElement>("#clips input")];
+    const selection = () => checks.map((check) => check.checked);
+    for (const error of [null, "operation_cancelled", "スキャン失敗", null]) {
+      const scan = suspend("scan_caps");
+      click("#scan-caps");
+      expect(checks.every((check) => check.disabled)).toBe(true);
+      for (const check of checks) check.click();
+      expect(selection()).toEqual([true, true, false]);
+      if (error) scan.fail(error);
+      else scan.finish(emptyScan);
+      await vi.waitFor(() => expect(find<HTMLButtonElement>("#scan-caps").disabled).toBe(false));
+      expect(checks.every((check) => check.isConnected && !check.disabled)).toBe(true);
+      expect(selection()).toEqual([true, true, false]);
+    }
+    click(".clip-row:first-child input");
+    click(".clip-row:last-child input");
+    expect(selection()).toEqual([false, true, true]);
+    expect(
+      [...document.querySelectorAll<HTMLElement>(".order-card")].map((card) => card.dataset.clip),
+    ).toEqual(["1", "2"]);
+  });
+
   it("cancels a refresh by operation ID without replacing the edited list", async () => {
     click("#add-range");
     const player = find<HTMLVideoElement>("#player");
