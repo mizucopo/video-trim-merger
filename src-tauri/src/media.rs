@@ -1010,7 +1010,12 @@ pub(crate) fn discover_folder(
     root: &Path,
     refresh: Option<&Operation>,
 ) -> Result<(Vec<Clip>, Vec<String>), String> {
-    let (mut clips, warnings) = read_folder(root, refresh, &HashMap::new())?;
+    let (mut clips, warnings) = read_folder(root, refresh, None)?;
+    // Manual refresh replaces the entire library, including any drops.
+    // Do not reset edits when every candidate failed to load.
+    if refresh.is_some() && clips.is_empty() && !warnings.is_empty() {
+        return Err(warnings.join("\n"));
+    }
     for (id, clip) in clips.iter_mut().enumerate() {
         clip.id = id;
     }
@@ -1024,7 +1029,7 @@ fn search_subfolder(name: &std::ffi::OsStr) -> bool {
 fn read_folder(
     root: &Path,
     refresh: Option<&Operation>,
-    previous: &HashMap<&Path, &Clip>,
+    previous: Option<&HashMap<&Path, &Clip>>,
 ) -> Result<(Vec<Clip>, Vec<String>), String> {
     let mut folders = vec![root.to_path_buf()];
     let mut warnings = Vec::new();
@@ -1066,9 +1071,15 @@ fn read_folder(
                 }
             };
             if kind.is_dir() && search_subfolder(&entry.file_name()) {
+                #[cfg(target_os = "macos")]
+                if previous.is_some() && refresh::system_trash(&path) {
+                    continue;
+                }
                 folders.push(path);
             } else if kind.is_file() && video_candidate(&path) {
-                let old = previous.get(path.as_path()).copied();
+                let old = previous
+                    .and_then(|clips| clips.get(path.as_path()))
+                    .copied();
                 match refresh::read_video(root, &path, old, refresh) {
                     Ok(video) => clips.push(video),
                     Err(error) => {
@@ -1084,10 +1095,6 @@ fn read_folder(
                 }
             }
         }
-    }
-    // Failed reads must not turn a refresh into an apparently empty library.
-    if refresh.is_some() && clips.is_empty() && !warnings.is_empty() {
-        return Err(warnings.join("\n"));
     }
     clips.sort_by(|(left, left_time), (right, right_time)| {
         (left_time.is_none(), left_time, &left.relative_path).cmp(&(

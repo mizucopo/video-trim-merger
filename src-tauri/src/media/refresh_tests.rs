@@ -3,6 +3,19 @@ use super::*;
 use crate::AppState;
 use crate::operation::{CANCELLED, CancelStatus};
 
+#[cfg(target_os = "macos")]
+#[test]
+fn an_automatic_scan_can_recognize_the_trash_inside_a_selected_volume_or_home() {
+    assert!(refresh::system_trash(Path::new("/Volumes/Camera/.Trashes")));
+    assert!(refresh::system_trash(
+        &std::env::home_dir().unwrap().join(".Trash")
+    ));
+    assert!(!refresh::system_trash(Path::new(
+        "/Volumes/Camera/Movies/.Trashes"
+    )));
+    assert!(!refresh::system_trash(Path::new("/Volumes/Camera/Movies")));
+}
+
 #[test]
 #[ignore = "requires local FFmpeg and its H.264 encoder"]
 fn refresh_after_export_matches_files_across_reordering_and_keeps_external_drops() {
@@ -186,4 +199,50 @@ fn refresh_after_export_checks_in_folder_drops_once_and_observes_removed_subfold
     let update = state.refresh_after_export(&Operation::default()).unwrap();
     assert!(update.clips.is_empty());
     assert!(update.warnings.is_empty());
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and its H.264 encoder"]
+fn a_new_broken_video_does_not_hide_confirmed_removals_or_block_dropped_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("library");
+    fs::create_dir(&root).unwrap();
+    let removed = root.join("removed.mp4");
+    let dropped = base.join("clip.mp4");
+    make_test_video(&removed, "160x90");
+    fs::copy(&removed, &dropped).unwrap();
+    let mut state = AppState::default();
+    state.load_folder(root.clone(), None).unwrap();
+    state.add_dropped(vec![dropped.clone()], |_| true).unwrap();
+
+    fs::remove_file(removed).unwrap();
+    fs::remove_file(dropped).unwrap();
+    fs::write(root.join("broken.mp4"), b"not a video").unwrap();
+    assert!(state.refresh_folder(&Operation::default()).is_err());
+    assert_eq!(state.source.as_ref().unwrap().clips.len(), 2);
+    let update = state.refresh_after_export(&Operation::default()).unwrap();
+    assert!(update.clips.is_empty());
+    assert_eq!(update.warnings.len(), 1);
+    assert!(update.warnings[0].contains("broken.mp4"));
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and its H.264 encoder"]
+fn a_redropped_replacement_only_appears_once_and_keeps_its_own_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join("clip.mp4");
+    let mut state = AppState::default();
+    make_test_video(&path, "160x90");
+    state.add_dropped(vec![path.clone()], |_| true).unwrap();
+    fs::rename(&path, root.join("original.mp4")).unwrap();
+    make_test_video(&path, "320x180");
+    state.add_dropped(vec![path.clone()], |_| true).unwrap();
+
+    let update = state.refresh_after_export(&Operation::default()).unwrap();
+    assert_eq!(update.clips.len(), 1);
+    assert_eq!(update.clips[0].id, 1);
+    assert_eq!(update.clips[0].width, 320);
+    assert!(state.source.as_ref().unwrap().clip(0).is_err());
 }

@@ -1,5 +1,16 @@
 use super::*;
 
+// A volume or home folder can contain the destination of the move we just
+// confirmed. Do not import the originals again under their new trash paths.
+#[cfg(target_os = "macos")]
+pub(super) fn system_trash(path: &Path) -> bool {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(".Trashes") => path.parent().and_then(Path::parent) == Some(Path::new("/Volumes")),
+        Some(".Trash") => std::env::home_dir().is_some_and(|home| path.parent() == Some(&home)),
+        _ => false,
+    }
+}
+
 // Only unchanged entries can reuse probe data, edits and cached images. A path
 // alone cannot distinguish an overwrite, and a file key alone aliases hard links.
 fn unchanged(old: &Clip) -> bool {
@@ -49,12 +60,17 @@ pub(crate) fn refresh_clips(
     next_id: &mut usize,
     operation: &Operation,
 ) -> Result<(Vec<Clip>, Vec<String>), String> {
-    let previous: HashMap<_, _> = existing
-        .iter()
-        .map(|clip| (clip.path.as_path(), clip))
-        .collect();
+    // Re-dropping a replacement can leave two versions of the same path in
+    // the old list. Keep the matching entry, or the latest if both changed.
+    let mut previous: HashMap<&Path, &Clip> = HashMap::new();
+    for clip in existing {
+        let path = clip.path.as_path();
+        if !previous.get(path).is_some_and(|old| unchanged(old)) {
+            previous.insert(path, clip);
+        }
+    }
     let (mut clips, mut warnings) = match root {
-        Some(root) => read_folder(root, Some(operation), &previous)?,
+        Some(root) => read_folder(root, Some(operation), Some(&previous))?,
         None => (Vec::new(), Vec::new()),
     };
 
@@ -68,7 +84,10 @@ pub(crate) fn refresh_clips(
         .iter()
         .map(|clip| clip.relative_path.clone())
         .collect();
-    for old in existing.iter().filter(|clip| !covered(clip)) {
+    for old in existing {
+        if covered(old) || previous[old.path.as_path()].id != old.id {
+            continue;
+        }
         operation.check_cancelled()?;
         let mut video = match recheck_drop(old, operation) {
             Ok(Some(video)) => video,
