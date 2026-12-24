@@ -46,6 +46,7 @@ impl Completion for ExportResult {
     fn completion_sound(&self) -> Option<Sound> {
         match self {
             Self::Saved { .. } => Some(Sound::Success),
+            Self::VerificationFailed { .. } => Some(Sound::Error),
             Self::Retry { retry, .. } => retry.blocked().then_some(Sound::Error),
         }
     }
@@ -71,9 +72,12 @@ pub(super) fn notify(
     operation: &Operation,
     result: &Result<impl Completion, String>,
 ) {
-    let Some(sound) = select(enabled, operation, result) else {
-        return;
-    };
+    if let Some(sound) = select(enabled, operation, result) {
+        play(sound);
+    }
+}
+
+pub(super) fn play(sound: Sound) {
     // Keep playback and device failures independent of the operation and its result.
     let _ = thread::Builder::new().spawn(move || {
         let Ok(mut sink) = DeviceSinkBuilder::from_default_device()
@@ -171,6 +175,11 @@ mod tests {
             gpu_unavailable: None,
         };
         assert_eq!(select(true, &operation, &Ok(Some(ready))), None);
+        let failed = Ok(ExportResult::VerificationFailed {
+            verification_failure: "音声設定が一致しません。".into(),
+        });
+        assert_eq!(select(true, &operation, &failed), Some(Sound::Error));
+        assert_eq!(select(false, &operation, &failed), None);
         fn check_failure<T: Completion>() {
             let operation = Operation::default();
             let failure = Err::<T, _>("failed".into());

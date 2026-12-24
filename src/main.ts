@@ -47,7 +47,7 @@ type SavedExport = {
   sources: string[];
   postExportActions: boolean;
 };
-type ExportResult = SavedExport | { retry: Reencode };
+type ExportResult = SavedExport | { retry: Reencode } | { verificationFailure: string };
 type FileFailure = { name: string; reason: string };
 type DropResult = { clips: Clip[]; failures: FileFailure[] };
 type TrashResult = { movedIds: number[]; failures: FileFailure[] };
@@ -97,6 +97,7 @@ const ui = {
   chooseFolder: element("button", "choose-folder"),
   refreshFolder: element("button", "refresh-folder"),
   settingsUseGpu: element("input", "settings-use-gpu"),
+  settingsSkipReencode: element("input", "settings-skip-reencode-confirmation"),
   settingsCompletionSound: element("input", "settings-completion-sound"),
   folderGuide: element("p", "folder-guide"),
   folderInfo: element("div", "folder-info"),
@@ -1380,19 +1381,15 @@ function exportSummary(plan: Reencode, previousMode?: ExportMode) {
         : "再エンコードせずに連結します。",
     };
   }
-  if (previousMode === "partial" || previousMode === "exclude") {
-    return {
-      title: "追加の再エンコードの確認",
-      message: "素材ごとの処理結果を検証できなかったため、全体を再エンコードします。",
-    };
-  }
   const partial = plan.kind === "partial";
   const reason =
     previousMode === "copy"
       ? "無劣化コピーの結果を検証できなかったため"
-      : partial
-        ? "映像や音声の設定をそろえるため"
-        : "素材の形式が異なるため";
+      : previousMode === "exclude"
+        ? "素材ごとの処理結果を検証できなかったため"
+        : partial
+          ? "映像や音声の設定をそろえるため"
+          : "素材の形式が異なるため";
   return {
     title: partial ? "部分再エンコードの確認" : "再エンコードの確認",
     message: `${reason}、${partial ? "必要な部分だけ" : "全体"}を再エンコードします。`,
@@ -1400,9 +1397,12 @@ function exportSummary(plan: Reencode, previousMode?: ExportMode) {
 }
 
 async function approveReencode(plan: Reencode, previousMode?: ExportMode): Promise<boolean> {
+  const blocked = plan.unverifiedAudioSources.length > 0;
+  const reencode = !blocked && (plan.kind === "partial" || plan.kind === "full");
+  if (reencode && ui.settingsSkipReencode.checked) return true;
+
   ui.progress.hidden = true;
   const summary = exportSummary(plan, previousMode);
-  const blocked = plan.unverifiedAudioSources.length > 0;
   status(blocked ? "書き出せません。" : `${summary.title}待ちです。`, blocked);
   let approved = false;
   const dialog = blocked
@@ -1414,8 +1414,10 @@ async function approveReencode(plan: Reencode, previousMode?: ExportMode): Promi
           approved = true;
         },
       });
-  dialog.classList.add("export-approval");
-  const footer = dialog.querySelector("footer")!;
+  if (reencode && ui.settingsCompletionSound.checked) {
+    // Only a displayed prompt waits for the user. Playback must never block approval.
+    void invoke("play_confirmation_sound").catch(() => {});
+  }
   if (!blocked) {
     const effects = [];
     if (plan.excludedRanges > 0)
@@ -1425,30 +1427,54 @@ async function approveReencode(plan: Reencode, previousMode?: ExportMode): Promi
       const list = document.createElement("ul");
       fillList(list, effects);
       list.id = "export-effects";
-      footer.before(list);
+      dialog.querySelector("footer")!.before(list);
       dialog.setAttribute(
         "aria-describedby",
         `${dialog.getAttribute("aria-describedby")} ${list.id}`,
       );
     }
   }
+  await showExportDetails(dialog, plan.reason, plan.changes);
+  if (!approved && !blocked) status("書き出しを取り消しました。");
+  return approved;
+}
+
+async function showVerificationFailure(reason: string): Promise<void> {
+  ui.progress.hidden = true;
+  status("書き出しを中断しました。", true);
+  const dialog = gui.notify({
+    title: "書き出しエラー",
+    message:
+      "再エンコード後の検証に失敗しました。追加の再エンコードは行わず、書き出しを中断しました。",
+  });
+  dialog.classList.add("export-error");
+  const close = dialog.querySelector("footer button")!;
+  close.textContent = "閉じる";
+  close.classList.add("gui-primary");
+  await showExportDetails(dialog, reason);
+}
+
+async function showExportDetails(
+  dialog: HTMLDialogElement,
+  message: string,
+  changes: string[] = [],
+): Promise<void> {
+  dialog.classList.add("export-approval");
   const details = document.createElement("details");
   const label = document.createElement("summary");
   label.textContent = "詳細";
   const reason = document.createElement("p");
-  reason.textContent = plan.reason;
+  reason.textContent = message;
   details.append(label, reason);
-  if (plan.changes.length) {
-    const changes = document.createElement("ul");
-    fillList(changes, plan.changes);
-    details.append(changes);
+  if (changes.length) {
+    const list = document.createElement("ul");
+    fillList(list, changes);
+    details.append(list);
   }
-  footer.before(details);
+  dialog.querySelector("footer")!.before(details);
   await new Promise<void>((resolve) =>
     dialog.addEventListener("close", () => resolve(), { once: true }),
   );
-  if (!approved && !blocked) status("書き出しを取り消しました。");
-  return approved;
 }
 
 function progressHandler(selection: string): (update: ProgressUpdate) => void {
@@ -1699,6 +1725,7 @@ async function showExportResult(result: SavedExport): Promise<void> {
 }
 
 const gpuPreferenceKey = "video-trim-merger.useGpu";
+const skipReencodePreferenceKey = "video-trim-merger.skipReencodeConfirmation";
 const soundPreferenceKey = "video-trim-merger.completionSound";
 
 function readPreference(key: string): boolean | null {
@@ -1722,6 +1749,11 @@ function savePreference(key: string, enabled: boolean, label: string): void {
   }
 }
 
+ui.settingsSkipReencode.checked = readPreference(skipReencodePreferenceKey) ?? false;
+ui.settingsSkipReencode.addEventListener("change", () => {
+  savePreference(skipReencodePreferenceKey, ui.settingsSkipReencode.checked, "再エンコードの確認");
+});
+
 ui.settingsCompletionSound.checked = readPreference(soundPreferenceKey) ?? false;
 ui.settingsCompletionSound.addEventListener("change", () => {
   savePreference(soundPreferenceKey, ui.settingsCompletionSound.checked, "効果音");
@@ -1741,6 +1773,7 @@ function exportGpuMode(): GpuMode {
 function renderSettings(): void {
   ui.settingsUseGpu.checked = gpuPreference ?? !!gpuStatus?.available;
   ui.settingsUseGpu.disabled = busy || !gpuStatus?.available;
+  ui.settingsSkipReencode.disabled = busy;
   ui.settingsCompletionSound.disabled = busy;
   if (gui.settingsButton) gui.settingsButton.disabled = busy;
 }
@@ -1788,6 +1821,10 @@ ui.export.addEventListener("click", () => {
       }
       if (!previousMode) ui.player.pause();
       const result = await exportVideo(mode, singleClip ? conversion?.reason : undefined);
+      if ("verificationFailure" in result) {
+        await showVerificationFailure(result.verificationFailure);
+        return;
+      }
       if ("retry" in result) {
         previousMode = mode;
         conversion = result.retry;

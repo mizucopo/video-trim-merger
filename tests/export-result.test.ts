@@ -64,12 +64,21 @@ function click(selector: string): void {
   find<HTMLButtonElement>(selector).click();
 }
 
-function toggleGpu(): void {
+function toggleSettings(...selectors: string[]): void {
   click(".app-header [aria-label=設定]");
   expect(dialog("settings").open).toBe(true);
-  click("#settings-use-gpu");
+  for (const selector of selectors) click(selector);
   click(".gui-close");
 }
+
+function toggleGpu(): void {
+  toggleSettings("#settings-use-gpu");
+}
+
+const soundSwitch = "#settings-completion-sound";
+const skipSwitch = "#settings-skip-reencode-confirmation";
+const confirmationSounds = () =>
+  invoke.mock.calls.filter(([name]) => name === "play_confirmation_sound");
 
 function dialog(id: "settings" | "result" | "confirm"): HTMLDialogElement {
   return find<HTMLDialogElement>(
@@ -162,6 +171,7 @@ beforeEach(async () => {
   responses.set("apply_edits", () => 4);
   responses.set("prepare_export", () => ({ reencode: null }));
   responses.set("export_video", () => result);
+  responses.set("play_confirmation_sound", () => undefined);
   responses.set("open_exported_video", () => undefined);
   responses.set("dismiss_export_result", () => undefined);
   invoke.mockImplementation(async (command, args) => {
@@ -506,22 +516,16 @@ async function restart(): Promise<void> {
 }
 
 describe("completion sound", () => {
-  const option = () => find<HTMLInputElement>("#settings-completion-sound");
-
-  function toggleSound(): void {
-    click(".app-header [aria-label=設定]");
-    option().click();
-    click(".gui-close");
-  }
+  const option = () => find<HTMLInputElement>(soundSwitch);
 
   it("starts silent and passes the saved choice to scans and both export commands", async () => {
     responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges: [] }] }));
     expect(option().checked).toBe(false);
-    expect(option().labels?.[0]?.textContent.trim()).toBe("処理終了時に効果音を鳴らす");
+    expect(option().labels?.[0]?.textContent.trim()).toBe("処理終了・確認待ちに効果音を鳴らす");
     await scanVideos();
     expect(invoke).toHaveBeenCalledWith("scan_caps", expect.objectContaining({ playSound: false }));
 
-    toggleSound();
+    toggleSettings(soundSwitch);
     await restart();
     expect(option().checked).toBe(true);
     await chooseTwoVideos();
@@ -533,11 +537,12 @@ describe("completion sound", () => {
     for (const command of ["scan_caps", "prepare_export", "export_video"]) {
       expect(invoke).toHaveBeenCalledWith(command, expect.objectContaining({ playSound: true }));
     }
+    expect(confirmationSounds()).toHaveLength(0);
     expect(player.volume).toBe(0.25);
     expect(player.muted).toBe(true);
     click("#keep-sources");
     await expectKept();
-    toggleSound();
+    toggleSettings(soundSwitch);
     await restart();
     expect(option().checked).toBe(false);
   });
@@ -579,7 +584,7 @@ describe("GPU assistance", () => {
     click(".app-header [aria-label=設定]");
     const section = find(".gui-settings-body .gui-section");
     expect(section.querySelector("label")?.textContent.trim()).toBe("GPU支援を使う");
-    expect(section.querySelectorAll("input, button")).toHaveLength(2);
+    expect(section.querySelectorAll("input, button")).toHaveLength(3);
     expect(section.querySelector("[role=switch]")).toBe(find("#settings-use-gpu"));
     expect(section.querySelector("p, [role=status]")).toBeNull();
     click(".gui-close");
@@ -816,6 +821,23 @@ describe("single-clip conversion", () => {
 });
 
 describe("export approval", () => {
+  const exportCalls = () => invoke.mock.calls.filter(([name]) => name === "export_video");
+
+  it("defaults to manual approval and remembers both choices independently of sound", async () => {
+    const skip = () => find<HTMLInputElement>(skipSwitch);
+    expect(skip().getAttribute("role")).toBe("switch");
+    expect(skip().labels?.[0]?.textContent.trim()).toBe("再エンコードの確認をスキップする");
+    expect(skip().checked).toBe(false);
+    toggleSettings(skipSwitch);
+    await restart();
+    expect(skip().checked).toBe(true);
+    expect(find<HTMLInputElement>(soundSwitch).checked).toBe(false);
+    toggleSettings(skipSwitch, soundSwitch);
+    await restart();
+    expect(skip().checked).toBe(false);
+    expect(find<HTMLInputElement>(soundSwitch).checked).toBe(true);
+  });
+
   it("summarizes actual counts, keeping diagnostics and filenames inside details", async () => {
     const reason = "書き出しを中止します.mp4 の設定が異なります。";
     const change = "second.mp4 の 1.100000 ～ 1.200000 秒を無音で補います。";
@@ -841,11 +863,13 @@ describe("export approval", () => {
     click(".gui-confirm [autofocus]");
     await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
     expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
+    expect(confirmationSounds()).toHaveLength(0);
   });
 
   it.each(["close", "escape", "single", "retry"])(
     "never starts a conversion with unverified retained audio (%s)",
     async (scenario) => {
+      if (scenario !== "close") toggleSettings(skipSwitch, soundSwitch);
       const blocked = {
         ...retry,
         unverifiedAudioSources: [scenario === "single" ? 1 : 2],
@@ -882,13 +906,13 @@ describe("export approval", () => {
       await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
       expect(notice.open).toBe(false);
       expect(find("#status").textContent).toContain("書き出せません");
-      expect(invoke.mock.calls.filter(([name]) => name === "export_video")).toHaveLength(
-        scenario === "retry" ? 1 : 0,
-      );
+      expect(exportCalls()).toHaveLength(scenario === "retry" ? 1 : 0);
+      expect(confirmationSounds()).toHaveLength(0);
     },
   );
 
   it("does not claim a cut for a copy-only adjustment without automatic exclusions", async () => {
+    toggleSettings(skipSwitch, soundSwitch);
     responses.set("prepare_export", () => ({
       reencode: { ...retry, kind: "exclude", changes: ["キーフレームに再生設定を付加します。"] },
     }));
@@ -897,10 +921,13 @@ describe("export approval", () => {
     expect(find(".gui-confirm .gui-heading").textContent).toBe("連結の確認");
     expect(find(".gui-confirm .gui-message").textContent).toBe("再エンコードせずに連結します。");
     expect(dialog("confirm").querySelector(":scope > ul")).toBeNull();
+    expect(confirmationSounds()).toHaveLength(0);
     click(".gui-confirm [autofocus]");
   });
 
-  it("shows automatic cuts for approval even when both tracks can be copied", async () => {
+  it("still confirms automatic cuts and skips only the subsequent first re-encode", async () => {
+    toggleSettings(skipSwitch, soundSwitch);
+    const show = vi.spyOn(HTMLDialogElement.prototype, "showModal");
     const change = "映像を復号できないため、音声とともに自動除外します。";
     responses.set("prepare_export", () => ({
       reencode: {
@@ -911,7 +938,7 @@ describe("export approval", () => {
         excludedRanges: 1,
       },
     }));
-    responses.set("export_video", () => result);
+    responses.set("export_video", () => (exportCalls().length === 1 ? { retry } : result));
     await beginSave();
     await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
     expect(find(".gui-confirm[open] .gui-heading").textContent).toBe("自動除外の確認");
@@ -920,19 +947,30 @@ describe("export approval", () => {
     );
     expect(find(".gui-confirm[open] details li").textContent).toBe(change);
     expect(invoke).not.toHaveBeenCalledWith("export_video", expect.anything());
+    const prompt = dialog("confirm");
     click(".gui-confirm[open] .gui-primary");
     await vi.waitFor(() => expect(dialog("result").open).toBe(true));
-    expect(invoke).toHaveBeenCalledWith(
-      "export_video",
-      expect.objectContaining({ partial: true, reencode: false }),
-    );
+    expect(show.mock.contexts).toEqual([prompt, dialog("result")]);
+    expect(exportCalls()).toEqual([
+      ["export_video", expect.objectContaining({ partial: true, reencode: false })],
+      ["export_video", expect.objectContaining({ partial: false, reencode: true })],
+    ]);
+    expect(confirmationSounds()).toHaveLength(0);
     click("#keep-sources");
     await expectKept();
   });
 
-  it.each(["confirm", "cancel"])(
-    "waits for a separate fallback decision (%s)",
-    async (decision) => {
+  it.each([
+    { skip: false, playSound: true },
+    { skip: true, playSound: true },
+    { skip: false, playSound: false },
+    { skip: true, playSound: false },
+  ])(
+    "ends the export on a second re-encode request and resets on the next save (skip=$skip, sound=$playSound)",
+    async ({ skip, playSound }) => {
+      if (skip) toggleSettings(skipSwitch);
+      if (playSound) toggleSettings(soundSwitch);
+      const show = vi.spyOn(HTMLDialogElement.prototype, "showModal");
       const partial = {
         ...retry,
         kind: "partial",
@@ -940,63 +978,69 @@ describe("export approval", () => {
         reason: "映像の形式を揃える必要があります。",
         changes: ["second.mp4 の映像を再エンコードします。"],
       };
-      const fallback = {
-        ...retry,
-        kind: "full",
-        reason: "部分再エンコード後のつなぎ目を検証できませんでした。",
-        changes: ["両方の素材を再エンコードします。"],
-      };
-      const exportCalls = () => invoke.mock.calls.filter(([command]) => command === "export_video");
-      responses.set("prepare_export", () => ({
-        reencode: partial,
-      }));
+      const verificationFailure = "部分再エンコード後のつなぎ目を検証できませんでした。";
+      responses.set("prepare_export", () => ({ reencode: partial }));
       responses.set("export_video", () =>
-        exportCalls().length === 1 ? { retry: fallback } : result,
+        exportCalls().length === 1 ? { verificationFailure } : result,
       );
 
-      await beginSave();
-      await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
-      expect(find(".gui-confirm[open] .gui-heading").textContent).toBe("部分再エンコードの確認");
-      expect(find(".gui-confirm[open] .gui-message").textContent).toContain("必要な部分だけ");
-      expect(find(".gui-confirm[open] > ul").textContent).toBe("音声の欠損を無音で補完：2区間");
-      expect(find(".gui-confirm[open] details").textContent).toContain(partial.reason);
-      expect(find(".gui-confirm[open] details li").textContent).toBe(partial.changes[0]);
-      click(".gui-confirm[open] summary");
-      expect(exportCalls()).toHaveLength(0);
+      click("#export");
+      expect(find<HTMLInputElement>(skipSwitch).disabled).toBe(true);
+      if (!skip) {
+        await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+        expect(find(".gui-confirm[open] .gui-heading").textContent).toBe("部分再エンコードの確認");
+        expect(find(".gui-confirm[open] .gui-message").textContent).toContain("必要な部分だけ");
+        expect(find(".gui-confirm[open] > ul").textContent).toBe("音声の欠損を無音で補完：2区間");
+        expect(find(".gui-confirm[open] details").textContent).toContain(partial.reason);
+        expect(find(".gui-confirm[open] details li").textContent).toBe(partial.changes[0]);
+        expect(confirmationSounds()).toHaveLength(playSound ? 1 : 0);
+        click(".gui-confirm[open] summary");
+        expect(exportCalls()).toHaveLength(0);
+        click(".gui-confirm[open] .gui-primary");
+      }
 
-      click(".gui-confirm[open] .gui-primary");
-      await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
-      expect(find(".gui-confirm[open] .gui-heading").textContent).toBe("追加の再エンコードの確認");
-      expect(find(".gui-confirm[open] .gui-message").textContent).toContain("全体を再エンコード");
-      expect(document.querySelector(".gui-confirm[open] > ul")).toBeNull();
-      expect(find<HTMLDetailsElement>(".gui-confirm[open] details").open).toBe(false);
-      expect(find(".gui-confirm[open] details").textContent).toContain(fallback.reason);
-      expect(find(".gui-confirm[open] details li").textContent).toBe(fallback.changes[0]);
+      const notice = await vi.waitFor(() => find<HTMLDialogElement>(".gui-notice[open]"));
+      expect(show).toHaveBeenCalledTimes(skip ? 1 : 2);
+      expect(notice.querySelector(".gui-heading")?.textContent).toBe("書き出しエラー");
+      expect(notice.querySelector(".gui-message")?.textContent).toBe(
+        "再エンコード後の検証に失敗しました。追加の再エンコードは行わず、書き出しを中断しました。",
+      );
+      const details = find<HTMLDetailsElement>(".gui-notice[open] details");
+      expect(details.open).toBe(false);
+      expect(details.querySelector("summary")?.textContent).toBe("詳細");
+      expect(details.textContent).toContain(verificationFailure);
+      expect(Array.from(notice.querySelectorAll("button"), (button) => button.textContent)).toEqual(
+        ["閉じる"],
+      );
+      expect(document.activeElement).toBe(notice.querySelector("footer button"));
+      expect(find("#task-progress").hidden).toBe(true);
+      expect(dialog("result").open).toBe(false);
       expect(exportCalls()).toEqual([
-        ["export_video", expect.objectContaining({ partial: true, reencode: false })],
+        ["export_video", expect.objectContaining({ partial: true, reencode: false, playSound })],
       ]);
 
-      click(
-        decision === "confirm"
-          ? ".gui-confirm[open] .gui-primary"
-          : ".gui-confirm[open] [autofocus]",
-      );
-      if (decision === "cancel") {
-        await vi.waitFor(() =>
-          expect(find("#status").textContent).toBe("書き出しを取り消しました。"),
-        );
-        expect(exportCalls()).toHaveLength(1);
-        expect(dialog("result").open).toBe(false);
-      } else {
-        await vi.waitFor(() => expect(dialog("result").open).toBe(true));
-        expect(exportCalls()).toHaveLength(2);
-        expect(exportCalls().at(-1)).toEqual([
-          "export_video",
-          expect.objectContaining({ partial: false, reencode: true }),
-        ]);
-        click("#keep-sources");
-        await expectKept();
+      click(".gui-notice[open] button");
+      await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
+      expect(find<HTMLInputElement>(skipSwitch).disabled).toBe(false);
+      expect(confirmationSounds()).toHaveLength(!skip && playSound ? 1 : 0);
+      expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
+      expect(invoke).not.toHaveBeenCalledWith("dismiss_export_result");
+      click("#export");
+      if (!skip) {
+        await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+        click(".gui-confirm[open] .gui-primary");
       }
+      await vi.waitFor(() => expect(dialog("result").open).toBe(true));
+      const preparations = invoke.mock.calls.filter(([command]) => command === "prepare_export");
+      expect(preparations.map(([, args]) => args?.clips)).toEqual([untrimmedClips, untrimmedClips]);
+      expect(confirmationSounds()).toHaveLength(!skip && playSound ? 2 : 0);
+      expect(exportCalls()).toHaveLength(2);
+      expect(exportCalls().at(-1)).toEqual([
+        "export_video",
+        expect.objectContaining({ partial: true, reencode: false, playSound }),
+      ]);
+      click("#keep-sources");
+      await expectKept();
     },
   );
 });
@@ -1167,6 +1211,11 @@ describe("operation progress and cancellation", () => {
   });
 
   it("distinguishes counted and unmeasured work from approval before and during export", async () => {
+    toggleSettings(soundSwitch);
+    const prompts: (HTMLDialogElement | null)[] = [];
+    responses.set("play_confirmation_sound", () => {
+      prompts.push(document.querySelector<HTMLDialogElement>(".gui-confirm[open]"));
+    });
     const preparation = suspend("prepare_export");
     const exporting = suspend("export_video");
     click("#export");
@@ -1200,15 +1249,20 @@ describe("operation progress and cancellation", () => {
     expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(true);
     exporting.progress({ ...check, completed: 7 });
     expect(find("#progress-percent").textContent).toBe("58%");
+    expect(confirmationSounds()).toHaveLength(0);
     exporting.finish({ retry });
     await vi.waitFor(() => expect(dialog("confirm").open).toBe(true));
+    expect(prompts).toEqual([dialog("confirm")]);
     expect(find("#task-progress").hidden).toBe(true);
     expect(find("#status").textContent).toContain("確認待ち");
     click(".gui-confirm[open] [autofocus]");
     await vi.waitFor(() => expect(find("#status").textContent).toBe("書き出しを取り消しました。"));
+    expect(confirmationSounds()).toHaveLength(1);
+    expect(invoke.mock.calls.filter(([name]) => name === "export_video")).toHaveLength(1);
   });
 
   it("shows measured time within a long clip and never reports completion if saving fails", async () => {
+    toggleSettings(soundSwitch);
     trimOneClip();
     const preparation = suspend("prepare_export");
     const exporting = suspend("export_video");
@@ -1255,6 +1309,11 @@ describe("operation progress and cancellation", () => {
     expect(find("#status").textContent).toBe("出力を確定中…");
     exporting.fail("保存失敗");
     await vi.waitFor(() => expect(find("#status").textContent).toBe("保存失敗"));
+    expect(invoke).toHaveBeenCalledWith(
+      "export_video",
+      expect.objectContaining({ playSound: true }),
+    );
+    expect(confirmationSounds()).toHaveLength(0);
     expect(find("#task-progress").hidden).toBe(true);
     expect(find("#progress-percent").textContent).not.toBe("100%");
     expect(dialog("result").open).toBe(false);
@@ -1298,6 +1357,7 @@ describe("operation progress and cancellation", () => {
   });
 
   it("retries a single trim automatically and still offers cancellation during full conversion", async () => {
+    toggleSettings(soundSwitch);
     trimOneClip();
     const show = vi.spyOn(HTMLDialogElement.prototype, "showModal");
     const copy = suspend("export_video");
@@ -1330,6 +1390,7 @@ describe("operation progress and cancellation", () => {
       ["export_video", expect.objectContaining({ partial: false, reencode: true })],
     ]);
     expect(show).not.toHaveBeenCalled();
+    expect(confirmationSounds()).toHaveLength(0);
 
     expect(escape()).toBe(false);
     expect(find(".gui-confirm[open] .gui-heading").textContent).toContain("全体の再エンコード");

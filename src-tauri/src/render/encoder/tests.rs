@@ -371,7 +371,7 @@ fn missing_staged_file_is_not_a_timing_mismatch() {
 
 #[test]
 #[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
-fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
+fn copied_part_mismatch_stops_after_approved_reencode_and_cleans_up() {
     let input = tempfile::tempdir().unwrap();
     for (name, size) in [("large.mp4", "640x360"), ("small.mp4", "320x180")] {
         crate::render::tests::fixture_with_duration(
@@ -396,7 +396,7 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
     let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
     let render = ExportMethod::prepare(&mut plan, &operation, &mut |_| {}).unwrap();
-    let mut pending = Pending {
+    let pending = Pending {
         plan,
         destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
         render,
@@ -417,14 +417,35 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
             .iter()
             .any(|line| line.contains("large.mp4 の映像"))
     );
-    let stage = tempfile::tempdir().unwrap();
-    let result = pending
-        .render(stage.path(), &operation, |event| {
+    let read_sources =
+        || ["large.mp4", "small.mp4"].map(|name| std::fs::read(input.path().join(name)).unwrap());
+    let originals = read_sources();
+    let mut state = crate::AppState {
+        pending: Some(pending),
+        ..Default::default()
+    };
+    let result = state
+        .export_video(&operation, false, true, |event| {
             assert!(!matches!(event, Progress::GpuUnavailable { .. }));
         })
         .unwrap();
-    assert!(matches!(result, ExportAttempt::Retry(_)));
-    assert!(matches!(pending.render, ExportMethod::Encode(_)));
+    let crate::ExportResult::VerificationFailed {
+        verification_failure,
+    } = &result
+    else {
+        panic!("a failed partial re-encode must not offer a full conversion")
+    };
+    assert!(
+        verification_failure.contains("音声"),
+        "{verification_failure}"
+    );
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        serde_json::json!({ "verificationFailure": verification_failure })
+    );
+    assert!(state.pending.is_none() && state.saved.is_none());
+    assert_eq!(std::fs::read_dir(input.path()).unwrap().count(), 2);
+    assert_eq!(originals, read_sources());
 }
 
 #[test]
@@ -554,7 +575,7 @@ fn late_encoder_failure_keeps_both_checked_edges_for_the_cpu_retry() {
 
 #[test]
 #[ignore = "requires local FFmpeg with H.264 encoder"]
-fn full_retry_forgets_partial_reuse_but_preserves_gpu_failure() {
+fn failed_cpu_retry_stops_after_reusing_verified_parts() {
     let input = tempfile::tempdir().unwrap();
     // The first part can be copied. Neither the unavailable device nor
     // the normal CPU encoder can match its reference-frame configuration.
@@ -617,11 +638,10 @@ fn full_retry_forgets_partial_reuse_but_preserves_gpu_failure() {
         })
         .unwrap();
     assert!(events.borrow().iter().any(|msg| msg.contains("再利用")));
-    let ExportAttempt::Retry(full) = result else {
-        panic!("expected wider conversion")
+    let ExportAttempt::VerificationFailed(reason) = result else {
+        panic!("a CPU fallback must not reset approval")
     };
-    assert_eq!(full.kind, "full");
-    assert!(!full.changes.iter().any(|s| s.contains("再利用")));
+    assert!(!reason.is_empty());
+    assert!(matches!(pending.render, ExportMethod::Partial(_)));
     assert!(pending.video.description().contains("missing_h264_encoder"));
-    assert!(!pending.video.description().contains("再利用"));
 }

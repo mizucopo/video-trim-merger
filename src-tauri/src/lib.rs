@@ -189,6 +189,7 @@ struct Pending {
 enum ExportAttempt {
     Rendered(render::Rendered),
     Retry(Approval),
+    VerificationFailed(String),
 }
 
 fn verify_sources(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
@@ -282,6 +283,17 @@ impl Pending {
             let reason = error.message();
             if matches!(self.render, ExportMethod::Encode(_)) {
                 return Err(reason);
+            }
+            // A multi-clip re-encode has already been approved (manually or
+            // automatically). Stop before even preparing a wider conversion.
+            // Single trims and copy-only adjustments never use that approval.
+            if self.plan.edits.len() > 1
+                && self
+                    .render
+                    .approval()
+                    .is_some_and(Approval::requires_reencode)
+            {
+                return Ok(ExportAttempt::VerificationFailed(reason));
             }
             verify_sources(&self.plan, &mut report)?;
             report(Progress::step("保存先を確認中", ""));
@@ -446,6 +458,11 @@ async fn operation_task<T: sound::Completion + Send + 'static>(
             .run(id, operation, |operation| run(state, operation))
     })
     .await
+}
+
+#[tauri::command]
+fn play_confirmation_sound() {
+    sound::play(sound::Sound::Success);
 }
 
 #[tauri::command]
@@ -799,6 +816,9 @@ async fn prepare_export(
 #[derive(Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
 enum ExportResult {
+    VerificationFailed {
+        verification_failure: String,
+    },
     Retry {
         retry: Approval,
         gpu_unavailable: Option<String>,
@@ -833,19 +853,31 @@ async fn export_video(
     progress: Channel<Progress>,
 ) -> Result<ExportResult, String> {
     operation_task(app, operation_id, play_sound, move |state, operation| {
-        state.saved = None;
-        let mut report = |update| {
+        state.export_video(operation, reencode, partial.unwrap_or_default(), |update| {
             let _ = progress.send(update);
-        };
+        })
+    })
+    .await
+}
+
+impl AppState {
+    fn export_video(
+        &mut self,
+        operation: &Operation,
+        reencode: bool,
+        partial: bool,
+        mut report: impl FnMut(Progress),
+    ) -> Result<ExportResult, String> {
+        self.saved = None;
         report(Progress::step("保存先を確認中", ""));
-        let mut pending = state
+        let mut pending = self
             .pending
             .take()
             .ok_or("先に保存先を選択してください。")?;
         if matches!(pending.render, ExportMethod::Encode(_)) != reencode
             || (matches!(pending.render, ExportMethod::Partial(_))
                 && pending.render.approval().is_some())
-                != partial.unwrap_or_default()
+                != partial
         {
             return Err("再エンコードの変更内容を確認してください。".into());
         }
@@ -862,14 +894,21 @@ async fn export_video(
                 retry: false,
             });
         }
-        let rendered = match pending.render(staging.path(), operation, report) {
+        let rendered = match pending.render(staging.path(), operation, &mut report) {
             Ok(ExportAttempt::Rendered(rendered)) => rendered,
+            Ok(ExportAttempt::VerificationFailed(verification_failure)) => {
+                close_staging(staging)?;
+                operation.finish()?;
+                return Ok(ExportResult::VerificationFailed {
+                    verification_failure,
+                });
+            }
             Ok(ExportAttempt::Retry(retry)) => {
                 close_staging(staging)?;
                 operation.finish()?;
                 let gpu_unavailable = pending.video.unavailable_reason();
                 if !retry.blocked() {
-                    state.pending = Some(pending);
+                    self.pending = Some(pending);
                 }
                 return Ok(ExportResult::Retry {
                     retry,
@@ -892,10 +931,9 @@ async fn export_video(
             sources: saved.source_names(),
             post_export_actions: cfg!(target_os = "macos"),
         };
-        state.saved = Some(saved);
+        self.saved = Some(saved);
         Ok(result)
-    })
-    .await
+    }
 }
 
 #[tauri::command]
@@ -955,6 +993,7 @@ pub fn run() {
             refresh_after_export,
             add_dropped_videos,
             cancel_operation,
+            play_confirmation_sound,
             scan_caps,
             preview_path,
             thumbnail,

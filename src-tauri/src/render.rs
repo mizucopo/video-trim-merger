@@ -36,6 +36,10 @@ pub(crate) struct Approval {
 }
 
 impl Approval {
+    pub(crate) fn requires_reencode(&self) -> bool {
+        matches!(self.kind, "partial" | "full")
+    }
+
     pub(crate) fn blocked(&self) -> bool {
         !self.unverified_audio_sources.is_empty()
     }
