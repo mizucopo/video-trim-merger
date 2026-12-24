@@ -1022,8 +1022,13 @@ pub(crate) fn discover_folder(
     Ok((clips, warnings))
 }
 
-fn search_subfolder(name: &std::ffi::OsStr) -> bool {
-    !name.to_string_lossy().starts_with(STAGING_PREFIX)
+fn search_subfolder(path: &Path, after_export: bool) -> bool {
+    if after_export && cfg!(target_os = "macos") && refresh::system_trash(path) {
+        return false;
+    }
+    !path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(STAGING_PREFIX))
 }
 
 fn read_folder(
@@ -1070,11 +1075,7 @@ fn read_folder(
                     continue;
                 }
             };
-            if kind.is_dir() && search_subfolder(&entry.file_name()) {
-                #[cfg(target_os = "macos")]
-                if previous.is_some() && refresh::system_trash(&path) {
-                    continue;
-                }
+            if kind.is_dir() && search_subfolder(&path, previous.is_some()) {
                 folders.push(path);
             } else if kind.is_file() && video_candidate(&path) {
                 let old = previous

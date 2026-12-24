@@ -2,7 +2,6 @@ use super::*;
 
 // A volume or home folder can contain the destination of the move we just
 // confirmed. Do not import the originals again under their new trash paths.
-#[cfg(target_os = "macos")]
 pub(super) fn system_trash(path: &Path) -> bool {
     match path.file_name().and_then(|name| name.to_str()) {
         Some(".Trashes") => path.parent().and_then(Path::parent) == Some(Path::new("/Volumes")),
@@ -54,6 +53,15 @@ fn recheck_drop(old: &Clip, operation: &Operation) -> Result<Option<Clip>, Strin
     Ok(Some(video))
 }
 
+pub(super) fn covered(root: &Path, path: &Path) -> bool {
+    path.starts_with(root)
+        && path
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| *parent != root)
+            .all(|parent| search_subfolder(parent, true))
+}
+
 pub(crate) fn refresh_clips(
     root: Option<&Path>,
     existing: &[Clip],
@@ -76,16 +84,14 @@ pub(crate) fn refresh_clips(
 
     // The recursive scan also covers in-folder drops, even if an entire
     // subfolder disappeared. Outside that scope only check the dropped files.
-    let covered = |clip: &Clip| {
-        root.and_then(|root| clip.path.parent()?.strip_prefix(root).ok())
-            .is_some_and(|relative| relative.iter().all(search_subfolder))
-    };
     let mut labels = clips
         .iter()
         .map(|clip| clip.relative_path.clone())
         .collect();
     for old in existing {
-        if covered(old) || previous[old.path.as_path()].id != old.id {
+        if root.is_some_and(|root| covered(root, &old.path))
+            || previous[old.path.as_path()].id != old.id
+        {
             continue;
         }
         operation.check_cancelled()?;

@@ -6,6 +6,12 @@ use crate::operation::{CANCELLED, CancelStatus};
 #[cfg(target_os = "macos")]
 #[test]
 fn an_automatic_scan_can_recognize_the_trash_inside_a_selected_volume_or_home() {
+    let volume = Path::new("/Volumes/Camera");
+    assert!(!refresh::covered(
+        volume,
+        &volume.join(".Trashes/501/old.mp4")
+    ));
+    assert!(refresh::covered(volume, &volume.join("Movies/old.mp4")));
     assert!(refresh::system_trash(Path::new("/Volumes/Camera/.Trashes")));
     assert!(refresh::system_trash(
         &std::env::home_dir().unwrap().join(".Trash")
