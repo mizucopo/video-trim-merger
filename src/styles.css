@@ -677,6 +677,7 @@ video {
 }
 .settings-option [role="switch"] {
   appearance: none;
+  flex: none;
   width: 44px;
   height: 24px;
   border-radius: 12px;
@@ -768,6 +769,12 @@ dialog.export-approval[open] {
   flex-direction: column;
   min-height: min(334px, 90dvh);
 }
+dialog.export-error[open] {
+  min-height: 0;
+}
+dialog.export-error .gui-actions {
+  justify-content: flex-end;
+}
 .export-approval .gui-heading {
   font-size: var(--gui-title);
 }
@@ -779,6 +786,7 @@ dialog.export-approval[open] {
   margin-top: var(--gui-gap);
 }
 .export-approval details {
+  overflow-wrap: anywhere;
   margin-block: calc(2 * var(--gui-space));
   font-size: var(--gui-note);
 }
