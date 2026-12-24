@@ -133,8 +133,8 @@ it("previews, trims and exports a batch dropped before choosing a folder", async
   await vi.waitFor(() => expect(find<HTMLInputElement>(".clip-row input").disabled).toBe(false));
   expect(document.querySelectorAll(".clip-row")).toHaveLength(2);
   expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(true);
-  expect(add).toHaveBeenCalledWith({ paths });
-  expect(preview).toHaveBeenCalledWith({ id: 5, proxy: false });
+  expect(add).toHaveBeenCalledWith({ paths, tools: { ffmpeg: "", ffprobe: "" } });
+  expect(preview).toHaveBeenCalledWith({ id: 5, proxy: false, tools: { ffmpeg: "", ffprobe: "" } });
   expect(find("#library-empty").hidden).toBe(true);
   expect(find("#status").hidden).toBe(true);
   expect(find("#export-hint").hidden).toBe(true);
@@ -227,7 +227,7 @@ it("reports only failed files and preserves additions and existing edits after E
   await emit(TauriEvent.DRAG_DROP, { paths: mixed, position });
   expect(find("#drop-hint").hidden).toBe(true);
   await vi.waitFor(() => expect(document.querySelectorAll(".gui-notice[open]")).toHaveLength(1));
-  expect(add).toHaveBeenCalledWith({ paths: mixed });
+  expect(add).toHaveBeenCalledWith({ paths: mixed, tools: { ffmpeg: "", ffprobe: "" } });
   const message = find(".gui-notice .gui-message").textContent;
   expect(message).toMatch(/notes\.txt.*非対応の形式/);
   expect(message).toMatch(/broken\.mp4.*動画を読み込めません/);
@@ -266,7 +266,11 @@ it("reports only failed files and preserves additions and existing edits after E
   find(".clip-row:last-child input").click();
   find(".clip-row:last-child button").click();
   expect(find("#preview-name").textContent).toBe("別フォルダ/b/clip.mp4");
-  expect(preview).toHaveBeenLastCalledWith({ id: 6, proxy: false });
+  expect(preview).toHaveBeenLastCalledWith({
+    id: 6,
+    proxy: false,
+    tools: { ffmpeg: "", ffprobe: "" },
+  });
   expect(find(".order-card:last-child").dataset.clip).toBe("6");
 });
 

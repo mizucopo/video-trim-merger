@@ -404,48 +404,15 @@ fn best_stream(streams: &[Value], kind: &str) -> Option<usize> {
         .map(|(position, _, _)| position)
 }
 
-fn executable(name: &str) -> Result<Command, String> {
-    #[cfg(unix)]
-    let executable = ["/opt/homebrew/bin", "/usr/local/bin"]
-        .into_iter()
-        .map(|directory| Path::new(directory).join(name))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(name));
-    // Native PR tests must use the verified tools even on hosts with Homebrew.
-    #[cfg(all(test, unix))]
-    let executable = std::env::var_os("VIDEO_TRIM_TEST_FFMPEG_DIR")
-        .map(|directory| PathBuf::from(directory).join(name))
-        .unwrap_or(executable);
-    #[cfg(windows)]
-    let executable = {
-        let filename = format!("{name}.exe");
-        std::env::var_os("PATH")
-            .as_deref()
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(&filename))
-            .find(|path| path.is_file())
-            .ok_or_else(|| tool_error(name, &io::Error::from(io::ErrorKind::NotFound)))?
-    };
-    let mut command = Command::new(executable);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command.stdin(Stdio::null());
-    Ok(command)
-}
+pub(crate) mod tools;
+use tools::Tool;
 
 pub(crate) fn ffmpeg() -> Result<Command, String> {
-    executable("ffmpeg")
+    Tool::Ffmpeg.command()
 }
 
 pub(crate) fn ffprobe() -> Result<Command, String> {
-    executable("ffprobe")
+    Tool::Ffprobe.command()
 }
 
 pub(crate) fn check_tools() -> Result<(), String> {
@@ -454,9 +421,8 @@ pub(crate) fn check_tools() -> Result<(), String> {
 
 pub(crate) fn check_tools_with_operation(operation: Option<&Operation>) -> Result<(), String> {
     check_cancelled(operation)?;
-    for mut command in [ffprobe()?, ffmpeg()?] {
-        run_tool_check(command.arg("-version"), operation)?;
-    }
+    Tool::Ffprobe.version(operation)?;
+    Tool::Ffmpeg.version(operation)?;
     Ok(())
 }
 
@@ -471,12 +437,9 @@ pub(crate) fn input_options(command: &mut Command) -> &mut Command {
 }
 
 pub(crate) fn tool_error(tool: &str, error: &io::Error) -> String {
-    let setup = if cfg!(target_os = "macos") {
-        "Homebrew で brew install ffmpeg を実行してください。"
-    } else {
-        "FFmpeg と ffprobe をインストールし、PATH に追加してください。"
-    };
-    format!("{tool} を起動できません。{setup}({error})")
+    format!(
+        "{tool} を起動できません。設定の「動画処理」で実行ファイルのパスと実行権限を確認してください。（{error}）"
+    )
 }
 
 pub(crate) fn command_error(tool: &str, output: &[u8]) -> String {
@@ -534,15 +497,31 @@ pub(crate) fn run_streaming<T>(
 pub(crate) fn run_tool_check(
     command: &mut Command,
     operation: Option<&Operation>,
-) -> Result<(), String> {
-    read_process(
-        command,
-        operation,
-        Some(Duration::from_secs(10)),
-        read_bytes,
-        command_error,
-    )
-    .map(|_| ())
+) -> Result<Vec<u8>, String> {
+    check_cancelled(operation)?;
+    // A selected wrapper can leave pipes open in a descendant after the
+    // timeout. Wait only for the process we started and bound diagnostics.
+    let capture = || tempfile::tempfile().map_err(|error| error.to_string());
+    let stdout = capture()?;
+    let stderr = capture()?;
+    let redirect = |file: &File| file.try_clone().map_err(|error| error.to_string());
+    let child = command
+        .stdout(redirect(&stdout)?)
+        .stderr(redirect(&stderr)?)
+        .spawn();
+    let tool = command_name(command);
+    let child = child.map_err(|error| tool_error(tool, &error))?;
+    let status = wait_for_child(child, operation, None, Some(Duration::from_secs(10)))
+        .map_err(|error| format!("{tool}: {error}"))?;
+    check_cancelled(operation)?;
+    let read = |mut file: File| {
+        file.rewind().map_err(|error| error.to_string())?;
+        read_bytes(file.take(8192)).map_err(|error| error.to_string())
+    };
+    if !status.success() {
+        return Err(command_error(tool, &read(stderr)?));
+    }
+    read(stdout)
 }
 
 pub(crate) fn read_process<T, E: From<String>>(
@@ -576,7 +555,8 @@ pub(crate) fn read_with_diagnostics<T, E: From<String>>(
         let stderr = scope.spawn(|| read_bytes(stderr));
         let (read_done, read_status) = mpsc::channel();
         // Cancellation must reach the child even while the caller is blocked on stdout.
-        let watcher = scope.spawn(move || wait_for_child(child, operation, read_status, timeout));
+        let watcher =
+            scope.spawn(move || wait_for_child(child, operation, Some(read_status), timeout));
         let data = read(BufReader::new(stdout));
         let _ = read_done.send(data.is_err());
         let status = watcher
@@ -600,11 +580,10 @@ pub(crate) fn read_with_diagnostics<T, E: From<String>>(
 fn wait_for_child(
     mut child: Child,
     operation: Option<&Operation>,
-    read_status: Receiver<bool>,
+    mut read_status: Option<Receiver<bool>>,
     timeout: Option<Duration>,
 ) -> io::Result<ExitStatus> {
     let started = Instant::now();
-    let mut reading = true;
     loop {
         if operation.is_some_and(Operation::is_cancelled) {
             break;
@@ -614,12 +593,12 @@ fn wait_for_child(
             child.wait()?;
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "FFmpeg の動作確認がタイムアウトしました。",
+                "動作確認がタイムアウトしました。",
             ));
         }
-        if reading {
-            match read_status.recv_timeout(PROCESS_CANCEL_INTERVAL) {
-                Ok(false) => reading = false,
+        if let Some(receiver) = &read_status {
+            match receiver.recv_timeout(PROCESS_CANCEL_INTERVAL) {
+                Ok(false) => read_status = None,
                 Ok(true) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }

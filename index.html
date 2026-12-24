@@ -200,19 +200,114 @@
       </footer>
     </main>
 
-    <section id="settings" class="gui-section" hidden>
-      <label class="settings-option gui-label">
-        GPU支援を使う
-        <input id="settings-use-gpu" type="checkbox" role="switch" disabled />
-      </label>
-      <label class="settings-option gui-label">
-        再エンコードの確認をスキップする
-        <input id="settings-skip-reencode-confirmation" type="checkbox" role="switch" />
-      </label>
-      <label class="settings-option gui-label">
-        処理終了・確認待ちに効果音を鳴らす
-        <input id="settings-completion-sound" type="checkbox" role="switch" />
-      </label>
+    <section id="settings" class="gui-sections" hidden>
+      <section class="gui-section" aria-labelledby="media-tools-heading">
+        <h2 class="gui-heading" id="media-tools-heading">動画処理</h2>
+        <div class="media-tool">
+          <label class="gui-label" for="ffmpeg-path">ffmpeg のパス</label>
+          <div class="media-tool-row">
+            <input
+              id="ffmpeg-path"
+              class="gui-input"
+              type="text"
+              placeholder="空欄で自動検出"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="ffmpeg-path-result"
+            />
+            <button
+              id="browse-ffmpeg"
+              class="gui-button"
+              type="button"
+              aria-label="ffmpeg のパスを参照"
+            >
+              参照…
+            </button>
+            <span class="gui-tip-host">
+              <button
+                id="check-ffmpeg-path"
+                class="gui-button gui-icon"
+                type="button"
+                aria-label="ffmpeg の疎通テスト"
+                aria-describedby="ffmpeg-tip"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M8 2v6m8-6v6M4 8h16M6 8v4a6 6 0 0 0 12 0V8m-6 10v4" />
+                </svg>
+              </button>
+              <span id="ffmpeg-tip" class="gui-tip" role="tooltip">疎通テスト</span>
+            </span>
+          </div>
+          <p id="ffmpeg-path-result" class="gui-note" role="status" hidden></p>
+        </div>
+        <div class="media-tool">
+          <label class="gui-label" for="ffprobe-path">ffprobe のパス</label>
+          <div class="media-tool-row">
+            <input
+              id="ffprobe-path"
+              class="gui-input"
+              type="text"
+              placeholder="空欄で自動検出"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="ffprobe-path-result"
+            />
+            <button
+              id="browse-ffprobe"
+              class="gui-button"
+              type="button"
+              aria-label="ffprobe のパスを参照"
+            >
+              参照…
+            </button>
+            <span class="gui-tip-host">
+              <button
+                id="check-ffprobe-path"
+                class="gui-button gui-icon"
+                type="button"
+                aria-label="ffprobe の疎通テスト"
+                aria-describedby="ffprobe-tip"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M8 2v6m8-6v6M4 8h16M6 8v4a6 6 0 0 0 12 0V8m-6 10v4" />
+                </svg>
+              </button>
+              <span id="ffprobe-tip" class="gui-tip" role="tooltip">疎通テスト</span>
+            </span>
+          </div>
+          <p id="ffprobe-path-result" class="gui-note" role="status" hidden></p>
+        </div>
+      </section>
+      <section class="gui-section">
+        <label class="settings-option gui-label">
+          GPU支援を使う
+          <input id="settings-use-gpu" type="checkbox" role="switch" disabled />
+        </label>
+        <label class="settings-option gui-label">
+          再エンコードの確認をスキップする
+          <input id="settings-skip-reencode-confirmation" type="checkbox" role="switch" />
+        </label>
+        <label class="settings-option gui-label">
+          処理終了・確認待ちに効果音を鳴らす
+          <input id="settings-completion-sound" type="checkbox" role="switch" />
+        </label>
+      </section>
     </section>
 
     <dialog id="result-dialog" class="gui-dialog" aria-labelledby="result-heading">

@@ -5,6 +5,45 @@ use crate::render::tests::fixture;
 use crate::{ExportAttempt, ExportMethod, Pending};
 
 #[test]
+fn settings_show_the_specific_driver_error_or_timeout() {
+    let diagnostic = media::command_error(
+        "ffmpeg",
+        b"[h264_nvenc @ 0x100] Cannot load nvcuda.dll\nError opening encoder",
+    );
+    assert_eq!(probe_failure(diagnostic), "Cannot load nvcuda.dll");
+    let timeout = "FFmpeg の動作確認がタイムアウトしました。";
+    assert_eq!(probe_failure(timeout.into()), timeout);
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and libx264"]
+fn settings_probe_each_encoder_and_report_actual_encoding_failures() {
+    let reports = Video::probe_encoders();
+    let encoders = candidates(std::env::consts::OS);
+    assert_eq!(reports.len(), encoders.len());
+    for ((name, result), encoder) in reports.iter().zip(encoders) {
+        assert_eq!(*name, encoder.name);
+        if let Err(reason) = result {
+            assert!(!reason.is_empty());
+        }
+    }
+
+    // Exercise both outcomes even on hosts with no hardware encoder.
+    let probe = |name| {
+        Hardware {
+            name,
+            options: &[],
+            ..NVENC
+        }
+        .probe(output_command().unwrap(), &PROBE_TARGET, None)
+        .map_err(probe_failure)
+    };
+    probe("libx264").unwrap();
+    let reason = probe("missing_h264_encoder").unwrap_err();
+    assert!(reason.contains("missing_h264_encoder"), "{reason}");
+}
+
+#[test]
 fn only_hardware_failures_are_retried_during_encoding() {
     let video = Video::Gpu(VIDEOTOOLBOX);
     let classify = |line: &str| RenderError::process("ffmpeg", line.as_bytes(), Some(&video));
@@ -421,7 +460,7 @@ fn copied_part_mismatch_stops_after_approved_reencode_and_cleans_up() {
         || ["large.mp4", "small.mp4"].map(|name| std::fs::read(input.path().join(name)).unwrap());
     let originals = read_sources();
     let mut state = crate::AppState {
-        pending: Some(pending),
+        pending: Some((pending, Default::default())),
         ..Default::default()
     };
     let result = state

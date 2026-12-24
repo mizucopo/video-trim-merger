@@ -96,8 +96,8 @@ it("shows the source folder guidance and updates the full path after each select
   expect(info.querySelector("strong")?.textContent).toBe(nextRoot);
   expect(invoke.mock.calls).toEqual([
     ["check_update", { legacySkip: null }],
-    ["gpu_status"],
-    ...Array.from({ length: 4 }, () => ["open_folder"]),
+    ["gpu_status", { tools: { ffmpeg: "", ffprobe: "" } }],
+    ...Array.from({ length: 4 }, () => ["open_folder", { tools: { ffmpeg: "", ffprobe: "" } }]),
   ]);
 });
 

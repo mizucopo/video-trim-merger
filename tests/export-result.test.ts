@@ -94,6 +94,7 @@ function expectPreparation(clips: ClipEdits[] = untrimmedClips, gpuMode = "enabl
   expect(invoke).toHaveBeenCalledWith("prepare_export", {
     clips,
     gpuMode,
+    tools: { ffmpeg: "", ffprobe: "" },
     playSound: false,
     operationId: expect.any(String),
     progress: expect.anything(),
@@ -283,6 +284,7 @@ describe("saving with exclusion edits", () => {
         {
           clips: [...untrimmedClips].reverse(),
           gpuMode: "enabled",
+          tools: { ffmpeg: "", ffprobe: "" },
           playSound: false,
           operationId: expect.any(String),
           progress: expect.anything(),
@@ -582,7 +584,7 @@ describe("GPU assistance", () => {
     expect(find(".app-footer").textContent).not.toContain("GPU支援");
     expectOption(true, false);
     click(".app-header [aria-label=設定]");
-    const section = find(".gui-settings-body .gui-section");
+    const section = find(".gui-settings-body .gui-section:last-child");
     expect(section.querySelector("label")?.textContent.trim()).toBe("GPU支援を使う");
     expect(section.querySelectorAll("input, button")).toHaveLength(3);
     expect(section.querySelector("[role=switch]")).toBe(find("#settings-use-gpu"));
@@ -595,6 +597,125 @@ describe("GPU assistance", () => {
     responses.set("gpu_status", () => gpuAvailable);
     await restart();
     expectOption(true, false);
+  });
+
+  function changePath(tool: string, path: string): void {
+    const input = find<HTMLInputElement>(`#${tool}-path`);
+    input.value = path;
+    input.dispatchEvent(new Event("input"));
+  }
+
+  it("restores the selected pair for media operations, then restores automatic detection on clearing", async () => {
+    toggleGpu();
+    const tools = { ffmpeg: "/Video Tools/ffmpeg", ffprobe: "/Video Tools/ffprobe" };
+    click(".app-header [aria-label=設定]");
+    changePath("ffmpeg", tools.ffmpeg);
+    changePath("ffprobe", tools.ffprobe);
+    expectOption(false, true);
+    await restart();
+    expect(find<HTMLInputElement>("#ffmpeg-path").value).toBe(tools.ffmpeg);
+    expect(find<HTMLInputElement>("#ffprobe-path").value).toBe(tools.ffprobe);
+    await chooseTwoVideos();
+    expectOption(false, false);
+    responses.set("scan_caps", () => ({ clips: [{ id: 0, ranges: [] }] }));
+    await scanVideos();
+    await saveSuccessfully();
+    click("#keep-sources");
+    await expectKept();
+    for (const command of [
+      "gpu_status",
+      "open_folder",
+      "preview_path",
+      "scan_caps",
+      "prepare_export",
+      "refresh_after_export",
+    ]) {
+      expect(invoke).toHaveBeenCalledWith(command, expect.objectContaining({ tools }));
+    }
+    expect(invoke).toHaveBeenCalledWith(
+      "prepare_export",
+      expect.objectContaining({ gpuMode: "off" }),
+    );
+    click(".app-header [aria-label=設定]");
+    changePath("ffmpeg", "");
+    changePath("ffprobe", "");
+    await restart();
+    expect(invoke).toHaveBeenLastCalledWith("gpu_status", { tools: { ffmpeg: "", ffprobe: "" } });
+    expectOption(false, false);
+  });
+
+  it("reports unavailable storage without interrupting every keystroke and uses the in-memory path", async () => {
+    const save = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("Storage unavailable");
+    });
+    click(".app-header [aria-label=設定]");
+    changePath("ffmpeg", "/bin/ff");
+    expect(find(".gui-notice[open]").textContent).toContain("保存できません");
+    click(".gui-notice[open] button");
+    changePath("ffmpeg", "/bin/ffmpeg");
+    expect(document.querySelector(".gui-notice[open]")).toBeNull();
+    save.mockRestore();
+    click(".gui-close");
+    await saveSuccessfully();
+    expect(invoke).toHaveBeenCalledWith(
+      "prepare_export",
+      expect.objectContaining({
+        tools: { ffmpeg: "/bin/ffmpeg", ffprobe: "" },
+      }),
+    );
+  });
+
+  it("notifies before using automatic detection if the saved paths cannot be restored", async () => {
+    window.localStorage.setItem("video-trim-merger.toolPaths", "broken");
+    await restart();
+    expect(find(".gui-notice[open]").textContent).toContain("自動検出");
+    click(".gui-notice[open] button");
+    expect(find<HTMLInputElement>("#ffmpeg-path").value).toBe("");
+  });
+
+  it("discards stale automatic probes and respects a newer manual GPU test", async () => {
+    let finish!: (status: typeof gpuAvailable) => void;
+    responses.set(
+      "gpu_status",
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await restart();
+    click(".app-header [aria-label=設定]");
+    vi.useFakeTimers();
+    try {
+      changePath("ffmpeg", "/bin/a");
+      changePath("ffmpeg", "/bin/b");
+      finish(gpuAvailable);
+      await vi.advanceTimersByTimeAsync(499);
+      expectOption(false, true);
+      expect(invoke).not.toHaveBeenCalledWith("gpu_status", {
+        tools: { ffmpeg: "/bin/a", ffprobe: "" },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(invoke).toHaveBeenLastCalledWith("gpu_status", {
+        tools: { ffmpeg: "/bin/b", ffprobe: "" },
+      });
+      responses.set("check_tool", () => ({
+        message: "FFmpeg 9.1",
+        warning: "GPU 未対応",
+        gpu: unavailable,
+      }));
+      click("#check-ffmpeg-path");
+      await vi.advanceTimersByTimeAsync(0);
+      finish(gpuAvailable);
+      await vi.advanceTimersByTimeAsync(0);
+      expectOption(false, true);
+      responses.set("gpu_status", () => gpuAvailable);
+      changePath("ffprobe", "/bin/c");
+      await vi.advanceTimersByTimeAsync(500);
+      expectOption(true, false);
+      expect(window.localStorage.getItem(preference)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("preserves a legacy opt-out when the startup probe succeeds", async () => {
@@ -1677,7 +1798,11 @@ describe("export cleanup confirmation", () => {
     click("#keep-sources");
     await expectKept();
     expect(document.querySelector(".order-card, #clips input:checked")).toBeNull();
-    expect(invoke).toHaveBeenCalledWith("preview_path", { id: 4, proxy: false });
+    expect(invoke).toHaveBeenCalledWith("preview_path", {
+      id: 4,
+      proxy: false,
+      tools: { ffmpeg: "", ffprobe: "" },
+    });
     expect(find("#player").getAttribute("src")).toContain("?folder=2");
     click(".clip-row input");
     expect(find("#apply-state").textContent).toBe("除外区間なし");
