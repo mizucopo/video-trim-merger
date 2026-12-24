@@ -14,7 +14,8 @@ import {
   type Range,
 } from "./lib/edits";
 
-type Folder = { root: string; clips: Clip[]; warnings: string[] };
+type LibraryUpdate = { clips: Clip[]; warnings: string[] };
+type Folder = LibraryUpdate & { root: string };
 type ScannedClip = { id: number; ranges: Range[]; unscanned?: Range[]; error?: string | null };
 type Scan = { clips: ScannedClip[] };
 type ScanProgress = {
@@ -189,7 +190,7 @@ window.addEventListener(
   { once: true },
 );
 
-let folder: Folder | null = null;
+let folder: string | null = null;
 let clips = new Map<number, Clip>();
 let order: number[] = [];
 let manuallyOrdered = false;
@@ -295,6 +296,10 @@ function showFinalizing(operation: Operation): void {
   status("出力を確定中…");
 }
 
+function isRefresh(command: string): boolean {
+  return command === "refresh_folder" || command === "refresh_after_export";
+}
+
 async function invokeWithProgress<Result>(
   command: string,
   name: string,
@@ -307,7 +312,7 @@ async function invokeWithProgress<Result>(
     phase: "starting",
   };
   activeOperation = operation;
-  const update = progressHandler(command === "refresh_folder" ? "" : selectedVideosDetail());
+  const update = progressHandler(isRefresh(command) ? "" : selectedVideosDetail());
   const progress = new Channel<ProgressUpdate>((value) => {
     // The native picker runs before the backend registers a cancellable operation.
     if (value.stage === "select_destination") {
@@ -332,7 +337,7 @@ async function invokeWithProgress<Result>(
     return await invoke<Result>(command, {
       ...args,
       operationId: operation.id,
-      ...(command === "refresh_folder" ? {} : { playSound: ui.settingsCompletionSound.checked }),
+      ...(isRefresh(command) ? {} : { playSound: ui.settingsCompletionSound.checked }),
       progress,
     });
   } finally {
@@ -364,7 +369,7 @@ async function cancelOperation(): Promise<void> {
     gui.setStopAction(cancelOperation);
     ui.progress.hidden = false;
     ui.progressBar.focus({ preventScroll: true });
-    if (operation.command === "refresh_folder") {
+    if (isRefresh(operation.command)) {
       status();
       refreshError("中止を要求できませんでした", error);
     } else status(`中止を要求できませんでした。\n${String(error)}`, true);
@@ -1139,7 +1144,7 @@ ui.speed.addEventListener("change", () => {
 });
 
 function showFolder(next: Folder): void {
-  folder = next;
+  folder = next.root;
   folderVersion++;
   thumbnailObserver.disconnect();
   thumbnails.clear();
@@ -1528,20 +1533,57 @@ function formatRecord(record: string): string {
   }
 }
 
-function removeMovedClips(ids: number[]): void {
-  const moved = new Set(ids);
-  for (const id of moved) {
-    clips.delete(id);
+function reconcileClips(next: Clip[]): void {
+  // The native refresh only reuses IDs for the same, unchanged file.
+  const updated = new Map(next.map((clip) => [clip.id, clip]));
+  for (const id of clips.keys()) {
+    if (updated.has(id)) continue;
     exclusions.delete(id);
     unappliedExclusions.delete(id);
   }
-  order = order.filter((id) => !moved.has(id));
+  clips = updated;
+  folderVersion++;
+  for (const cache of [thumbnails, thumbnailQueue]) {
+    for (const key of cache.keys()) {
+      if (!clips.has(Number(key.split("-")[0]))) cache.delete(key);
+    }
+  }
+  const previousCount = order.length;
+  order = order.filter((id) => clips.has(id));
   if (!order.length) manuallyOrdered = false;
-  clearAppliedDuration();
+  if (order.length !== previousCount) clearAppliedDuration();
   renderLibrary();
   renderOrder();
-  if (activeId !== null && moved.has(activeId)) {
+  if (!activeClip()) {
     selectClip(order[0] ?? clips.keys().next().value ?? null);
+  } else {
+    ui.previewName.textContent = activeClip()?.relativePath ?? "";
+  }
+}
+
+async function refreshAfterExport(result: SavedExport): Promise<void> {
+  const summary = ui.status.textContent ?? "";
+  showProgress("動画一覧を更新中");
+  try {
+    const next = await invokeWithProgress<LibraryUpdate>(
+      "refresh_after_export",
+      "動画一覧の更新",
+      {},
+    );
+    reconcileClips(next.clips);
+    status(summary);
+    if (next.warnings.length) {
+      refreshError(
+        "書き出しは完了しましたが、一部の動画を確認できませんでした",
+        next.warnings.join("\n"),
+      );
+    }
+  } catch (error) {
+    if (error === "operation_cancelled")
+      status("書き出しは完了しました。動画一覧の更新を中止しました。");
+    else refreshError("書き出しは完了しましたが、動画一覧を更新できませんでした", error);
+  } finally {
+    showProgress("書き出しました。", 100, result.path);
   }
 }
 
@@ -1612,7 +1654,8 @@ async function showExportResult(result: SavedExport): Promise<void> {
         const { movedIds, failures } = await invoke<TrashResult>("trash_export_sources");
         const summary = `${movedIds.length}件の元動画をゴミ箱に移しました。`;
         if (movedIds.length) {
-          removeMovedClips(movedIds);
+          const moved = new Set(movedIds);
+          reconcileClips([...clips.values()].filter((clip) => !moved.has(clip.id)));
           status(summary);
         }
         if (!failures.length) {
@@ -1649,9 +1692,10 @@ async function showExportResult(result: SavedExport): Promise<void> {
   ui.keepSources.focus();
   await closed;
   listeners.abort();
+  await invoke("dismiss_export_result");
+  await refreshAfterExport(result);
   // Only the sources still in the library can be edited after post-export cleanup.
   exportedEdits = JSON.stringify(selectedEdits());
-  await invoke("dismiss_export_result");
 }
 
 const gpuPreferenceKey = "video-trim-merger.useGpu";

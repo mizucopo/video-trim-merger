@@ -69,14 +69,31 @@ impl AppState {
         let root = self
             .source
             .as_ref()
-            .and_then(|source| source.root.as_ref())
+            .ok_or("フォルダを選択してください。")?
+            .checked_root()?
             .ok_or("フォルダを選択してください。")?;
-        // Do not follow a link that replaced the previously selected directory.
-        let current = directory(root)?;
-        if &current != root {
-            return Err("選択したフォルダの場所が変わりました。".into());
-        }
-        self.load_folder(current, Some(operation))
+        self.load_folder(root.to_owned(), Some(operation))
+    }
+
+    fn refresh_after_export(&mut self, operation: &Operation) -> Result<LibraryUpdate, String> {
+        let source = self.source.as_mut().ok_or("元動画がありません。")?;
+        let mut next_id = source.next_id;
+        media::check_tools_with_operation(Some(operation))?;
+        let (clips, warnings) = media::refresh_clips(
+            source.checked_root()?,
+            &source.clips,
+            &mut next_id,
+            operation,
+        )?;
+        let retained: HashSet<_> = clips.iter().map(|clip| clip.id).collect();
+        operation.finish()?;
+        source.previews.retain(|id, _| retained.contains(id));
+        source.thumbnails.retain(|(id, _), _| retained.contains(id));
+        source.next_id = next_id;
+        source.clips.clone_from(&clips);
+        source.warnings.clone_from(&warnings);
+        self.pending = None;
+        Ok(LibraryUpdate { clips, warnings })
     }
 
     fn add_dropped(
@@ -118,6 +135,16 @@ struct Source {
 }
 
 impl Source {
+    fn checked_root(&self) -> Result<Option<&Path>, String> {
+        // Do not follow a link that replaced the previously selected directory.
+        if let Some(root) = &self.root
+            && directory(root)? != *root
+        {
+            return Err("選択したフォルダの場所が変わりました。".into());
+        }
+        Ok(self.root.as_deref())
+    }
+
     fn new(root: Option<PathBuf>, clips: Vec<Clip>, warnings: Vec<String>) -> Result<Self, String> {
         let cache = tempfile::Builder::new()
             .prefix("video-trim-preview-")
@@ -458,23 +485,51 @@ async fn refresh_folder(
     operation_id: String,
     progress: Channel<Progress>,
 ) -> Result<Folder, String> {
+    run_refresh(app, operation_id, progress, AppState::refresh_folder).await
+}
+
+#[derive(Serialize)]
+struct LibraryUpdate {
+    clips: Vec<Clip>,
+    warnings: Vec<String>,
+}
+
+#[tauri::command]
+async fn refresh_after_export(
+    app: AppHandle,
+    operation_id: String,
+    progress: Channel<Progress>,
+) -> Result<LibraryUpdate, String> {
+    run_refresh(app, operation_id, progress, AppState::refresh_after_export).await
+}
+
+async fn run_refresh<T: Send + 'static>(
+    app: AppHandle,
+    operation_id: String,
+    progress: Channel<Progress>,
+    refresh: fn(&mut AppState, &Operation) -> Result<T, String>,
+) -> Result<T, String> {
     spawn_blocking(move || {
         app.state::<Operations>()
             .run(operation_id, Arc::default(), |operation| {
                 let _ = progress.send(Progress::step("動画一覧を更新中", ""));
-                refresh_library(&app.state::<Mutex<AppState>>(), operation)
+                refresh_library(&app.state::<Mutex<AppState>>(), operation, refresh)
             })
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-fn refresh_library(state: &Mutex<AppState>, operation: &Operation) -> Result<Folder, String> {
+fn refresh_library<T>(
+    state: &Mutex<AppState>,
+    operation: &Operation,
+    refresh: fn(&mut AppState, &Operation) -> Result<T, String>,
+) -> Result<T, String> {
     // A preview conversion or thumbnail may still hold the library when refresh starts.
     loop {
         operation.check_cancelled()?;
         match state.try_lock() {
-            Ok(mut state) => return state.refresh_folder(operation),
+            Ok(mut state) => return refresh(&mut state, operation),
             Err(TryLockError::Poisoned(error)) => return Err(error.to_string()),
             Err(TryLockError::WouldBlock) => {
                 std::thread::sleep(std::time::Duration::from_millis(25))
@@ -897,6 +952,7 @@ pub fn run() {
             update_commands::download_update,
             open_folder,
             refresh_folder,
+            refresh_after_export,
             add_dropped_videos,
             cancel_operation,
             scan_caps,

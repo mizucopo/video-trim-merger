@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -985,16 +985,20 @@ pub(crate) fn dropped_clips(
                 continue;
             }
         };
-        let label = video.relative_path.clone();
-        let mut number = 2;
-        while !labels.insert(video.relative_path.clone()) {
-            video.relative_path = format!("{label} ({number})");
-            number += 1;
-        }
+        unique_label(&mut video, &mut labels);
         seen.insert(video.identity.file_key());
         clips.push(video);
     }
     DroppedClips { clips, failures }
+}
+
+fn unique_label(video: &mut Clip, labels: &mut HashSet<String>) {
+    let label = video.relative_path.clone();
+    let mut number = 2;
+    while !labels.insert(video.relative_path.clone()) {
+        video.relative_path = format!("{label} ({number})");
+        number += 1;
+    }
 }
 
 #[cfg(test)]
@@ -1005,6 +1009,32 @@ pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> 
 pub(crate) fn discover_folder(
     root: &Path,
     refresh: Option<&Operation>,
+) -> Result<(Vec<Clip>, Vec<String>), String> {
+    let (mut clips, warnings) = read_folder(root, refresh, None)?;
+    // Manual refresh replaces the entire library, including any drops.
+    // Do not reset edits when every candidate failed to load.
+    if refresh.is_some() && clips.is_empty() && !warnings.is_empty() {
+        return Err(warnings.join("\n"));
+    }
+    for (id, clip) in clips.iter_mut().enumerate() {
+        clip.id = id;
+    }
+    Ok((clips, warnings))
+}
+
+fn search_subfolder(path: &Path, after_export: bool) -> bool {
+    if after_export && cfg!(target_os = "macos") && refresh::system_trash(path) {
+        return false;
+    }
+    !path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(STAGING_PREFIX))
+}
+
+fn read_folder(
+    root: &Path,
+    refresh: Option<&Operation>,
+    previous: Option<&HashMap<&Path, &Clip>>,
 ) -> Result<(Vec<Clip>, Vec<String>), String> {
     let mut folders = vec![root.to_path_buf()];
     let mut warnings = Vec::new();
@@ -1033,32 +1063,39 @@ pub(crate) fn discover_folder(
                 }
             };
             let path = entry.path();
-            let result = (|| -> Result<(), String> {
-                let kind = entry.file_type().map_err(|error| error.to_string())?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if kind.is_dir() && !name.starts_with(STAGING_PREFIX) {
-                    folders.push(path.clone());
-                } else if kind.is_file() && video_candidate(&path) {
-                    clips.push(clip_with_operation(
-                        root,
-                        path.clone(),
-                        clips.len(),
-                        refresh,
-                    )?);
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                // An unreadable entry could be a whole subtree.
+                Err(error) if refresh.is_some() => return Err(error.to_string()),
+                Err(error) => {
+                    warnings.push(format!(
+                        "{}: {error}",
+                        path.strip_prefix(root).unwrap_or(&path).display()
+                    ));
+                    continue;
                 }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                check_cancelled(refresh)?;
-                let path = path.strip_prefix(root).unwrap_or(&path);
-                warnings.push(format!("{}: {error}", path.display()));
+            };
+            if kind.is_dir() && search_subfolder(&path, previous.is_some()) {
+                folders.push(path);
+            } else if kind.is_file() && video_candidate(&path) {
+                let old = previous
+                    .and_then(|clips| clips.get(path.as_path()))
+                    .copied();
+                match refresh::read_video(root, &path, old, refresh) {
+                    Ok(video) => clips.push(video),
+                    Err(error) => {
+                        check_cancelled(refresh)?;
+                        let relative = path.strip_prefix(root).unwrap_or(&path);
+                        warnings.push(format!("{}: {error}", relative.display()));
+                        // A failed probe cannot confirm deletion. Retain the old
+                        // identity so preview and export still verify the original.
+                        if let Some(clip) = old {
+                            clips.push(refresh::cached_video(clip));
+                        }
+                    }
+                }
             }
         }
-    }
-    // Failed reads must not turn a refresh into an apparently empty library.
-    if refresh.is_some() && clips.is_empty() && !warnings.is_empty() {
-        return Err(warnings.join("\n"));
     }
     clips.sort_by(|(left, left_time), (right, right_time)| {
         (left_time.is_none(), left_time, &left.relative_path).cmp(&(
@@ -1067,17 +1104,16 @@ pub(crate) fn discover_folder(
             &right.relative_path,
         ))
     });
-    let clips = clips
-        .into_iter()
-        .enumerate()
-        .map(|(id, (mut clip, _))| {
-            clip.id = id;
-            clip
-        })
-        .collect();
+    let clips = clips.into_iter().map(|(clip, _)| clip).collect();
     warnings.sort();
     Ok((clips, warnings))
 }
+
+mod refresh;
+pub(crate) use refresh::refresh_clips;
+
+#[cfg(test)]
+mod refresh_tests;
 
 #[derive(Clone, Copy)]
 struct Luma {
@@ -1446,7 +1482,7 @@ mod tests {
         );
     }
 
-    fn make_test_video(path: &Path, size: &str) {
+    pub(super) fn make_test_video(path: &Path, size: &str) {
         run(ffmpeg()
             .unwrap()
             .args([
@@ -1473,8 +1509,10 @@ mod tests {
             let pending = &operation;
             let library = &state;
             scope.spawn(move || {
-                send.send(crate::refresh_library(library, pending).err())
-                    .unwrap();
+                send.send(
+                    crate::refresh_library(library, pending, crate::AppState::refresh_folder).err(),
+                )
+                .unwrap();
             });
             assert_eq!(operation.cancel(), CancelStatus::Cancelling);
             let result = receive.recv_timeout(Duration::from_secs(3));

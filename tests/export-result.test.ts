@@ -25,6 +25,20 @@ const result = {
   sources: ["first.mp4", "subfolder/second.mp4"],
   postExportActions: true,
 };
+function video(id: number, relativePath: string) {
+  return {
+    id,
+    name: relativePath.split("/").at(-1),
+    relativePath,
+    duration: 2,
+    width: 160,
+    height: 90,
+    captureDay: null,
+    capturedAt: null,
+  };
+}
+const original = [...result.sources, "unselected.mp4"].map((path, id) => video(id, path));
+const output = video(3, "merged.mp4");
 const retry = {
   kind: "full",
   reason: "再エンコードが必要です。",
@@ -98,7 +112,9 @@ async function saveSuccessfully(): Promise<void> {
 }
 
 async function expectKept(): Promise<void> {
-  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("dismiss_export_result"));
+  await vi.waitFor(() => expect(find<HTMLButtonElement>("#choose-folder").disabled).toBe(false));
+  expect(invoke).toHaveBeenCalledWith("dismiss_export_result");
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "refresh_after_export")).toHaveLength(1);
   expect(dialog("result").open).toBe(false);
   expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
 }
@@ -137,20 +153,11 @@ beforeEach(async () => {
   );
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
-  const clips = [...result.sources, "unselected.mp4"].map((relativePath, id) => ({
-    id,
-    name: relativePath.split("/").at(-1),
-    relativePath,
-    duration: 2,
-    width: 160,
-    height: 90,
-    captureDay: null,
-    capturedAt: null,
-  }));
   responses.clear();
   responses.set("check_update", () => null);
   responses.set("gpu_status", () => gpuAvailable);
-  responses.set("open_folder", () => ({ root, name: "fixtures", clips, warnings: [] }));
+  responses.set("open_folder", () => ({ root, name: "fixtures", clips: original, warnings: [] }));
+  responses.set("refresh_after_export", () => ({ clips: [output, ...original], warnings: [] }));
   responses.set("preview_path", () => `${root}/first.mp4`);
   responses.set("apply_edits", () => 4);
   responses.set("prepare_export", () => ({ reencode: null }));
@@ -1111,6 +1118,24 @@ describe("operation progress and cancellation", () => {
     expect(player.currentTime).toBe(1);
   });
 
+  it("can cancel a post-export refresh without cancelling the saved result", async () => {
+    const pending = suspend("refresh_after_export");
+    responses.set("cancel_operation", () => "cancelling");
+    await saveSuccessfully();
+    click("#keep-sources");
+    await vi.waitFor(() => expect(pending.operationId).toEqual(expect.any(String)));
+    expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(true);
+    pending.progress({ stage: "step", label: "動画一覧を更新中", detail: "" });
+    expect(escape()).toBe(false);
+    click(".gui-confirm[open] .gui-danger");
+    expect(invoke).toHaveBeenCalledWith("cancel_operation", { operationId: pending.operationId });
+    pending.fail("operation_cancelled");
+    await expectKept();
+    expect(find("#status").textContent).toContain("動画一覧の更新を中止");
+    expect(find("#progress-label").textContent).toBe("書き出しました。");
+    expect(document.querySelectorAll("#clips input:checked")).toHaveLength(2);
+  });
+
   it("shows scan targets before the first sample and keeps measured progress across clips", async () => {
     const scan = suspend("scan_caps");
     click("#scan-caps");
@@ -1543,6 +1568,111 @@ describe("operation progress and cancellation", () => {
 });
 
 describe("export cleanup confirmation", () => {
+  it("keeps manual order, preview and unchecked edits when output shifts the rows", async () => {
+    find(".order-card").dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowRight", altKey: true }),
+    );
+    click(".clip-row:last-child input");
+    click(".clip-row:last-child button");
+    click("#add-range");
+    click(".clip-row:last-child input");
+    const player = find<HTMLVideoElement>("#player");
+    player.currentTime = 1;
+    await saveSuccessfully();
+    expect(invoke).not.toHaveBeenCalledWith("refresh_after_export", expect.anything());
+    click("#keep-sources");
+    await expectKept();
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    expect(find(".clip-target").title).toBe("merged.mp4");
+    expect(
+      [...document.querySelectorAll<HTMLInputElement>("#clips input")].map(
+        (input) => input.checked,
+      ),
+    ).toEqual([false, true, true, false]);
+    expect(
+      [...document.querySelectorAll<HTMLElement>(".order-card")].map((row) => row.dataset.clip),
+    ).toEqual(["1", "0"]);
+    expect(find("#preview-name").textContent).toBe("unselected.mp4");
+    expect(player.currentTime).toBe(1);
+    click("#refresh-folder");
+    expect(dialog("confirm").open).toBe(true);
+    click(".gui-confirm[open] [autofocus]");
+    click(".clip-row:last-child input");
+    expect(find("#apply-state").textContent).toBe("除外未適用");
+    click("#apply-edits");
+    expect(invoke).toHaveBeenLastCalledWith("apply_edits", {
+      clips: [
+        untrimmedClips[1],
+        untrimmedClips[0],
+        { id: 2, exclusions: [{ kind: "manual", start: 0, end: 2 }] },
+      ],
+    });
+  });
+
+  it("does not transfer the active clip's edits to a same-name replacement", async () => {
+    trimOneClip();
+    responses.set("refresh_after_export", () => ({ clips: [video(4, "first.mp4")], warnings: [] }));
+    await saveSuccessfully();
+    click("#keep-sources");
+    await expectKept();
+    expect(document.querySelector(".order-card, #clips input:checked")).toBeNull();
+    expect(invoke).toHaveBeenCalledWith("preview_path", { id: 4, proxy: false });
+    expect(find("#player").getAttribute("src")).toContain("?folder=2");
+    click(".clip-row input");
+    expect(find("#apply-state").textContent).toBe("除外区間なし");
+    expect(find<HTMLButtonElement>("#export").disabled).toBe(true);
+  });
+
+  it("removes missing videos from the preview and order after all moves fail", async () => {
+    responses.set("trash_export_sources", () => ({
+      movedIds: [],
+      failures: result.sources.map((name) => ({ name, reason: "見つかりません" })),
+    }));
+    responses.set("refresh_after_export", () => ({ clips: [], warnings: [] }));
+    await saveSuccessfully();
+    click("#trash-sources");
+    await vi.waitFor(() => expect(find("#result-trash-report").hidden).toBe(false));
+    expect(invoke).not.toHaveBeenCalledWith("refresh_after_export", expect.anything());
+    click("#keep-sources");
+    await vi.waitFor(() => expect(find("#library-empty").hidden).toBe(false));
+    expect(document.querySelector(".order-card, .clip-row")).toBeNull();
+    expect(find("#preview-name").textContent).toBe("");
+    expect(find("#player").hasAttribute("src")).toBe(false);
+    expect(find<HTMLButtonElement>("#export").disabled).toBe(true);
+  });
+
+  it("keeps confirmed moves on refresh failure and allows a manual retry", async () => {
+    responses.set("trash_export_sources", () => ({ movedIds: [0, 1], failures: [] }));
+    responses.set("refresh_after_export", () => {
+      throw new Error("接続切れ");
+    });
+    responses.set("refresh_folder", () => ({ root, clips: [output], warnings: [] }));
+    await saveSuccessfully();
+    click("#trash-sources");
+    await vi.waitFor(() => expect(find(".gui-notice[open]").textContent).toContain("接続切れ"));
+    expect(find(".gui-notice[open]").textContent).toContain("書き出しは完了");
+    expect(find("#progress-label").textContent).toBe("書き出しました。");
+    expect(find("#preview-name").textContent).toBe("unselected.mp4");
+    expect(document.querySelectorAll(".clip-row")).toHaveLength(1);
+    click(".gui-notice[open] [autofocus]");
+    click("#refresh-folder");
+    await vi.waitFor(() => expect(find(".clip-target").title).toBe("merged.mp4"));
+  });
+
+  it("shows confirmed changes and reports unavailable clips separately from export", async () => {
+    responses.set("refresh_after_export", () => ({
+      clips: [output, ...original],
+      warnings: ["unselected.mp4 を確認できません"],
+    }));
+    await saveSuccessfully();
+    dialog("result").close();
+    await expectKept();
+    expect(find(".gui-notice[open]").textContent).toContain("unselected.mp4 を確認できません");
+    expect(find("#progress-label").textContent).toBe("書き出しました。");
+    expect(find(".clip-target").title).toBe(output.relativePath);
+    expect(document.querySelectorAll("#clips input:checked")).toHaveLength(2);
+  });
+
   it.each(["unchanged", "selection", "order", "exclusion"])(
     "checks for unsaved changes before refreshing after an export (%s)",
     async (edit) => {
@@ -1627,20 +1757,29 @@ describe("export cleanup confirmation", () => {
 
   it("moves the files only on confirmation and leaves unselected clips in the library", async () => {
     responses.set("trash_export_sources", () => ({ movedIds: [0, 1], failures: [] }));
+    responses.set("refresh_after_export", () => ({
+      clips: [output, ...original.slice(2)],
+      warnings: [],
+    }));
     await saveSuccessfully();
     expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
     click("#trash-sources");
-    await vi.waitFor(() => expect(dialog("result").open).toBe(false));
+    await vi.waitFor(() => expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(false));
+    expect(dialog("result").open).toBe(false);
     expect(invoke.mock.calls.filter(([command]) => command === "trash_export_sources")).toEqual([
       ["trash_export_sources"],
     ]);
     expect(find("#status").textContent).toContain("2件");
     expect(
       [...document.querySelectorAll<HTMLButtonElement>(".clip-target")].map((row) => row.title),
-    ).toEqual(["unselected.mp4"]);
+    ).toEqual(["merged.mp4", "unselected.mp4"]);
   });
 
   it("shows the remaining file and reason when only some moves succeed", async () => {
+    responses.set("refresh_after_export", () => ({
+      clips: [output, ...original.slice(1)],
+      warnings: [],
+    }));
     responses.set("trash_export_sources", () => ({
       movedIds: [0],
       failures: [{ name: "subfolder/second.mp4", reason: "アクセスが拒否されました" }],
@@ -1657,9 +1796,12 @@ describe("export cleanup confirmation", () => {
       [...document.querySelectorAll<HTMLButtonElement>(".clip-target")].map((row) => row.title),
     ).toEqual(["subfolder/second.mp4", "unselected.mp4"]);
     expect(find("#trash-sources").hidden).toBe(true);
+    expect(invoke).not.toHaveBeenCalledWith("refresh_after_export", expect.anything());
     click("#keep-sources");
     expect(dialog("result").open).toBe(false);
     await vi.waitFor(() => expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(false));
+    expect(find(".clip-target").title).toBe("merged.mp4");
+    expect(find(".order-card").dataset.clip).toBe("1");
     responses.set("refresh_folder", () => ({ root, clips: [], warnings: [] }));
     click("#refresh-folder");
     expect(document.querySelector(".gui-confirm[open]")).toBeNull();
@@ -1688,6 +1830,7 @@ describe("export cleanup confirmation", () => {
       expect(find("#status").textContent).toContain("出力の検証に失敗しました"),
     );
     expect(dialog("result").open).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith("refresh_after_export", expect.anything());
     expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
   });
 
@@ -1700,6 +1843,7 @@ describe("export cleanup confirmation", () => {
       expect(find("#status").textContent).toContain("書き出しを取り消しました"),
     );
     expect(dialog("result").open).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith("refresh_after_export", expect.anything());
     expect(invoke).not.toHaveBeenCalledWith("trash_export_sources");
   });
 });
