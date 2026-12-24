@@ -24,6 +24,7 @@ type DropResult = { clips: typeof additions; failures: { name: string; reason: s
 const add = vi.fn<(args: unknown) => DropResult>(() => ({ clips: additions, failures: [] }));
 const preview = vi.fn<(args: unknown) => string>(() => "/preview.mp4");
 const apply = vi.fn<(args: unknown) => number>(() => 37);
+const refresh = vi.fn(() => ({ clips: additions, warnings: [] as string[] }));
 const prepare = vi.fn<(args: unknown) => { reencode: null }>(() => ({ reencode: null }));
 const hit = vi.fn<() => Element | null>();
 
@@ -67,6 +68,8 @@ beforeEach(async () => {
           return preview(args);
         case "apply_edits":
           return apply(args);
+        case "refresh_after_export":
+          return refresh();
         case "prepare_export":
           return prepare(args);
         case "export_video":
@@ -149,8 +152,14 @@ it("previews, trims and exports a batch dropped before choosing a folder", async
   find("#export").click();
   await vi.waitFor(() => expect(find("#result-path").textContent).toBe("/a/merged.mp4"));
   expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ clips }));
+  refresh.mockReturnValueOnce({ clips: additions.slice(0, 1), warnings: [] });
   find("#keep-sources").click();
   await vi.waitFor(() => expect(find<HTMLButtonElement>("#export").disabled).toBe(false));
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(find<HTMLButtonElement>("#refresh-folder").disabled).toBe(true);
+  expect(document.querySelectorAll(".clip-row")).toHaveLength(1);
+  expect(find(".order-card").dataset.clip).toBe("5");
+  expect(find("#apply-state").textContent).toBe("除外適用済み");
 });
 
 it("enables volume after a single drop loads and keeps it across clip changes", async () => {
