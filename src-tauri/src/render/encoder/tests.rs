@@ -684,3 +684,33 @@ fn failed_cpu_retry_stops_after_reusing_verified_parts() {
     assert!(matches!(pending.render, ExportMethod::Partial(_)));
     assert!(pending.video.description().contains("missing_h264_encoder"));
 }
+
+#[test]
+fn losing_the_selected_probe_during_verification_stops_without_a_cpu_retry() {
+    let folder = tempfile::tempdir().unwrap();
+    let probe = folder.path().join("lost ffprobe.exe");
+    let tools: media::tools::ToolPaths = serde_json::from_value(serde_json::json!({
+        "ffmpeg": "", "ffprobe": probe,
+    }))
+    .unwrap();
+    tools.run(|| {
+        for missing in [true, false] {
+            if !missing {
+                fs::write(&probe, b"").unwrap();
+            }
+            let error = verify_output(
+                &folder.path().join("out.mp4"),
+                1.,
+                0,
+                0.,
+                "{}",
+                None,
+                &mut |_| {},
+            )
+            .err()
+            .unwrap();
+            assert!(NVENC.fallback_reason(&error).is_none(), "{error:?}");
+            assert!(matches!(error, RenderError::Stop(_)));
+        }
+    });
+}

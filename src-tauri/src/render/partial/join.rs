@@ -29,8 +29,7 @@ fn last_gop(
             "-i",
         ])
         .arg(left);
-    let data =
-        media::run_with_operation(&mut probe, operation).map_err(RenderError::verification)?;
+    let data = read_verification(&mut probe, operation, media::read_bytes)?;
     let summary: Value = serde_json::from_slice(&data).map_err(|_| invalid())?;
     let key = &summary["packets"][0];
     let start = number(key, "pts_time").ok_or_else(invalid)?;
@@ -72,8 +71,7 @@ pub(super) fn verify(
     let (num, den) = target_fps(target).ok_or_else(invalid)?;
     let step = f64::from(den) / f64::from(num);
     let frames = |path: &Path| {
-        let probe =
-            media::probe_with_operation(path, operation).map_err(RenderError::verification)?;
+        let probe = probe_output(path, operation)?;
         let stream = probe.streams.first().ok_or_else(invalid)?;
         if stream["has_b_frames"] != 0
             || !equal_stream(target, stream, &["codec_name", "width", "height"])
@@ -205,7 +203,7 @@ fn verify_decode(
         "null",
         "-",
     ]);
-    let decoded = media::run_streaming(&mut decode, operation, |reader| {
+    let decoded = read_verification(&mut decode, operation, |reader| {
         let mut decoded = None;
         for line in reader.split(b'\n') {
             if let Some(count) = String::from_utf8_lossy(&line?)
@@ -217,8 +215,7 @@ fn verify_decode(
             }
         }
         Ok(decoded)
-    })
-    .map_err(RenderError::verification)?;
+    })?;
     if decoded != Some(expected) {
         return Err(invalid());
     }

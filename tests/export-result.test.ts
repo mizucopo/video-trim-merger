@@ -687,7 +687,9 @@ describe("GPU assistance", () => {
     vi.useFakeTimers();
     try {
       changePath("ffmpeg", "/bin/a");
+      await vi.advanceTimersByTimeAsync(1000);
       changePath("ffmpeg", "/bin/b");
+      find("#ffmpeg-path").dispatchEvent(new Event("change"));
       finish(gpuAvailable);
       await vi.advanceTimersByTimeAsync(499);
       expectOption(false, true);
@@ -710,6 +712,7 @@ describe("GPU assistance", () => {
       expectOption(false, true);
       responses.set("gpu_status", () => gpuAvailable);
       changePath("ffprobe", "/bin/c");
+      find("#ffprobe-path").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
       await vi.advanceTimersByTimeAsync(500);
       expectOption(true, false);
       expect(window.localStorage.getItem(preference)).toBeNull();

@@ -471,7 +471,7 @@ const thumbnailObserver = new IntersectionObserver((entries) => {
 });
 
 async function queueThumbnail(): Promise<void> {
-  if (busy || thumbnailLoading) return;
+  if (busy || thumbnailLoading || gui.settingsDialog?.open) return;
   const entry = thumbnailQueue.entries().next().value;
   if (!entry) return;
   const [key, request] = entry;
@@ -481,15 +481,17 @@ async function queueThumbnail(): Promise<void> {
     return;
   }
   const version = folderVersion;
+  const tools = toolPaths;
   thumbnailLoading = true;
   let image: string | null = null;
   try {
-    image = convertFileSrc(await invoke<string>("thumbnail", { ...request, tools: toolPaths }));
+    image = convertFileSrc(await invoke<string>("thumbnail", { ...request, tools }));
   } catch {
     // A thumbnail failure does not prevent editing or exporting the clip.
   } finally {
     if (version === folderVersion) {
-      thumbnails.set(key, image);
+      if (!image && tools.ffmpeg !== toolPaths.ffmpeg) thumbnailQueue.set(key, request);
+      else thumbnails.set(key, image);
       if (image) {
         for (const target of document.querySelectorAll<HTMLImageElement>(
           `img[data-thumbnail="${key}"]`,
@@ -1798,14 +1800,32 @@ function readToolPaths(): ToolPaths {
 }
 
 let toolPaths = readToolPaths();
+let editedPaths = toolPaths;
+
+// Never launch an intermediate executable while the user is still typing.
+function applyToolPaths(): void {
+  if (editedPaths === toolPaths) return;
+  const changed = editedPaths.ffmpeg !== toolPaths.ffmpeg;
+  toolPaths = editedPaths;
+  if (changed) {
+    for (const [key, image] of thumbnails) {
+      if (!image) thumbnails.delete(key);
+    }
+    for (const target of document.querySelectorAll("img[data-thumbnail]:not([src])")) {
+      thumbnailObserver.observe(target);
+    }
+  }
+  gpuTimer = window.setTimeout(() => void checkGpu(), 500);
+}
+
 const mediaSettings = mountMediaToolSettings({
   paths: toolPaths,
   onChange(paths) {
-    toolPaths = paths;
+    editedPaths = paths;
     savePreference(toolPathsKey, JSON.stringify(paths), "動画処理");
     setGpuStatus(null);
-    gpuTimer = window.setTimeout(() => void checkGpu(), 500);
   },
+  onApply: applyToolPaths,
   onGpu: setGpuStatus,
 });
 
@@ -1907,6 +1927,8 @@ gui.versionBadge.querySelector("button")?.addEventListener("click", () => {
   refreshUpdater();
 });
 gui.settingsDialog?.addEventListener("close", () => {
+  applyToolPaths();
+  void queueThumbnail();
   requestedInSettings = false;
   refreshUpdater();
 });

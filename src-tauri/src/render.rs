@@ -1038,7 +1038,7 @@ fn encode_part(
         ])
         .arg(path);
     run_with_progress(&mut command, operation, Some(encoding), progress)?;
-    let output = media::probe_with_operation(path, operation).map_err(RenderError::verification)?;
+    let output = probe_output(path, operation)?;
     let actual = output
         .streams
         .first()
@@ -1364,6 +1364,30 @@ fn parse_packets(
     Ok((streams, invalid))
 }
 
+// A missing executable or failed spawn must stop the export. Only a tool that
+// actually ran can report an output mismatch that a new encode might repair.
+fn read_verification<T>(
+    command: &mut Command,
+    operation: Option<&Operation>,
+    read: impl FnOnce(io::BufReader<std::process::ChildStdout>) -> io::Result<T>,
+) -> Result<T, RenderError> {
+    media::read_process(command, operation, None, read, |tool, stderr| {
+        RenderError::verification(media::command_error(tool, stderr))
+    })
+}
+
+fn probe_output(path: &Path, operation: Option<&Operation>) -> Result<media::Probe, RenderError> {
+    check_cancelled(operation)?;
+    let output = read_verification(
+        &mut media::probe_command(path)?,
+        operation,
+        media::read_bytes,
+    )?;
+    let probe = media::parse_probe(path, &output).map_err(RenderError::verification)?;
+    check_cancelled(operation)?;
+    Ok(probe)
+}
+
 fn verify_output(
     path: &Path,
     duration: f64,
@@ -1374,7 +1398,7 @@ fn verify_output(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<media::Probe, RenderError> {
     progress(Progress::Verify);
-    let output = media::probe_with_operation(path, operation).map_err(RenderError::verification)?;
+    let output = probe_output(path, operation)?;
     if output.streams.len() != 1 + audio_tracks
         || number(&output.format, "duration")
             .is_none_or(|actual| (actual - duration).abs() > tolerance)
@@ -1413,7 +1437,7 @@ fn verify_output(
     ]);
     // Some invalid NAL units are silently skipped even under -xerror. Do
     // not publish that copy: retry with source packet/frame diagnostics.
-    let frames = media::run_streaming(&mut decode, operation, |reader| {
+    let frames = read_verification(&mut decode, operation, |reader| {
         let mut frames = None;
         let mut latest = None;
         for line in reader.lines() {
@@ -1431,8 +1455,7 @@ fn verify_output(
             }
         }
         Ok(frames)
-    })
-    .map_err(RenderError::verification)?;
+    })?;
     if check_frames && frames.is_none_or(|n| number(video, "nb_frames") != Some(n as f64)) {
         return Err(RenderError::Invalid(
             "書き出した映像の全フレームを復号できません。".into(),

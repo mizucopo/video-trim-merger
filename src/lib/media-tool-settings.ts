@@ -7,6 +7,7 @@ type CheckResult = { message: string; warning: string | null; gpu: GpuStatus | n
 type Options = {
   paths: ToolPaths;
   onChange: (paths: ToolPaths) => void;
+  onApply: () => void;
   onGpu: (status: GpuStatus | null) => void;
 };
 
@@ -20,7 +21,7 @@ function field(tool: keyof ToolPaths) {
   };
 }
 
-export function mountMediaToolSettings({ paths, onChange, onGpu }: Options) {
+export function mountMediaToolSettings({ paths, onChange, onApply, onGpu }: Options) {
   const fields = [field("ffmpeg"), field("ffprobe")];
   let choosing = false;
 
@@ -45,6 +46,10 @@ export function mountMediaToolSettings({ paths, onChange, onGpu }: Options) {
     }
 
     input.addEventListener("input", edit);
+    input.addEventListener("change", onApply);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) onApply();
+    });
     browse.addEventListener("click", async () => {
       if (choosing) return;
       choosing = true;
@@ -56,6 +61,7 @@ export function mountMediaToolSettings({ paths, onChange, onGpu }: Options) {
         if (path !== null && path !== input.value) {
           input.value = path;
           edit();
+          onApply();
         }
       } catch (error) {
         if (snapshot === paths) show("failed", String(error));
@@ -67,6 +73,7 @@ export function mountMediaToolSettings({ paths, onChange, onGpu }: Options) {
     check.addEventListener("click", async () => {
       // Keep keyboard focus on the plug while suppressing repeated activation.
       if (check.hasAttribute("aria-disabled")) return;
+      onApply();
       check.setAttribute("aria-disabled", "true");
       const snapshot = paths;
       show("pending", "確認中…");

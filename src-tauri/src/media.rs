@@ -479,7 +479,7 @@ pub(crate) fn run_with_operation(
     run_streaming(command, operation, read_bytes)
 }
 
-fn read_bytes(mut stream: impl Read) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bytes(mut stream: impl Read) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     stream.read_to_end(&mut output)?;
     Ok(output)
@@ -631,28 +631,36 @@ pub(crate) fn probe_with_operation(
     operation: Option<&Operation>,
 ) -> Result<Probe, String> {
     check_cancelled(operation)?;
-    let output = run_with_operation(
-        input_options(ffprobe()?.args(["-v", "error"]))
-            .args([
-                "-show_format",
-                "-show_streams",
-                "-show_data_hash",
-                "sha256",
-                "-of",
-                "json",
-                "-i",
-            ])
-            .arg(path),
-        operation,
-    )?;
-    let mut result: Probe = serde_json::from_slice(&output).map_err(|error| error.to_string())?;
+    let output = run_with_operation(&mut probe_command(path)?, operation)?;
+    let result = parse_probe(path, &output)?;
+    check_cancelled(operation)?;
+    Ok(result)
+}
+
+pub(crate) fn probe_command(path: &Path) -> Result<Command, String> {
+    let mut command = ffprobe()?;
+    input_options(command.args(["-v", "error"]))
+        .args([
+            "-show_format",
+            "-show_streams",
+            "-show_data_hash",
+            "sha256",
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(path);
+    Ok(command)
+}
+
+pub(crate) fn parse_probe(path: &Path, output: &[u8]) -> Result<Probe, String> {
+    let mut result: Probe = serde_json::from_slice(output).map_err(|error| error.to_string())?;
     if result.is_mp4_family() {
         let flags = container_metadata(path)
             .map_err(|error| format!("コンテナの付加情報を確認できません。({error})"))?;
         result.has_spatial_boxes = flags.spatial;
         result.has_hdr_boxes = flags.hdr;
     }
-    check_cancelled(operation)?;
     Ok(result)
 }
 

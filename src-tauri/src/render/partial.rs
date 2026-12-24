@@ -1018,11 +1018,16 @@ impl Partial {
             seek.args(["-ss", &format!("{point:.6}"), "-i"])
                 .arg(&path)
                 .args(["-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"]);
-            let result = media::run_with_operation(&mut seek, operation);
-            check_cancelled(operation)?;
-            result.map_err(|error| {
-                RenderError::verification(format!("結合位置のシークを確認できません。{error}"))
-            })?;
+            media::read_process(
+                &mut seek,
+                operation,
+                None,
+                media::read_bytes,
+                |tool, stderr| {
+                    let error = media::command_error(tool, stderr);
+                    RenderError::verification(format!("結合位置のシークを確認できません。{error}"))
+                },
+            )?;
         }
         Ok(Rendered { path, record })
     }

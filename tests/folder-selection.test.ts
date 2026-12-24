@@ -256,3 +256,41 @@ it("confirms selection alone and clears it on success", async () => {
   expect(rescan).toHaveBeenCalledOnce();
   expect(document.querySelector("#clips input:checked, .order-card")).toBeNull();
 });
+
+it("resumes queued thumbnails with the committed path after an in-flight thumbnail fails", async () => {
+  let rejectFirst!: (reason: string) => void;
+  const first = new Promise<string>((_, reject) => {
+    rejectFirst = reject;
+  });
+  const getImage = vi.fn().mockReturnValueOnce(first).mockResolvedValue("/retried.jpg");
+  invoke.mockImplementation(async (command) => {
+    if (command === "open_folder") return folder;
+    if (command === "thumbnail") return getImage();
+    if (command === "preview_path") return "/films/a.mp4";
+    return null;
+  });
+  await import("../src/main");
+  await openFolder();
+  expect(getImage).toHaveBeenCalledOnce();
+  find('button[aria-label="設定"]').click();
+  const path = find<HTMLInputElement>("#ffmpeg-path");
+  path.value = "/incomplete";
+  path.dispatchEvent(new Event("input"));
+  rejectFirst("missing tool");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(getImage).toHaveBeenCalledOnce();
+  path.value = "/bin/ffmpeg";
+  path.dispatchEvent(new Event("input"));
+  find(".gui-close").click();
+  await vi.waitFor(() => {
+    for (const img of document.querySelectorAll("#clips img")) {
+      expect(img.getAttribute("src")).toBe("/retried.jpg");
+    }
+  });
+  expect(invoke).toHaveBeenCalledWith(
+    "thumbnail",
+    expect.objectContaining({
+      tools: { ffmpeg: "/bin/ffmpeg", ffprobe: "" },
+    }),
+  );
+});
