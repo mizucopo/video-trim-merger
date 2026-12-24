@@ -606,6 +606,37 @@ mod tests {
     }
 
     #[test]
+    fn verification_and_cleanup_failures_are_reported_together() {
+        let dir = tempfile::tempdir().unwrap();
+        for cancelled in [false, true] {
+            let staging = tempfile::tempdir_in(dir.path()).unwrap();
+            let path = staging.path().to_owned();
+            fs::remove_dir(&path).unwrap();
+            fs::write(&path, b"replacement").unwrap();
+
+            let operation = Operation::default();
+            if cancelled {
+                operation.cancel();
+            }
+            let reason = "音声設定が一致しません。";
+            let result = crate::finish_verification_failure(staging, &operation, reason.into());
+            let message = match result {
+                Ok(crate::ExportResult::VerificationFailed {
+                    verification_failure,
+                }) if !cancelled => {
+                    assert!(verification_failure.contains(reason));
+                    verification_failure
+                }
+                Err(error) if cancelled => error,
+                _ => panic!("expected verification failure or cancellation with cleanup error"),
+            };
+            assert!(message.contains("一時フォルダを削除できませんでした"));
+            assert!(message.contains(path.to_str().unwrap()));
+            assert_eq!(fs::read(path).unwrap(), b"replacement");
+        }
+    }
+
+    #[test]
     fn reports_a_staging_cleanup_error_even_after_cancellation() {
         let dir = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir_in(dir.path()).unwrap();

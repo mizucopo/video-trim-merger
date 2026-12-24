@@ -36,8 +36,8 @@ pub(crate) struct Approval {
 }
 
 impl Approval {
-    pub(crate) fn requires_reencode(&self) -> bool {
-        matches!(self.kind, "partial" | "full")
+    pub(crate) fn is_partial_reencode(&self) -> bool {
+        self.kind == "partial"
     }
 
     pub(crate) fn blocked(&self) -> bool {

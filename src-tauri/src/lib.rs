@@ -274,27 +274,31 @@ impl Pending {
                 });
                 continue;
             }
-            if let Some(gpu) = gpu {
-                close_staging(gpu)?;
-            }
-            if matches!(error, RenderError::Stop(_)) {
-                return Err(error.message());
-            }
-            let reason = error.message();
-            if matches!(self.render, ExportMethod::Encode(_)) {
-                return Err(reason);
-            }
-            // A multi-clip re-encode has already been approved (manually or
-            // automatically). Stop before even preparing a wider conversion.
-            // Single trims and copy-only adjustments never use that approval.
-            if self.plan.edits.len() > 1
+            // An approved partial re-encode cannot be widened. Single trims
+            // and copy-only adjustments never use that approval.
+            if !matches!(error, RenderError::Stop(_))
+                && self.plan.edits.len() > 1
                 && self
                     .render
                     .approval()
-                    .is_some_and(Approval::requires_reencode)
+                    .is_some_and(Approval::is_partial_reencode)
             {
-                return Ok(ExportAttempt::VerificationFailed(reason));
+                // Clean up the entire staging tree together so a locked GPU
+                // file cannot hide the original verification failure.
+                if let Some(gpu) = gpu {
+                    let _ = gpu.keep();
+                }
+                return Ok(ExportAttempt::VerificationFailed(error.message()));
             }
+            if let Some(gpu) = gpu {
+                close_staging(gpu)?;
+            }
+            if matches!(error, RenderError::Stop(_))
+                || matches!(self.render, ExportMethod::Encode(_))
+            {
+                return Err(error.message());
+            }
+            let reason = error.message();
             verify_sources(&self.plan, &mut report)?;
             report(Progress::step("保存先を確認中", ""));
             self.destination.check()?;
@@ -843,6 +847,25 @@ fn close_staging(staging: TempDir) -> Result<(), String> {
     })
 }
 
+fn finish_verification_failure(
+    staging: TempDir,
+    operation: &Operation,
+    verification_failure: String,
+) -> Result<ExportResult, String> {
+    let cleanup = close_staging(staging);
+    if let Err(cancelled) = operation.finish() {
+        cleanup?;
+        return Err(cancelled);
+    }
+    let verification_failure = match cleanup {
+        Ok(()) => verification_failure,
+        Err(error) => format!("{verification_failure}\n{error}"),
+    };
+    Ok(ExportResult::VerificationFailed {
+        verification_failure,
+    })
+}
+
 #[tauri::command]
 async fn export_video(
     app: AppHandle,
@@ -896,12 +919,8 @@ impl AppState {
         }
         let rendered = match pending.render(staging.path(), operation, &mut report) {
             Ok(ExportAttempt::Rendered(rendered)) => rendered,
-            Ok(ExportAttempt::VerificationFailed(verification_failure)) => {
-                close_staging(staging)?;
-                operation.finish()?;
-                return Ok(ExportResult::VerificationFailed {
-                    verification_failure,
-                });
+            Ok(ExportAttempt::VerificationFailed(reason)) => {
+                return finish_verification_failure(staging, operation, reason);
             }
             Ok(ExportAttempt::Retry(retry)) => {
                 close_staging(staging)?;
