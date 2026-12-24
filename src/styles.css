@@ -663,6 +663,45 @@ video {
   color: var(--gui-primary-hover);
   background: var(--selected);
 }
+.media-tool {
+  display: grid;
+  min-width: 0;
+  gap: var(--gui-gap);
+}
+.media-tool-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--gui-gap);
+}
+.media-tool-row input {
+  min-width: 0;
+}
+.media-tool-row button.gui-button:not(.gui-icon) {
+  padding-inline: var(--gui-gap);
+}
+.media-tool-row button.gui-icon[aria-disabled="true"] {
+  color: var(--gui-disabled);
+  cursor: progress;
+}
+.media-tool-row .gui-tip {
+  right: 0;
+  bottom: calc(100% + var(--gui-gap));
+}
+.media-tool .gui-note {
+  white-space: pre-line;
+}
+.media-tool-warning {
+  display: block;
+  color: var(--gui-warning);
+}
+@media (max-width: 420px) {
+  .media-tool-row {
+    grid-template-columns: 1fr auto;
+  }
+  .media-tool-row input {
+    grid-column: 1 / -1;
+  }
+}
 .settings-option {
   justify-content: space-between;
   cursor: pointer;

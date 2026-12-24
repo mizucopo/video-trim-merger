@@ -2,6 +2,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { createPreviewVolume, mountGui } from "./lib/tauri-gui.js";
+import { mountMediaToolSettings, type ToolPaths } from "./lib/media-tool-settings";
 import { createOrderTooltip } from "./lib/order-tooltip";
 import { startUpdater } from "./lib/updater.js";
 import {
@@ -184,6 +185,7 @@ window.addEventListener(
   "pagehide",
   (event) => {
     if (event.persisted) return;
+    clearTimeout(gpuTimer);
     gui.dispose();
     volume.dispose();
     orderTip.hide();
@@ -337,6 +339,8 @@ async function invokeWithProgress<Result>(
   try {
     return await invoke<Result>(command, {
       ...args,
+      // The native pending export keeps the pair used for its assessment.
+      ...(command === "export_video" ? {} : { tools: toolPaths }),
       operationId: operation.id,
       ...(isRefresh(command) ? {} : { playSound: ui.settingsCompletionSound.checked }),
       progress,
@@ -467,7 +471,7 @@ const thumbnailObserver = new IntersectionObserver((entries) => {
 });
 
 async function queueThumbnail(): Promise<void> {
-  if (busy || thumbnailLoading) return;
+  if (busy || thumbnailLoading || gui.settingsDialog?.open) return;
   const entry = thumbnailQueue.entries().next().value;
   if (!entry) return;
   const [key, request] = entry;
@@ -477,15 +481,17 @@ async function queueThumbnail(): Promise<void> {
     return;
   }
   const version = folderVersion;
+  const tools = toolPaths;
   thumbnailLoading = true;
   let image: string | null = null;
   try {
-    image = convertFileSrc(await invoke<string>("thumbnail", request));
+    image = convertFileSrc(await invoke<string>("thumbnail", { ...request, tools }));
   } catch {
     // A thumbnail failure does not prevent editing or exporting the clip.
   } finally {
     if (version === folderVersion) {
-      thumbnails.set(key, image);
+      if (!image && tools.ffmpeg !== toolPaths.ffmpeg) thumbnailQueue.set(key, request);
+      else thumbnails.set(key, image);
       if (image) {
         for (const target of document.querySelectorAll<HTMLImageElement>(
           `img[data-thumbnail="${key}"]`,
@@ -610,6 +616,7 @@ function handleFileDrag(event: DragDropEvent): void {
   void run("動画を追加しています…", async () => {
     const { clips: added, failures } = await invoke<DropResult>("add_dropped_videos", {
       paths,
+      tools: toolPaths,
     }).catch((error: unknown) => ({
       clips: [],
       failures: paths.map((path) => ({
@@ -1062,7 +1069,7 @@ function previewMessage(message: string): void {
 async function loadPreview(clip: Clip, version: number): Promise<void> {
   previewMessage(proxy ? "再生用のプレビューを準備しています…" : "プレビューを読み込んでいます…");
   try {
-    const path = await invoke<string>("preview_path", { id: clip.id, proxy });
+    const path = await invoke<string>("preview_path", { id: clip.id, proxy, tools: toolPaths });
     // A replacement can have the same path as the video cached by the webview.
     if (version === previewVersion)
       ui.player.src = `${convertFileSrc(path)}?folder=${folderVersion}`;
@@ -1170,7 +1177,7 @@ function showFolder(next: Folder): void {
 
 ui.chooseFolder.addEventListener("click", () => {
   void run("動画一覧を読み込んでいます…", async () => {
-    const next = await invoke<Folder | null>("open_folder");
+    const next = await invoke<Folder | null>("open_folder", { tools: toolPaths });
     if (next) showFolder(next);
     else status();
   });
@@ -1724,6 +1731,7 @@ async function showExportResult(result: SavedExport): Promise<void> {
   exportedEdits = JSON.stringify(selectedEdits());
 }
 
+const toolPathsKey = "video-trim-merger.toolPaths";
 const gpuPreferenceKey = "video-trim-merger.useGpu";
 const skipReencodePreferenceKey = "video-trim-merger.skipReencodeConfirmation";
 const soundPreferenceKey = "video-trim-merger.completionSound";
@@ -1737,10 +1745,17 @@ function readPreference(key: string): boolean | null {
   }
 }
 
-function savePreference(key: string, enabled: boolean, label: string): void {
+let toolSaveFailed = false;
+function savePreference(key: string, value: boolean | string, label: string): void {
   try {
-    window.localStorage.setItem(key, String(enabled));
+    window.localStorage.setItem(key, String(value));
+    if (key === toolPathsKey) toolSaveFailed = false;
   } catch {
+    // A path is saved on every keystroke. Report a continuous outage once.
+    if (key === toolPathsKey) {
+      if (toolSaveFailed) return;
+      toolSaveFailed = true;
+    }
     const notice = gui.notify({
       title: `${label}の設定を保存できませんでした`,
       message: "今回の起動中のみ適用します。",
@@ -1763,6 +1778,63 @@ ui.settingsCompletionSound.addEventListener("change", () => {
 // after a failed probe, which cannot be distinguished from a manual opt-out.
 let gpuPreference = readPreference(gpuPreferenceKey);
 let gpuStatus: GpuStatus | null = null;
+let gpuRevision = 0;
+let gpuTimer: number | undefined;
+
+function readToolPaths(): ToolPaths {
+  const automatic = { ffmpeg: "", ffprobe: "" };
+  try {
+    const saved = window.localStorage.getItem(toolPathsKey);
+    if (saved === null) return automatic;
+    const { ffmpeg, ffprobe } = JSON.parse(saved) as ToolPaths;
+    if (typeof ffmpeg === "string" && typeof ffprobe === "string") return { ffmpeg, ffprobe };
+  } catch {
+    // Report unreadable storage and malformed data in the same way.
+  }
+  const notice = gui.notify({
+    title: "動画処理の設定を読み込めませんでした",
+    message: "実行ファイルを自動検出します。設定の「動画処理」でパスを確認してください。",
+  });
+  notice.addEventListener("close", () => refreshUpdater(), { once: true });
+  return automatic;
+}
+
+let toolPaths = readToolPaths();
+let editedPaths = toolPaths;
+
+// Never launch an intermediate executable while the user is still typing.
+function applyToolPaths(): void {
+  if (editedPaths === toolPaths) return;
+  const changed = editedPaths.ffmpeg !== toolPaths.ffmpeg;
+  toolPaths = editedPaths;
+  if (changed) {
+    for (const [key, image] of thumbnails) {
+      if (!image) thumbnails.delete(key);
+    }
+    for (const target of document.querySelectorAll("img[data-thumbnail]:not([src])")) {
+      thumbnailObserver.observe(target);
+    }
+  }
+  gpuTimer = window.setTimeout(() => void checkGpu(), 500);
+}
+
+const mediaSettings = mountMediaToolSettings({
+  paths: toolPaths,
+  onChange(paths) {
+    editedPaths = paths;
+    savePreference(toolPathsKey, JSON.stringify(paths), "動画処理");
+    setGpuStatus(null);
+  },
+  onApply: applyToolPaths,
+  onGpu: setGpuStatus,
+});
+
+function setGpuStatus(result: GpuStatus | null): void {
+  clearTimeout(gpuTimer);
+  gpuRevision++;
+  gpuStatus = result;
+  renderSettings();
+}
 
 function exportGpuMode(): GpuMode {
   if (gpuPreference === false) return "off";
@@ -1771,6 +1843,7 @@ function exportGpuMode(): GpuMode {
 }
 
 function renderSettings(): void {
+  mediaSettings.setDisabled(busy);
   ui.settingsUseGpu.checked = gpuPreference ?? !!gpuStatus?.available;
   ui.settingsUseGpu.disabled = busy || !gpuStatus?.available;
   ui.settingsSkipReencode.disabled = busy;
@@ -1779,8 +1852,11 @@ function renderSettings(): void {
 }
 
 async function checkGpu(): Promise<void> {
-  gpuStatus = await invoke<GpuStatus>("gpu_status").catch(() => ({ available: false }));
-  renderSettings();
+  const revision = gpuRevision;
+  const result = await invoke<GpuStatus>("gpu_status", { tools: toolPaths }).catch(() => ({
+    available: false,
+  }));
+  if (revision === gpuRevision) setGpuStatus(result);
 }
 
 ui.settingsUseGpu.addEventListener("change", () => {
@@ -1851,6 +1927,8 @@ gui.versionBadge.querySelector("button")?.addEventListener("click", () => {
   refreshUpdater();
 });
 gui.settingsDialog?.addEventListener("close", () => {
+  applyToolPaths();
+  void queueThumbnail();
   requestedInSettings = false;
   refreshUpdater();
 });

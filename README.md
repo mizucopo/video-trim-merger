@@ -21,7 +21,7 @@ Linux x86_64 版は Ubuntu 22.04 でビルドしています。デスクトッ�
 sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
 ```
 
-1. `libx264` を含む FFmpeg と ffprobe をインストールし、`PATH` に追加します。CI では FFmpeg 8.1 系を使用しています。Ubuntu 22.04 標準の FFmpeg 4.4 には一部の書き出し処理で使うオプションがないため、`linux64-gpl` の 8.1 系を利用できます。[FFmpeg Builds の Releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)
+1. `libx264` を含む FFmpeg と ffprobe を用意します。CI では FFmpeg 8.1 系を使用しています。Ubuntu 22.04 標準の FFmpeg 4.4 には一部の書き出し処理で使うオプションがないため、[FFmpeg Builds の Releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases) の `linux64-gpl` の 8.1 系を利用できます。
 2. ZIP を展開し、中の AppImage を `video-trim-merger.AppImage` にリネームします。動画プレビュー用の GStreamer プラグインは同梱されています。
 3. 端末で保存先に移動して起動します。
 
@@ -30,6 +30,8 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
    ./video-trim-merger.AppImage
    ```
 
+自動検出では `/opt/homebrew/bin`、`/usr/local/bin`、`PATH` の順に探します。別の場所に展開した場合は、[設定の「動画処理」](#動画処理の設定と疎通テスト)で実行権限のある `ffmpeg` と `ffprobe` を指定してください。
+
 動画の保存先には、ハードリンクをサポートする Linux のファイルシステム（ext4 など）を用意し、新しいファイル名を指定してください。
 
 [旧 ZIP 版から AppImage への移行ガイド](docs/linux-zip-migration.md)
@@ -37,8 +39,8 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
 ### Windows
 
 1. [FFmpeg Builds の Releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/latest) から、x64 なら `win64-gpl`、ARM64 なら `winarm64-gpl` の ZIP を選んで展開します。GPL ビルドには動画の再エンコードに使う H.264 エンコーダー（`libx264`）が含まれます。
-2. `ffmpeg.exe` と `ffprobe.exe` のある `bin` フォルダを、Windows の環境変数設定でユーザーの `Path` に追加します。新しく開いた PowerShell で `ffmpeg -version` と `ffprobe -version` が実行できることを確認します。
-3. アプリの ZIP を展開し、`video-trim-merger.exe` を開きます。WebView2 Runtime が入っていない場合は、[Microsoft の配布ページ](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/#download)から Evergreen Runtime をインストールします。
+2. アプリの ZIP を展開し、`video-trim-merger.exe` を開きます。WebView2 Runtime が入っていない場合は、[Microsoft の配布ページ](https://developer.microsoft.com/ja-jp/microsoft-edge/webview2/#download)から Evergreen Runtime をインストールします。
+3. [設定の「動画処理」](#動画処理の設定と疎通テスト)で、展開した `bin` 内の `ffmpeg.exe` と `ffprobe.exe` を選びます。すでに `Path` に `bin` の絶対パスを登録してあれば、両方とも空欄で自動検出できます。
 
 動画の読み込みと保存には NTFS のフォルダを使用してください。上書き確認中にファイルの情報が変わるのを防ぐため、保存ダイアログは保存先を Windows の「最近使った項目」に追加しません。
 
@@ -46,10 +48,20 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
 
 1. 動画の読み込みと書き出しに必要な FFmpeg を Homebrew でインストールします。`brew install ffmpeg` で `ffprobe` と H.264 エンコーダー（`libx264`）も利用できます。
 2. ZIP を展開し、`Video Trim Merger.app` を「アプリケーション」フォルダに移してから開きます。
+3. `/opt/homebrew/bin`、`/usr/local/bin`、`PATH` の順に自動検出します。別の配布版を使う場合は、[設定の「動画処理」](#動画処理の設定と疎通テスト)で `ffmpeg` と `ffprobe` を選びます。ファイル選択画面では **⌘⇧G** でフォルダの場所を入力できます。
 
 FFmpeg と ffprobe は同じ配布版の組み合わせで使ってください。Homebrew 版 9.1 で作成した MP4 では、AAC 音声の最後のパケットに再生対象外のサンプルが含まれることがあります。ffprobe が示す破棄サンプル数と音声トラックの終端を超えた分が一致するときだけ、その分を除いて同期を判定します。確認できない場合は、変換を試すか、書き出しを中止します。
 
 配布版はアドホック署名で、Apple の公証を受けていません。macOS が初回起動を止めた場合は、上記の Releases から取得したことを確認し、システム設定の「プライバシーとセキュリティ」で「このまま開く」を選びます。[Apple の起動手順](https://support.apple.com/ja-jp/102445)
+
+### 動画処理の設定と疎通テスト
+
+右上の歯車から **設定 → 動画処理** を開きます。各欄で **参照…** を押すか、実行ファイルの絶対パスを入力します。空白があるパスも引用符なしで入力してください。指定したファイルを実行するため、信頼できる配布元のものを選んでください。
+
+- 変更は自動保存され、再起動後も復元されます。空欄に戻した項目だけ自動検出します。指定したファイルが見つからない場合や起動できない場合は、別のファイルに切り替わりません。
+- 各欄の右端にある **プラグ** を押すと、実際に使うファイルを起動してバージョンを表示します。もう一方の実行に失敗した場合やバージョンが異なる場合は警告が出ます。同じ配布版の組み合わせにそろえてください。
+- **ffmpeg** のテストでは、短い合成映像を使って各方式での変換も試し、利用できる方式と失敗理由を表示します。FFmpeg が正常に起動できても、GPU 支援を利用できない場合があります。その場合、H.264 の再エンコードには CPU を使います。
+- どちらかのパスを変更すると両方の表示を消し、GPU 支援を再確認します。保存済みのオン・オフは維持されます。
 
 ### アプリ内更新
 
