@@ -4,14 +4,57 @@
 
 ## ダウンロードと起動
 
-[GitHub Releases](https://github.com/mizucopo/video-trim-merger/releases) の **Assets** から、お使いの環境に合う配布ファイルを取得してください。古いリリースには macOS 版のみのものがあります。
+Apple Silicon（M シリーズ）の Mac では、[Homebrew でインストール](#macos)できます。
 
-| 対象                              | 配布ファイル                                    |
-| --------------------------------- | ----------------------------------------------- |
-| Linux x86_64                      | `video-trim-merger-<version>-linux-x86_64.zip`  |
-| Windows x64                       | `video-trim-merger-<version>-windows-x64.zip`   |
-| Windows ARM64                     | `video-trim-merger-<version>-windows-arm64.zip` |
-| Apple Silicon（M シリーズ）の Mac | `video-trim-merger-<version>-macos-arm64.zip`   |
+ZIP を使う場合は、[GitHub Releases の最新安定版](https://github.com/mizucopo/video-trim-merger/releases/latest)の **Assets** から、お使いの環境に合うファイルを取得してください。**Source code** にはアプリが入っていません。
+
+| 対象                                          | 配布ファイル                                    |
+| --------------------------------------------- | ----------------------------------------------- |
+| [Linux x86_64](#linux)                        | `video-trim-merger-<version>-linux-x86_64.zip`  |
+| [Windows x64](#windows)                       | `video-trim-merger-<version>-windows-x64.zip`   |
+| [Windows ARM64](#windows)                     | `video-trim-merger-<version>-windows-arm64.zip` |
+| [Mac（Apple Silicon）](#zipapple-silicon-mac) | `video-trim-merger-<version>-macos-arm64.zip`   |
+
+### macOS
+
+#### Homebrew（Apple Silicon Mac）
+
+[Homebrew](https://brew.sh/ja/) を用意し、ターミナルで次のコマンドを実行します。`mizucopo/tap` を追加済みなら 2 行目だけでインストールできます。
+
+```sh
+brew tap mizucopo/tap
+brew install --cask mizucopo/tap/video-trim-merger
+```
+
+信頼の確認を求められたら、[配布元の Cask](https://github.com/mizucopo/homebrew-tap/blob/main/Casks/video-trim-merger.rb) を確認し、表示された `brew trust` の案内に従ってください。
+
+FFmpeg（ffprobe を含む）は Cask の依存関係として自動でインストールされます。別途インストールせずに[初回起動](#初回起動)に進めます。
+
+#### ZIP（Apple Silicon Mac）
+
+1. 動画の読み込みと書き出しに必要な FFmpeg を Homebrew でインストールします。`brew install ffmpeg` で `ffprobe` と H.264 エンコーダー（`libx264`）も利用できます。
+2. ZIP を展開し、`Video Trim Merger.app` を「アプリケーション」フォルダに移します。
+
+#### 初回起動
+
+Finder の「アプリケーション」フォルダから `Video Trim Merger.app` を開きます。
+
+Homebrew 版も ZIP 版もアドホック署名で、Apple の公証を受けていません。開発元を確認できず起動が止まったら、上記の Cask または GitHub Releases から入手したことを確認してください。改ざんされていないと確信できる場合に限り、[Apple の案内](https://support.apple.com/ja-jp/102445)に従い、システム設定の「プライバシーとセキュリティ」で「このまま開く」を選びます。
+
+初期設定では `/opt/homebrew/bin`、`/usr/local/bin`、`PATH` の順に FFmpeg と ffprobe を探します。見つからない場合や別の配布版を使う場合は、右上の歯車から [設定 → 動画処理](#動画処理の設定と疎通テスト)を開き、同じ配布版の `ffmpeg` と `ffprobe` を指定して、各欄のプラグで **疎通テスト** を実行します。
+
+Homebrew 版の両ファイルは `brew --prefix ffmpeg` が返すパスの下の `bin` にあります。ファイル選択画面では **⌘⇧G** でフォルダの場所を入力できます。
+
+動画をそのまま結合するには、**動画一覧** に動画をドロップし、2 本以上にチェックを入れて **名前を付けて保存…** を押します。不要な区間をカットする手順は「[動画を結合する](#動画を結合する)」を参照してください。
+
+#### Homebrew での更新
+
+Homebrew でインストールした場合は、アプリを終了してからターミナルで次のコマンドを実行します。
+
+```sh
+brew update
+brew upgrade --cask mizucopo/tap/video-trim-merger
+```
 
 ### Linux
 
@@ -44,16 +87,6 @@ sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2
 
 動画の読み込みと保存には NTFS のフォルダを使用してください。上書き確認中にファイルの情報が変わるのを防ぐため、保存ダイアログは保存先を Windows の「最近使った項目」に追加しません。
 
-### macOS
-
-1. 動画の読み込みと書き出しに必要な FFmpeg を Homebrew でインストールします。`brew install ffmpeg` で `ffprobe` と H.264 エンコーダー（`libx264`）も利用できます。
-2. ZIP を展開し、`Video Trim Merger.app` を「アプリケーション」フォルダに移してから開きます。
-3. `/opt/homebrew/bin`、`/usr/local/bin`、`PATH` の順に自動検出します。別の配布版を使う場合は、[設定の「動画処理」](#動画処理の設定と疎通テスト)で `ffmpeg` と `ffprobe` を選びます。ファイル選択画面では **⌘⇧G** でフォルダの場所を入力できます。
-
-FFmpeg と ffprobe は同じ配布版の組み合わせで使ってください。Homebrew 版 9.1 で作成した MP4 では、AAC 音声の最後のパケットに再生対象外のサンプルが含まれることがあります。ffprobe が示す破棄サンプル数と音声トラックの終端を超えた分が一致するときだけ、その分を除いて同期を判定します。確認できない場合は、変換を試すか、書き出しを中止します。
-
-配布版はアドホック署名で、Apple の公証を受けていません。macOS が初回起動を止めた場合は、上記の Releases から取得したことを確認し、システム設定の「プライバシーとセキュリティ」で「このまま開く」を選びます。[Apple の起動手順](https://support.apple.com/ja-jp/102445)
-
 ### 動画処理の設定と疎通テスト
 
 右上の歯車から **設定 → 動画処理** を開きます。各欄で **参照…** を押すか、実行ファイルの絶対パスを入力します。空白があるパスも引用符なしで入力してください。指定したファイルを実行するため、信頼できる配布元のものを選んでください。
@@ -65,11 +98,11 @@ FFmpeg と ffprobe は同じ配布版の組み合わせで使ってください�
 
 ### アプリ内更新
 
-**旧 macOS・Linux 版は新しい配布方式のリリースを検出できません。** 初回は [最新安定版の Assets](https://github.com/mizucopo/video-trim-merger/releases/latest) から上表の製品 ZIP を取得し、新しいフォルダに展開します。編集内容を保存して旧版を終了し、各 OS の起動手順に沿って新版に入れ替えてください。Homebrew Cask で導入した場合は引き続き Homebrew で更新できます。
+旧 macOS・Linux 版で新しいリリースを検出できない場合は、[旧版からの移行手順](docs/tauri-updater.md#旧版から初めて移行する利用者へ)を参照してください。
 
-移行後は Windows・macOS・Linux で起動時に新しい安定版を確認します。**設定** の右下にあるバージョンをクリックするか、Tab で選んで Enter または Space を押すと、スキップした版も含めて確認できます。
+Windows・macOS・Linux で起動時に新しい安定版を確認します。**設定** の右下にあるバージョンをクリックするか、Tab で選んで Enter または Space を押すと、スキップした版も含めて確認できます。
 
-**ダウンロード** を押して保存先を選び、保存した ZIP を手動で展開して入れ替えます。**あとで** を選ぶと次回起動時に再確認し、**このバージョンはスキップ** を選ぶと次の新版まで通知を止めます。[更新画面の使い方](docs/tauri-updater.md)
+ZIP 版は **ダウンロード** を押して保存先を選び、保存した ZIP を手動で展開して入れ替えます。**あとで** を選ぶと次回起動時に再確認し、**このバージョンはスキップ** を選ぶと次の新版まで通知を止めます。[更新画面の使い方](docs/tauri-updater.md)
 
 ## ソースから起動
 
@@ -148,6 +181,8 @@ macOS と Windows では、上書きを OS 標準の保存ダイアログで確�
 切り口の変換結果と、コピーを再開する位置から最大 3 フレームをつないで、再生とシークを先に確認します。結合のために変換する区間が 5 秒以上あり、映像と音声の境界が揃う場合は、両端の約 0.5 ～ 2 秒ずつを先に処理し、つなぎ目を確認してから中央を変換します。確認に使った変換済みの映像はそのまま結合し、最後に出力全体も検証します。フレームの並べ替えや音声の補修などで安全に分けられない場合は、元の採用区間単位で処理します。
 
 音声だけの変換で済む場合は映像をコピーします。AAC のつなぎ目に余分なサンプルが入る場合は、音声をつないでから全体を AAC に変換します。映像の切り位置が音声のサンプル境界に合わない場合も、各区間の音声の連続性と映像との同期を確認し、実際のサンプル数に合わせて音声をつなぎます。B フレームを含む映像やトラック構成の違いなどで部分変換や再生・シークを検証できない場合は、全体変換が必要になることがあります。
+
+Homebrew 版 FFmpeg 9.1 で作成した MP4 では、AAC 音声の最後のパケットに再生対象外のサンプルが含まれることがあります。ffprobe が示す破棄サンプル数と音声トラックの終端を超えた分が一致するときだけ、その分を除いて同期を判定します。確認できない場合は、変換を試すか、書き出しを中止します。
 
 音声の末尾がわずかに短い場合は不足分を無音で補います。MP4 の音声トラックの表示時間が記録された AAC より長い場合は、サンプル表と読み取ったパケットの件数、位置、サイズ、時刻を照合します。すべての音声を連続して復号でき、差が末尾だけで既定の補完範囲に収まる場合は、元ファイルのまま結合できます。
 
