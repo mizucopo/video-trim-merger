@@ -6,7 +6,8 @@ Read [project instructions](.codex/project.md) for local requirements. They take
 
 Consult the guides relevant to the task.
 
-- Use [CONTRIBUTING.md](CONTRIBUTING.md) for PRs and publication policy.
+- Before staging or committing, follow the [commit guidelines](docs/agents/commits.md).
+- Use [CONTRIBUTING.md](CONTRIBUTING.md) from the fetched PR base for publication policy.
 - [Tauri checks](.codex/languages/typescript.md) apply to both `src/` and `src-tauri/`, even for Rust-only app changes.
 - [Rust setup](.codex/languages/rust.md) covers the app lockfile in `src-tauri/`.
 - Before changing terminology or architecture, read [the domain guide](docs/agents/domain.md).
@@ -25,9 +26,10 @@ Consult the guides relevant to the task.
 
 ## Pull requests
 
+- When asked only to [create a PR from existing commits](docs/agents/create-pr.md), stop after verifying the PR.
 - For implementation tasks, including issue fixes, prepare the PR and complete review within the authorized scope. Include changes and verification results in the PR body.
 - Issue investigation and triage alone do not require a PR.
-- For authorized work on ordinary PRs and Copier updates, follow the [required Codex review procedure](docs/agents/codex-review.md). Only the required `@codex review` request on the target PR needs no separate confirmation. Other external messages and third-party agent requests require authorization.
+- For authorized implementation work on ordinary PRs and Copier updates, follow the [required Codex review procedure](docs/agents/codex-review.md). Only the required `@codex review` request on the target PR needs no separate confirmation. Other external messages and third-party agent requests require authorization.
 
 ## Delegation
 
