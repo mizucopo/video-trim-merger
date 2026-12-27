@@ -14,9 +14,25 @@ base 側のプロジェクト指示、ブランチ保護・ルールセット、
 - **マージ候補の検査**では、検査した SHA が現在のマージ候補と一致し、第 1 親が最新の base、第 2 親が最新の head であることを確認します。片方でも進めば旧候補の成功は使えません。
 - **Repository Template Policy** は、既定ブランチに導入済みなら同一リポジトリからそのブランチへの PR で必須です。初回導入や移行で新しい検査が head にしかない間は、取得した base で適用される旧検査を含む既存の必須条件を確認します。
 
-現行の Policy はマージ候補の両方の親を照合します。最新の base SHA で動いた `Repository Template Policy PR` または手動の `Repository Template Policy` の実行概要を開き、対象 PR 番号と最新の head SHA に対する `Passed` を確認します。別の PR の成功や `Not checked` は使えません。
+必須の検査がすべて成功するまでレビュー依頼も完了判断も保留します。実行待ち・実行中なら最新の試行を追います。未実行、スキップ、失敗、キャンセルは成功に含めません。
 
-必須の検査がすべて成功するまでレビュー依頼も完了判断も保留します。実行待ち・実行中なら最新の試行を追います。未実行、スキップ、失敗、キャンセルは成功に含めません。必須の Policy の行がない場合や、最新のマージ候補を取得・照合できない場合も、過去の成功で補わず、確認できなかった対象と理由を伝えて停止します。
+### Repository Template Policy の判定
+
+取得した base のルートで、リポジトリと PR 番号を指定します。GitHub API の読み取りには `GH_TOKEN` または認証済みの GitHub CLI を使えます。
+
+```sh
+python3 -I .github/scripts/verify-template-policy.py OWNER/REPO 123
+```
+
+終了コード 0（`Passed`）だけが成功です。自動・手動を通じて最新の試行と検査ジョブが成功し、対象 PR の判定行が 1 件で、最新の head・base・マージ候補の SHA と両親が一致することを照合します。`Passed (batch failed)` は対象 PR の検査が通っても一括実行が失敗したため、終了コードは非ゼロです。
+
+API から直接照合する場合も、`Repository Template Policy PR` または手動の `Repository Template Policy` の `repo-template-policy` ジョブログで同じ条件を確認します。
+
+```text
+repo-template-policy pr=<番号> head=<head SHA> base=<base SHA> merge=<マージ候補 SHA> result=Passed
+```
+
+`Policy violation`、`Not checked`、他の PR や古い差分の成功は使えません。移行中で base が旧版の場合も、適用中の定義とログで対象と最終結果を照合します。特定できなければ対象 PR、確認できた実行、不足情報と理由を報告し、レビュー依頼と完了判断を保留します。
 
 ## レビューの対象と結果を照合する
 

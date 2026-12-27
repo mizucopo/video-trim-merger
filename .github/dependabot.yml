@@ -77,11 +77,6 @@ updates:
           - "*"
     # Shared tools are updated in repo-template and distributed with Copier.
     ignore:
-      - dependency-name: "actions/cache"
-        update-types:
-          - "version-update:semver-major"
-          - "version-update:semver-minor"
-          - "version-update:semver-patch"
       - dependency-name: "actions/checkout"
         update-types:
           - "version-update:semver-major"
@@ -93,11 +88,6 @@ updates:
           - "version-update:semver-minor"
           - "version-update:semver-patch"
       - dependency-name: "actions/download-artifact"
-        update-types:
-          - "version-update:semver-major"
-          - "version-update:semver-minor"
-          - "version-update:semver-patch"
-      - dependency-name: "actions/setup-go"
         update-types:
           - "version-update:semver-major"
           - "version-update:semver-minor"
