@@ -129,6 +129,7 @@ jobs:
 
           check_pr() {
             local number=$1 head=$2 delay candidate parents result=0
+            checked_merge=-
             reason="Base or head changed or could not be read."
             for delay in 0 1 2; do
               if (( delay )); then sleep "$delay"; fi
@@ -138,6 +139,7 @@ jobs:
                   candidate=$(git -C trusted-base rev-parse --verify 'FETCH_HEAD^{commit}') &&
                   parents=$(git -C trusted-base show -s --format='%P' "$candidate") &&
                   [[ "$parents" == "$POLICY_BASE_SHA $head" ]]; then
+                checked_merge=$candidate
                 python -I trusted-base/.github/scripts/check-template-policy.py \
                   --base trusted-base --head trusted-base --head-commit "$candidate" --template canonical-template || result=$?
                 reason="Base or head changed during the check or could not be read."
@@ -164,13 +166,16 @@ jobs:
             result=0
             check_pr "$number" "$head" || result=$?
             case "$result" in
-              0) echo "Passed." >> "$GITHUB_STEP_SUMMARY" ;;
-              3) echo "Policy violation. See the job log for details." >> "$GITHUB_STEP_SUMMARY" ;;
+              0) verdict=Passed; reason="" ;;
+              3) verdict="Policy violation"; reason="See the job log for details." ;;
               *)
+                verdict="Not checked"
                 echo "::error::PR #$number not checked. $reason"
-                echo "Not checked. $reason" >> "$GITHUB_STEP_SUMMARY"
                 ;;
             esac
+            printf '%s.%s\n' "$verdict" "${reason:+ $reason}" >> "$GITHUB_STEP_SUMMARY"
+            printf 'repo-template-policy pr=%s head=%s base=%s merge=%s result=%s\n' \
+              "$number" "$head" "$POLICY_BASE_SHA" "$checked_merge" "$verdict"
             if (( result )); then status=1; fi
             echo '::endgroup::'
           done <<< "$rows"

@@ -1,4 +1,5 @@
 name: Repository Template Policy PR
+run-name: "Repository Template Policy PR #${{ github.event.pull_request.number }}"
 
 on:
   pull_request_target:
