@@ -20,10 +20,11 @@ esac
 case "${1:?}" in
   before)
     bash "$(dirname "$0")/native-release-hook.sh" before
+    required_encoders=(libx264 libx264rgb libx265 aac alac)
     if [[ "$platform" == windows ]]; then
       python -I .github/scripts/install-native-ffmpeg.py \
         --build n8.1.3-1018-g945159fc5b-gpl-8.1 \
-        --encoders libx264 libx264rgb libx265 aac alac
+        --encoders "${required_encoders[@]}"
       exit 0
     fi
     work_root=${RUNNER_TEMP:?}
@@ -49,7 +50,7 @@ case "${1:?}" in
     fi
     "$bin/ffprobe" -version
     encoders=$("$bin/ffmpeg" -hide_banner -encoders)
-    for encoder in libx264 libx264rgb libx265 aac alac; do
+    for encoder in "${required_encoders[@]}"; do
       if ! grep -Eq "[[:space:]]${encoder}[[:space:]]" <<< "$encoders"; then
         echo "FFmpeg encoder missing: $encoder" >&2
         exit 1
