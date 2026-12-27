@@ -7,13 +7,8 @@ case "${NATIVE_PR_TARGET:?}" in
     platform=linux64
     sha256=3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da
     ;;
-  x86_64-pc-windows-msvc)
-    platform=win64
-    sha256=69f58130894c67902d03a475cc3faec8ed621118f803b32a954d430035762264
-    ;;
-  aarch64-pc-windows-msvc)
-    platform=winarm64
-    sha256=2c33782b84f6f6693a6a850a0905cfe570cc49016514c72c4c20b71ae52bfdd8
+  x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
+    platform=windows
     ;;
   aarch64-apple-darwin)
     platform=macarm64
@@ -25,15 +20,17 @@ esac
 case "${1:?}" in
   before)
     bash "$(dirname "$0")/native-release-hook.sh" before
+    if [[ "$platform" == windows ]]; then
+      python -I .github/scripts/install-native-ffmpeg.py \
+        --build n8.1.3-1018-g945159fc5b-gpl-8.1 \
+        --encoders libx264 libx264rgb libx265 aac alac
+      exit 0
+    fi
     work_root=${RUNNER_TEMP:?}
     if [[ "$platform" == macarm64 ]]; then
       url=https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz
     else
       extension=tar.xz
-      if [[ "$platform" == win* ]]; then
-        work_root=$(cygpath -u "$work_root")
-        extension=zip
-      fi
       name="ffmpeg-n8.1.3-1018-g945159fc5b-$platform-gpl-8.1"
       url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/$name.$extension"
     fi
@@ -47,14 +44,8 @@ case "${1:?}" in
       tar -xJf "$archive" -C "$bin" ffmpeg ffprobe
     else
       printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check
-      if [[ "$platform" == win* ]]; then
-        # Windows ships bsdtar with ZIP support. Git Bash need not provide unzip.
-        "$(cygpath -u "${SYSTEMROOT:?}")/System32/tar.exe" -xf "$(cygpath -w "$archive")" \
-          -C "$(cygpath -w "$workspace")" --strip-components=1 '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe'
-      else
-        tar -xJf "$archive" -C "$workspace" --strip-components=1 \
-          "$name/bin/ffmpeg" "$name/bin/ffprobe"
-      fi
+      tar -xJf "$archive" -C "$workspace" --strip-components=1 \
+        "$name/bin/ffmpeg" "$name/bin/ffprobe"
     fi
     "$bin/ffprobe" -version
     encoders=$("$bin/ffmpeg" -hide_banner -encoders)
@@ -64,12 +55,8 @@ case "${1:?}" in
         exit 1
       fi
     done
-    if [[ "$platform" == win* ]]; then
-      cygpath -w "$bin" >> "$GITHUB_PATH"
-    else
-      printf '%s\n' "$bin" >> "$GITHUB_PATH"
-      printf 'VIDEO_TRIM_TEST_FFMPEG_DIR=%s\n' "$bin" >> "$GITHUB_ENV"
-    fi
+    printf '%s\n' "$bin" >> "$GITHUB_PATH"
+    printf 'VIDEO_TRIM_TEST_FFMPEG_DIR=%s\n' "$bin" >> "$GITHUB_ENV"
     ;;
   after)
     cargo test --locked --manifest-path src-tauri/Cargo.toml \
