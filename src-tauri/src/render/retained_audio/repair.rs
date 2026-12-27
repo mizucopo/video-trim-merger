@@ -32,6 +32,7 @@ impl Audio<'_> {
         &self,
         expected: impl ExactSizeIterator<Item = Option<(u64, usize)>>,
         priming: bool,
+        require_complete: bool,
         operation: Option<&Operation>,
         progress: &mut dyn FnMut(Progress),
         detail: &str,
@@ -61,6 +62,11 @@ impl Audio<'_> {
             |reader| match_frames(reader, expected, self.channels, report),
             media::command_error,
         )?;
+        // A matching sample table alone cannot rule out corrupt payloads.
+        // Never treat a failed or shortened frame as part of a verified tail.
+        if require_complete && (!diagnostics.is_empty() || frames.iter().any(|&n| n != AAC_FRAME)) {
+            return Err(INVALID.into());
+        }
         if frames.iter().skip(usize::from(priming)).any(|&n| n == 0)
             && !recovery::decoder_error(&diagnostics)
         {
@@ -243,7 +249,7 @@ fn coverage(frames: &[Frame], interval: Range<u64>) -> Result<Vec<Range<u64>>, S
 pub(super) fn inspect(
     edit: &Edit,
     packets: &[Packet],
-    recovered: Option<recovery::Recovered>,
+    source_end: ReadEnd,
     operation: Option<&Operation>,
     progress: &mut dyn FnMut(Progress),
     detail: &str,
@@ -260,17 +266,19 @@ pub(super) fn inspect(
         let samples = source.decoded(
             packets.iter().map(|p| p.location),
             first.discard,
+            matches!(source_end, ReadEnd::VerifiedTail),
             operation,
             progress,
             detail,
         )?;
         mp4_frames(clip, packets, samples)?
-    } else if recovered.is_some() {
+    } else if matches!(source_end, ReadEnd::Recovered(_)) {
         Vec::new()
     } else {
         return Err(INVALID.into());
     };
-    let stop = recovered.as_ref().map(|_| packets.len() as u64 * AAC_FRAME);
+    let stop =
+        matches!(source_end, ReadEnd::Recovered(_)).then_some(packets.len() as u64 * AAC_FRAME);
     let limit = stop.unwrap_or(end);
     let mut gaps = coverage(&frames, 0..limit)?;
     let failed = frames.iter().any(|frame| frame.decoded == 0);
@@ -305,7 +313,7 @@ pub(super) fn inspect(
             detail,
         )?;
     }
-    if let Some(recovered) = recovered {
+    if let ReadEnd::Recovered(recovered) = source_end {
         let audio = Audio {
             path: recovered.file.path(),
             channels,
@@ -316,6 +324,7 @@ pub(super) fn inspect(
         } else {
             audio.decoded(
                 recovered.locations.iter().copied().map(Some),
+                false,
                 false,
                 operation,
                 progress,

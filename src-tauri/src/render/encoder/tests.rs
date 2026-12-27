@@ -5,6 +5,45 @@ use crate::render::tests::fixture;
 use crate::{ExportAttempt, ExportMethod, Pending};
 
 #[test]
+fn settings_show_the_specific_driver_error_or_timeout() {
+    let diagnostic = media::command_error(
+        "ffmpeg",
+        b"[h264_nvenc @ 0x100] Cannot load nvcuda.dll\nError opening encoder",
+    );
+    assert_eq!(probe_failure(diagnostic), "Cannot load nvcuda.dll");
+    let timeout = "FFmpeg の動作確認がタイムアウトしました。";
+    assert_eq!(probe_failure(timeout.into()), timeout);
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and libx264"]
+fn settings_probe_each_encoder_and_report_actual_encoding_failures() {
+    let reports = Video::probe_encoders();
+    let encoders = candidates(std::env::consts::OS);
+    assert_eq!(reports.len(), encoders.len());
+    for ((name, result), encoder) in reports.iter().zip(encoders) {
+        assert_eq!(*name, encoder.name);
+        if let Err(reason) = result {
+            assert!(!reason.is_empty());
+        }
+    }
+
+    // Exercise both outcomes even on hosts with no hardware encoder.
+    let probe = |name| {
+        Hardware {
+            name,
+            options: &[],
+            ..NVENC
+        }
+        .probe(output_command().unwrap(), &PROBE_TARGET, None)
+        .map_err(probe_failure)
+    };
+    probe("libx264").unwrap();
+    let reason = probe("missing_h264_encoder").unwrap_err();
+    assert!(reason.contains("missing_h264_encoder"), "{reason}");
+}
+
+#[test]
 fn only_hardware_failures_are_retried_during_encoding() {
     let video = Video::Gpu(VIDEOTOOLBOX);
     let classify = |line: &str| RenderError::process("ffmpeg", line.as_bytes(), Some(&video));
@@ -371,7 +410,7 @@ fn missing_staged_file_is_not_a_timing_mismatch() {
 
 #[test]
 #[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
-fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
+fn copied_part_mismatch_stops_after_approved_reencode_and_cleans_up() {
     let input = tempfile::tempdir().unwrap();
     for (name, size) in [("large.mp4", "640x360"), ("small.mp4", "320x180")] {
         crate::render::tests::fixture_with_duration(
@@ -396,7 +435,7 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
     let mut plan = Plan::for_export(&clips, edits, &warnings).unwrap();
     let operation = Operation::default();
     let render = ExportMethod::prepare(&mut plan, &operation, &mut |_| {}).unwrap();
-    let mut pending = Pending {
+    let pending = Pending {
         plan,
         destination: Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
         render,
@@ -417,14 +456,35 @@ fn copied_part_mismatch_requests_approval_without_disabling_gpu() {
             .iter()
             .any(|line| line.contains("large.mp4 の映像"))
     );
-    let stage = tempfile::tempdir().unwrap();
-    let result = pending
-        .render(stage.path(), &operation, |event| {
+    let read_sources =
+        || ["large.mp4", "small.mp4"].map(|name| std::fs::read(input.path().join(name)).unwrap());
+    let originals = read_sources();
+    let mut state = crate::AppState {
+        pending: Some((pending, Default::default())),
+        ..Default::default()
+    };
+    let result = state
+        .export_video(&operation, false, true, |event| {
             assert!(!matches!(event, Progress::GpuUnavailable { .. }));
         })
         .unwrap();
-    assert!(matches!(result, ExportAttempt::Retry(_)));
-    assert!(matches!(pending.render, ExportMethod::Encode(_)));
+    let crate::ExportResult::VerificationFailed {
+        verification_failure,
+    } = &result
+    else {
+        panic!("a failed partial re-encode must not offer a full conversion")
+    };
+    assert!(
+        verification_failure.contains("音声"),
+        "{verification_failure}"
+    );
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        serde_json::json!({ "verificationFailure": verification_failure })
+    );
+    assert!(state.pending.is_none() && state.saved.is_none());
+    assert_eq!(std::fs::read_dir(input.path()).unwrap().count(), 2);
+    assert_eq!(originals, read_sources());
 }
 
 #[test]
@@ -554,7 +614,7 @@ fn late_encoder_failure_keeps_both_checked_edges_for_the_cpu_retry() {
 
 #[test]
 #[ignore = "requires local FFmpeg with H.264 encoder"]
-fn full_retry_forgets_partial_reuse_but_preserves_gpu_failure() {
+fn failed_cpu_retry_stops_after_reusing_verified_parts() {
     let input = tempfile::tempdir().unwrap();
     // The first part can be copied. Neither the unavailable device nor
     // the normal CPU encoder can match its reference-frame configuration.
@@ -617,11 +677,40 @@ fn full_retry_forgets_partial_reuse_but_preserves_gpu_failure() {
         })
         .unwrap();
     assert!(events.borrow().iter().any(|msg| msg.contains("再利用")));
-    let ExportAttempt::Retry(full) = result else {
-        panic!("expected wider conversion")
+    let ExportAttempt::VerificationFailed(reason) = result else {
+        panic!("a CPU fallback must not reset approval")
     };
-    assert_eq!(full.kind, "full");
-    assert!(!full.changes.iter().any(|s| s.contains("再利用")));
+    assert!(!reason.is_empty());
+    assert!(matches!(pending.render, ExportMethod::Partial(_)));
     assert!(pending.video.description().contains("missing_h264_encoder"));
-    assert!(!pending.video.description().contains("再利用"));
+}
+
+#[test]
+fn losing_the_selected_probe_during_verification_stops_without_a_cpu_retry() {
+    let folder = tempfile::tempdir().unwrap();
+    let probe = folder.path().join("lost ffprobe.exe");
+    let tools: media::tools::ToolPaths = serde_json::from_value(serde_json::json!({
+        "ffmpeg": "", "ffprobe": probe,
+    }))
+    .unwrap();
+    tools.run(|| {
+        for missing in [true, false] {
+            if !missing {
+                fs::write(&probe, b"").unwrap();
+            }
+            let error = verify_output(
+                &folder.path().join("out.mp4"),
+                1.,
+                0,
+                0.,
+                "{}",
+                None,
+                &mut |_| {},
+            )
+            .err()
+            .unwrap();
+            assert!(NVENC.fallback_reason(&error).is_none(), "{error:?}");
+            assert!(matches!(error, RenderError::Stop(_)));
+        }
+    });
 }

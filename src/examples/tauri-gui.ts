@@ -1,3 +1,5 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { startUpdater } from "../lib/updater.js";
 import { createApiKeyField, createPreviewVolume, mountGui } from "../lib/tauri-gui.js";
 
 const options = new URLSearchParams(location.search);
@@ -62,6 +64,25 @@ const gui = mountGui({
   ...(options.has("no-settings") ? {} : { settings }),
 });
 
+// Exercise the real updater without a network request, a saved skip or a file dialog.
+mockIPC((command) => {
+  if (command !== "check_update") return null;
+  switch (options.get("update")) {
+    case "available":
+      return { rid: 1, currentVersion: gui.version, version: "1.3.0", skipped: true };
+    case "error":
+      throw new Error("Offline");
+    default:
+      return null;
+  }
+});
+const refreshUpdater = startUpdater(
+  () => !stop.hidden || !!document.querySelector(".gui-confirm[open], .gui-notice[open]"),
+  { gui },
+);
+// Dialog close events do not bubble.
+document.addEventListener("close", refreshUpdater, true);
+
 const about = settings.querySelector<HTMLButtonElement>("#about")!;
 about.addEventListener("click", () => {
   // WebKit does not focus buttons on pointer clicks. Restore focus here on dismissal.
@@ -103,6 +124,7 @@ function startConversion() {
   start.hidden = true;
   stop.hidden = false;
   stop.focus();
+  refreshUpdater();
 
   const timer = setInterval(() => {
     progress.value++;
@@ -117,6 +139,7 @@ function startConversion() {
     stop.hidden = true;
     start.hidden = false;
     if (!gui.settingsDialog?.open) start.focus();
+    refreshUpdater();
   }
   gui.setStopAction(() => finish("変換を中止しました"));
 }

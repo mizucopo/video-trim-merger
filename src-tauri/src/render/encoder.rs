@@ -101,21 +101,33 @@ pub(crate) struct Target<'a> {
     pub(super) in_band: bool,
 }
 
+// There is no selected clip at startup or in settings. Recheck the actual
+// output format when exporting.
+const PROBE_TARGET: Target<'static> = Target {
+    width: 1280,
+    height: 720,
+    fps: (30, 1),
+    partial: None,
+    in_band: false,
+};
+
+fn probe_failure(error: String) -> String {
+    // command_error puts the first FFmpeg diagnostic after a generic heading.
+    // Launch errors and timeouts already have a specific single-line message.
+    let reason = error.lines().nth(1).unwrap_or(&error);
+    let reason = reason
+        .split_once("] ")
+        .filter(|(prefix, detail)| prefix.contains(" @ ") && !detail.is_empty())
+        .map_or(reason, |(_, detail)| detail);
+    reason.chars().take(180).collect()
+}
+
 impl Video {
     pub(crate) fn available_encoder() -> Result<&'static str, String> {
-        media::check_tools()?;
-        // No clip is selected at startup. Check the device with a common
-        // SDR format, then recheck the approved output format at export.
-        let target = Target {
-            width: 1280,
-            height: 720,
-            fps: (30, 1),
-            partial: None,
-            in_band: false,
-        };
+        media::tools::Tool::Ffmpeg.version(None)?;
         match Self::select(
             GpuMode::Enabled,
-            Some(target),
+            Some(PROBE_TARGET),
             &Operation::default(),
             &mut |_| {},
         )? {
@@ -123,6 +135,18 @@ impl Video {
             Self::Fallback(reason) => Err(reason),
             _ => unreachable!("an enabled probe always has a video target"),
         }
+    }
+
+    pub(crate) fn probe_encoders() -> Vec<(&'static str, Result<(), String>)> {
+        candidates(std::env::consts::OS)
+            .iter()
+            .map(|candidate| {
+                let result = output_command()
+                    .and_then(|command| candidate.probe(command, &PROBE_TARGET, None))
+                    .map_err(probe_failure);
+                (candidate.name, result)
+            })
+            .collect()
     }
 
     pub(crate) fn unavailable_reason(&self) -> Option<String> {
@@ -169,31 +193,14 @@ impl Video {
                 "コピーする映像との互換性を確認できません。".into(),
             ));
         }
-        // Exercise the installed FFmpeg, driver and requested settings. An
-        // encoder listed by -encoders may have no usable hardware at runtime.
         let mut unavailable = Vec::new();
         for &candidate in candidates(std::env::consts::OS) {
             operation.check_cancelled()?;
             progress(Progress::step("GPU支援をテスト中", candidate.name));
-            let video = Self::Gpu(candidate);
-            let mut command = output_command()?;
-            video.device(&mut command);
-            let input = format!(
-                "color=size={}x{}:rate={}/{}",
-                target.width, target.height, target.fps.0, target.fps.1
-            );
-            command.args(["-f", "lavfi", "-i", &input, "-frames:v", "3", "-an"]);
-            if let Some(upload) = video.upload().strip_prefix(',') {
-                command.args(["-vf", upload]);
-            }
-            video.configure(&mut command, target.partial);
-            let result = media::run_tool_check(
-                command.args(["-abort_on", "empty_output", "-f", "null", "-"]),
-                Some(operation),
-            );
+            let result = candidate.probe(output_command()?, &target, Some(operation));
             operation.check_cancelled()?;
             if result.is_ok() {
-                return Ok(video);
+                return Ok(Self::Gpu(candidate));
             }
             unavailable.push(candidate.name);
         }
@@ -409,6 +416,31 @@ fn storage_error(log: &str) -> bool {
 }
 
 impl Hardware {
+    // An encoder listed by -encoders may have no usable hardware at runtime.
+    fn probe(
+        self,
+        mut command: Command,
+        target: &Target<'_>,
+        operation: Option<&Operation>,
+    ) -> Result<(), String> {
+        let video = Video::Gpu(self);
+        video.device(&mut command);
+        let input = format!(
+            "color=size={}x{}:rate={}/{}",
+            target.width, target.height, target.fps.0, target.fps.1
+        );
+        command.args(["-f", "lavfi", "-i", &input, "-frames:v", "3", "-an"]);
+        if let Some(upload) = video.upload().strip_prefix(',') {
+            command.args(["-vf", upload]);
+        }
+        video.configure(&mut command, target.partial);
+        media::run_tool_check(
+            command.args(["-abort_on", "empty_output", "-f", "null", "-"]),
+            operation,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn fallback_reason(&self, error: &RenderError) -> Option<String> {
         let reason = match error {
             RenderError::Hardware(_) => "映像のエンコードに失敗しました。",

@@ -14,10 +14,11 @@ mod update_policy;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use destination::{Destination, directory, suggested_name};
 use edit::{ClipEdits, Plan};
+use media::tools::ToolPaths;
 use media::{Clip, Span};
 use operation::{CancelStatus, Operation, Operations};
 use post_export::{SavedExport, TrashResult};
@@ -31,26 +32,84 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct AppState {
     source: Option<Source>,
-    pending: Option<Pending>,
+    pending: Option<(Pending, ToolPaths)>,
     saved: Option<SavedExport>,
 }
 
 impl AppState {
+    fn load_folder(
+        &mut self,
+        root: PathBuf,
+        refresh: Option<&Operation>,
+    ) -> Result<Folder, String> {
+        media::check_tools_with_operation(refresh)?;
+        let (clips, warnings) = media::discover_folder(&root, refresh)?;
+        let response = Folder {
+            name: root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            root: root.clone(),
+            clips: clips.clone(),
+            warnings: warnings.clone(),
+        };
+        let source = Source::new(Some(root), clips, warnings)?;
+        if let Some(operation) = refresh {
+            // An accepted cancellation must never leave the UI and native cache out of sync.
+            operation.finish()?;
+        }
+        *self = Self {
+            source: Some(source),
+            ..Self::default()
+        };
+        Ok(response)
+    }
+
+    fn refresh_folder(&mut self, operation: &Operation) -> Result<Folder, String> {
+        let root = self
+            .source
+            .as_ref()
+            .ok_or("フォルダを選択してください。")?
+            .checked_root()?
+            .ok_or("フォルダを選択してください。")?;
+        self.load_folder(root.to_owned(), Some(operation))
+    }
+
+    fn refresh_after_export(&mut self, operation: &Operation) -> Result<LibraryUpdate, String> {
+        let source = self.source.as_mut().ok_or("元動画がありません。")?;
+        let mut next_id = source.next_id;
+        media::check_tools_with_operation(Some(operation))?;
+        let (clips, warnings) = media::refresh_clips(
+            source.checked_root()?,
+            &source.clips,
+            &mut next_id,
+            operation,
+        )?;
+        let retained: HashSet<_> = clips.iter().map(|clip| clip.id).collect();
+        operation.finish()?;
+        source.previews.retain(|id, _| retained.contains(id));
+        source.thumbnails.retain(|(id, _), _| retained.contains(id));
+        source.next_id = next_id;
+        source.clips.clone_from(&clips);
+        source.warnings.clone_from(&warnings);
+        self.pending = None;
+        Ok(LibraryUpdate { clips, warnings })
+    }
+
     fn add_dropped(
         &mut self,
         paths: Vec<PathBuf>,
         allowed: impl Fn(&Path) -> bool,
     ) -> Result<media::DroppedClips, String> {
+        media::check_tools()?;
         let (root, existing, next_id) = match &self.source {
             Some(source) => (
                 source.root.as_deref(),
                 source.clips.as_slice(),
                 source.next_id,
             ),
-            None => {
-                media::check_tools()?;
-                (None, &[][..], 0)
-            }
+            None => (None, &[][..], 0),
         };
         let added = media::dropped_clips(root, existing, next_id, paths, allowed);
         if let Some(source) = &mut self.source {
@@ -75,6 +134,16 @@ struct Source {
 }
 
 impl Source {
+    fn checked_root(&self) -> Result<Option<&Path>, String> {
+        // Do not follow a link that replaced the previously selected directory.
+        if let Some(root) = &self.root
+            && directory(root)? != *root
+        {
+            return Err("選択したフォルダの場所が変わりました。".into());
+        }
+        Ok(self.root.as_deref())
+    }
+
     fn new(root: Option<PathBuf>, clips: Vec<Clip>, warnings: Vec<String>) -> Result<Self, String> {
         let cache = tempfile::Builder::new()
             .prefix("video-trim-preview-")
@@ -119,6 +188,7 @@ struct Pending {
 enum ExportAttempt {
     Rendered(render::Rendered),
     Retry(Approval),
+    VerificationFailed(String),
 }
 
 fn verify_sources(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
@@ -203,16 +273,31 @@ impl Pending {
                 });
                 continue;
             }
+            // An approved partial re-encode cannot be widened. Single trims
+            // and copy-only adjustments never use that approval.
+            if !matches!(error, RenderError::Stop(_))
+                && self.plan.edits.len() > 1
+                && self
+                    .render
+                    .approval()
+                    .is_some_and(Approval::is_partial_reencode)
+            {
+                // Clean up the entire staging tree together so a locked GPU
+                // file cannot hide the original verification failure.
+                if let Some(gpu) = gpu {
+                    let _ = gpu.keep();
+                }
+                return Ok(ExportAttempt::VerificationFailed(error.message()));
+            }
             if let Some(gpu) = gpu {
                 close_staging(gpu)?;
             }
-            if matches!(error, RenderError::Stop(_)) {
+            if matches!(error, RenderError::Stop(_))
+                || matches!(self.render, ExportMethod::Encode(_))
+            {
                 return Err(error.message());
             }
             let reason = error.message();
-            if matches!(self.render, ExportMethod::Encode(_)) {
-                return Err(reason);
-            }
             verify_sources(&self.plan, &mut report)?;
             report(Progress::step("保存先を確認中", ""));
             self.destination.check()?;
@@ -379,6 +464,11 @@ async fn operation_task<T: sound::Completion + Send + 'static>(
 }
 
 #[tauri::command]
+fn play_confirmation_sound() {
+    sound::play(sound::Sound::Success);
+}
+
+#[tauri::command]
 fn cancel_operation(app: AppHandle, operation_id: String) -> CancelStatus {
     // Cancellation must not wait for the task's AppState lock.
     app.state::<Operations>().cancel(&operation_id)
@@ -393,8 +483,8 @@ struct Folder {
 }
 
 #[tauri::command]
-async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
-    task(app, |app, state| {
+async fn open_folder(app: AppHandle, tools: ToolPaths) -> Result<Option<Folder>, String> {
+    task(app, move |app, state| {
         let Some(picked) = app
             .dialog()
             .file()
@@ -404,36 +494,90 @@ async fn open_folder(app: AppHandle) -> Result<Option<Folder>, String> {
             return Ok(None);
         };
         let root = directory(&picked.into_path().map_err(|error| error.to_string())?)?;
-        media::check_tools()?;
-        let (clips, warnings) = media::discover(&root)?;
-        let response = Folder {
-            name: root
-                .file_name()
-                .unwrap_or(root.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
-            root: root.clone(),
-            clips: clips.clone(),
-            warnings: warnings.clone(),
-        };
-        *state = AppState {
-            source: Some(Source::new(Some(root), clips, warnings)?),
-            ..AppState::default()
-        };
-        Ok(Some(response))
+        tools.run(|| state.load_folder(root, None)).map(Some)
     })
     .await
 }
 
 #[tauri::command]
+async fn refresh_folder(
+    app: AppHandle,
+    tools: ToolPaths,
+    operation_id: String,
+    progress: Channel<Progress>,
+) -> Result<Folder, String> {
+    run_refresh(app, tools, operation_id, progress, AppState::refresh_folder).await
+}
+
+#[derive(Serialize)]
+struct LibraryUpdate {
+    clips: Vec<Clip>,
+    warnings: Vec<String>,
+}
+
+#[tauri::command]
+async fn refresh_after_export(
+    app: AppHandle,
+    tools: ToolPaths,
+    operation_id: String,
+    progress: Channel<Progress>,
+) -> Result<LibraryUpdate, String> {
+    run_refresh(
+        app,
+        tools,
+        operation_id,
+        progress,
+        AppState::refresh_after_export,
+    )
+    .await
+}
+
+async fn run_refresh<T: Send + 'static>(
+    app: AppHandle,
+    tools: ToolPaths,
+    operation_id: String,
+    progress: Channel<Progress>,
+    refresh: fn(&mut AppState, &Operation) -> Result<T, String>,
+) -> Result<T, String> {
+    spawn_blocking(move || {
+        app.state::<Operations>()
+            .run(operation_id, Arc::default(), |operation| {
+                let _ = progress.send(Progress::step("動画一覧を更新中", ""));
+                tools.run(|| refresh_library(&app.state::<Mutex<AppState>>(), operation, refresh))
+            })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn refresh_library<T>(
+    state: &Mutex<AppState>,
+    operation: &Operation,
+    refresh: fn(&mut AppState, &Operation) -> Result<T, String>,
+) -> Result<T, String> {
+    // A preview conversion or thumbnail may still hold the library when refresh starts.
+    loop {
+        operation.check_cancelled()?;
+        match state.try_lock() {
+            Ok(mut state) => return refresh(&mut state, operation),
+            Err(TryLockError::Poisoned(error)) => return Err(error.to_string()),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
+        }
+    }
+}
+
+#[tauri::command]
 async fn add_dropped_videos(
     app: AppHandle,
+    tools: ToolPaths,
     paths: Vec<PathBuf>,
 ) -> Result<media::DroppedClips, String> {
     task(app, move |app, state| {
         // Tauri grants the dropped paths to the asset scope before dispatching the drop.
         let scope = app.asset_protocol_scope();
-        state.add_dropped(paths, |path| scope.is_allowed(path))
+        tools.run(|| state.add_dropped(paths, |path| scope.is_allowed(path)))
     })
     .await
 }
@@ -455,6 +599,7 @@ struct ScannedClip {
 #[tauri::command]
 async fn scan_caps(
     app: AppHandle,
+    tools: ToolPaths,
     operation_id: String,
     ids: Vec<usize>,
     play_sound: bool,
@@ -462,6 +607,9 @@ async fn scan_caps(
 ) -> Result<Scan, String> {
     operation_task(app, operation_id, play_sound, move |state, operation| {
         let source = state.source.as_ref().ok_or("動画を追加してください。")?;
+        tools
+            .clone()
+            .run(|| media::check_tools_with_operation(Some(operation)))?;
         let mut seen = HashSet::new();
         let clips = ids
             .into_iter()
@@ -489,17 +637,19 @@ async fn scan_caps(
             };
             report(None);
             let mut processed = 0.0;
-            let scan = media::scan_caps(
-                clip,
-                Some(operation),
-                |seconds| {
-                    processed = seconds;
-                    report(Some(seconds));
-                },
-                &mut |update| {
-                    let _ = progress.send(update);
-                },
-            );
+            let scan = tools.clone().run(|| {
+                media::scan_caps(
+                    clip,
+                    Some(operation),
+                    |seconds| {
+                        processed = seconds;
+                        report(Some(seconds));
+                    },
+                    &mut |update| {
+                        let _ = progress.send(update);
+                    },
+                )
+            });
             operation.check_cancelled()?;
             let outcome = match scan {
                 Ok(scan) => ScannedClip {
@@ -531,7 +681,12 @@ async fn scan_caps(
 }
 
 #[tauri::command]
-async fn preview_path(app: AppHandle, id: usize, proxy: bool) -> Result<PathBuf, String> {
+async fn preview_path(
+    app: AppHandle,
+    tools: ToolPaths,
+    id: usize,
+    proxy: bool,
+) -> Result<PathBuf, String> {
     task(app, move |app, state| {
         let source = state.source.as_mut().ok_or("動画を追加してください。")?;
         let clip = source.clip(id)?;
@@ -542,7 +697,7 @@ async fn preview_path(app: AppHandle, id: usize, proxy: bool) -> Result<PathBuf,
             path.clone()
         } else {
             let path = source.cache.path().join(format!("preview-{id}.mp4"));
-            if let Err(error) = media::preview(clip, &path) {
+            if let Err(error) = tools.run(|| media::preview(clip, &path)) {
                 let _ = fs::remove_file(&path);
                 return Err(error);
             }
@@ -555,7 +710,12 @@ async fn preview_path(app: AppHandle, id: usize, proxy: bool) -> Result<PathBuf,
 }
 
 #[tauri::command]
-async fn thumbnail(app: AppHandle, id: usize, time: f64) -> Result<PathBuf, String> {
+async fn thumbnail(
+    app: AppHandle,
+    tools: ToolPaths,
+    id: usize,
+    time: f64,
+) -> Result<PathBuf, String> {
     task(app, move |app, state| {
         let source = state.source.as_mut().ok_or("動画を追加してください。")?;
         let clip = source.clip(id)?;
@@ -571,7 +731,7 @@ async fn thumbnail(app: AppHandle, id: usize, time: f64) -> Result<PathBuf, Stri
             .cache
             .path()
             .join(format!("thumbnail-{id}-{millis}.jpg"));
-        if let Err(error) = media::thumbnail(clip, millis as f64 / 1000.0, &path) {
+        if let Err(error) = tools.run(|| media::thumbnail(clip, millis as f64 / 1000.0, &path)) {
             let _ = fs::remove_file(&path);
             return Err(error);
         }
@@ -606,8 +766,8 @@ struct GpuStatus {
 }
 
 #[tauri::command]
-async fn gpu_status() -> Result<GpuStatus, String> {
-    spawn_blocking(move || match Video::available_encoder() {
+async fn gpu_status(tools: ToolPaths) -> Result<GpuStatus, String> {
+    spawn_blocking(move || match tools.run(Video::available_encoder) {
         Ok(name) => GpuStatus {
             available: true,
             message: name.into(),
@@ -630,7 +790,7 @@ struct Assessment {
 
 #[tauri::command]
 async fn prepare_export(
-    app: AppHandle,
+    tools: ToolPaths,
     window: WebviewWindow,
     operation_id: String,
     clips: Vec<ClipEdits>,
@@ -638,6 +798,7 @@ async fn prepare_export(
     play_sound: bool,
     progress: Channel<Progress>,
 ) -> Result<Option<Assessment>, String> {
+    let app = window.app_handle().clone();
     task_with_sound(app, play_sound, move |app, state, operation| {
         state.pending = None;
         state.saved = None;
@@ -659,9 +820,13 @@ async fn prepare_export(
         operations.run(operation_id, operation, |operation| {
             verify_sources(&plan, &mut report)?;
             report(Progress::step("保存先を確認中", ""));
-            destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
-            let render = ExportMethod::prepare(&mut plan, operation, &mut report)?;
-            let video = render.select_video(gpu_mode, operation, &mut report)?;
+            let (render, video) = tools.clone().run(|| {
+                media::check_tools_with_operation(Some(operation))?;
+                destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
+                let render = ExportMethod::prepare(&mut plan, operation, &mut report)?;
+                let video = render.select_video(gpu_mode, operation, &mut report)?;
+                Ok::<_, String>((render, video))
+            })?;
             let pending = Pending {
                 plan,
                 destination,
@@ -675,7 +840,7 @@ async fn prepare_export(
             };
             operation.finish()?;
             if !assessment.reencode.as_ref().is_some_and(Approval::blocked) {
-                state.pending = Some(pending);
+                state.pending = Some((pending, tools));
             }
             Ok(Some(assessment))
         })
@@ -686,6 +851,9 @@ async fn prepare_export(
 #[derive(Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
 enum ExportResult {
+    VerificationFailed {
+        verification_failure: String,
+    },
     Retry {
         retry: Approval,
         gpu_unavailable: Option<String>,
@@ -710,6 +878,25 @@ fn close_staging(staging: TempDir) -> Result<(), String> {
     })
 }
 
+fn finish_verification_failure(
+    staging: TempDir,
+    operation: &Operation,
+    verification_failure: String,
+) -> Result<ExportResult, String> {
+    let cleanup = close_staging(staging);
+    if let Err(cancelled) = operation.finish() {
+        cleanup?;
+        return Err(cancelled);
+    }
+    let verification_failure = match cleanup {
+        Ok(()) => verification_failure,
+        Err(error) => format!("{verification_failure}\n{error}"),
+    };
+    Ok(ExportResult::VerificationFailed {
+        verification_failure,
+    })
+}
+
 #[tauri::command]
 async fn export_video(
     app: AppHandle,
@@ -720,19 +907,31 @@ async fn export_video(
     progress: Channel<Progress>,
 ) -> Result<ExportResult, String> {
     operation_task(app, operation_id, play_sound, move |state, operation| {
-        state.saved = None;
-        let mut report = |update| {
+        state.export_video(operation, reencode, partial.unwrap_or_default(), |update| {
             let _ = progress.send(update);
-        };
+        })
+    })
+    .await
+}
+
+impl AppState {
+    fn export_video(
+        &mut self,
+        operation: &Operation,
+        reencode: bool,
+        partial: bool,
+        mut report: impl FnMut(Progress),
+    ) -> Result<ExportResult, String> {
+        self.saved = None;
         report(Progress::step("保存先を確認中", ""));
-        let mut pending = state
+        let (mut pending, tools) = self
             .pending
             .take()
             .ok_or("先に保存先を選択してください。")?;
         if matches!(pending.render, ExportMethod::Encode(_)) != reencode
             || (matches!(pending.render, ExportMethod::Partial(_))
                 && pending.render.approval().is_some())
-                != partial.unwrap_or_default()
+                != partial
         {
             return Err("再エンコードの変更内容を確認してください。".into());
         }
@@ -749,14 +948,21 @@ async fn export_video(
                 retry: false,
             });
         }
-        let rendered = match pending.render(staging.path(), operation, report) {
+        // Approval, retries and verification use the pair from prepare_export.
+        let attempt = tools
+            .clone()
+            .run(|| pending.render(staging.path(), operation, &mut report));
+        let rendered = match attempt {
             Ok(ExportAttempt::Rendered(rendered)) => rendered,
+            Ok(ExportAttempt::VerificationFailed(reason)) => {
+                return finish_verification_failure(staging, operation, reason);
+            }
             Ok(ExportAttempt::Retry(retry)) => {
                 close_staging(staging)?;
                 operation.finish()?;
                 let gpu_unavailable = pending.video.unavailable_reason();
                 if !retry.blocked() {
-                    state.pending = Some(pending);
+                    self.pending = Some((pending, tools));
                 }
                 return Ok(ExportResult::Retry {
                     retry,
@@ -779,10 +985,9 @@ async fn export_video(
             sources: saved.source_names(),
             post_export_actions: cfg!(target_os = "macos"),
         };
-        state.saved = Some(saved);
+        self.saved = Some(saved);
         Ok(result)
-    })
-    .await
+    }
 }
 
 #[tauri::command]
@@ -838,12 +1043,17 @@ pub fn run() {
             update_commands::skip_update,
             update_commands::download_update,
             open_folder,
+            refresh_folder,
+            refresh_after_export,
             add_dropped_videos,
             cancel_operation,
+            play_confirmation_sound,
             scan_caps,
             preview_path,
             thumbnail,
             apply_edits,
+            media::tools::choose_tool,
+            media::tools::check_tool,
             gpu_status,
             prepare_export,
             export_video,

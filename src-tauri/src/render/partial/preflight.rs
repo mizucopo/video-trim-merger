@@ -331,8 +331,7 @@ impl Partial {
         operation: Option<&Operation>,
         on_time: impl FnMut(f64),
     ) -> Result<Checked, RenderError> {
-        let probe =
-            media::probe_with_operation(path, operation).map_err(RenderError::verification)?;
+        let probe = probe_output(path, operation)?;
         self.check_streams(&probe, true)?;
         let indexes = (0..=self.audio.len()).map(Some).collect::<Vec<_>>();
         let packets = packet_tracks_with_progress(path, &indexes, true, operation, on_time)?;

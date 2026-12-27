@@ -139,30 +139,38 @@ pub struct Update {
     rid: ResourceId,
     current_version: String,
     version: String,
+    skipped: bool,
 }
 
 #[tauri::command]
-pub async fn check_update(webview: Webview, legacy_skip: Option<String>) -> Option<Update> {
+pub async fn check_update(
+    webview: Webview,
+    legacy_skip: Option<String>,
+) -> Result<Option<Update>, &'static str> {
     if webview.label() != "main" {
-        return None;
+        return Err(UNAVAILABLE);
     }
-    let release = latest(&client().ok()?).await.ok()?;
+    let release = latest(&client()?).await?;
     if release.draft || release.prerelease {
-        return None;
+        return Err(UNAVAILABLE);
     }
     let app = webview.app_handle();
-    let offer = UpdateOffer::new(app, &release.tag_name, legacy_skip.as_deref())?;
+    let Some(offer) = UpdateOffer::new(app, &release.tag_name, legacy_skip.as_deref())? else {
+        return Ok(None);
+    };
     let current_version = app.package_info().version.to_string();
     let version = offer.version().to_owned();
+    let skipped = offer.skipped;
     let rid = webview.resources_table().add(Pending {
         offer,
         cancelled: watch::Sender::new(false),
     });
-    Some(Update {
+    Ok(Some(Update {
         rid,
         current_version,
         version,
-    })
+        skipped,
+    }))
 }
 
 fn pending(webview: &Webview, rid: ResourceId) -> Result<Arc<Pending>, &'static str> {

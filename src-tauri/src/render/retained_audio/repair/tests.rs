@@ -43,8 +43,12 @@ fn audio_progress_counts_only_inspected_packets_before_a_bad_frame() {
 }
 
 fn fixture(path: &Path, audio_duration: &str, no_edit_list: bool) {
-    let mut command = output_command().unwrap();
     let video = if no_edit_list { "2.56" } else { "2" };
+    fixture_with_duration(path, video, audio_duration, no_edit_list);
+}
+
+fn fixture_with_duration(path: &Path, video: &str, audio_duration: &str, no_edit_list: bool) {
+    let mut command = output_command().unwrap();
     command.args([
         "-f",
         "lavfi",
@@ -125,6 +129,95 @@ fn read_repaired(edit: &Edit, suffix: &Suffix) -> Vec<i16> {
         .copied()
         .map(i16::from_le_bytes)
         .collect()
+}
+
+// 118 complete units end 62.667 ms before the video. Reproduce the metadata
+// when ffprobe's initial probe ends before the first AAC unit, independently
+// of the installed FFmpeg version and probe-size defaults.
+fn short_tail_plan(path: &Path) -> Plan {
+    let mut plan = plan(path);
+    let audio = &mut plan.edits[0].clip.probe.streams[1];
+    assert_eq!(audio["nb_frames"], "118");
+    audio["profile"] = "unknown".into();
+    audio["duration"] = "2.580000".into();
+    audio["duration_ts"] = 123_840.into();
+    plan
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn exports_all_recorded_aac_without_recovery_when_only_the_probe_runs_long() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("tail.mp4");
+    fixture_with_duration(&path, "2.58", "2.496", true);
+    let mut plan = short_tail_plan(&path);
+    let edit = &plan.edits[0];
+    let suffix = super::super::for_full(edit, None, &mut |_| {}, "test")
+        .unwrap()
+        .unwrap();
+    assert_eq!(suffix.stop, None);
+    assert_eq!(suffix.gaps.len(), 1);
+    assert_eq!(suffix.gaps[0], 120_832..123_840);
+    let pcm = read_repaired(edit, &suffix);
+    let original = media::run(
+        output_command()
+            .unwrap()
+            .arg("-i")
+            .arg(&path)
+            .args(["-map", "0:a", "-ac", "1", "-f", "s16le", "-"]),
+    )
+    .unwrap();
+    assert_eq!(original.len(), 120_832 * 2);
+    assert!(
+        pcm[..120_832]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .eq(original)
+    );
+    assert!(pcm[120_832..].iter().all(|&sample| sample == 0));
+
+    let output = tempfile::tempdir().unwrap();
+    let partial = Partial::new(&mut plan, "test".into(), None, &mut |_| {}).unwrap();
+    assert_eq!(partial.approval.as_ref().unwrap().silenced_ranges, 1);
+    partial
+        .render(&plan, output.path(), &Video::Copy, None, |_| {})
+        .unwrap();
+    plan.edits[0].clip.verify().unwrap();
+}
+
+#[test]
+#[ignore = "requires local FFmpeg with H.264 and AAC encoders"]
+fn short_probe_difference_never_excuses_missing_corrupt_or_mismatched_units() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("tail.mp4");
+    fixture_with_duration(&path, "2.58", "2.496", true);
+    let plan = short_tail_plan(&path);
+    let edit = &plan.edits[0];
+    let packets = packet_tracks(&path, &[Some(1)], false, None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let check = |packets: &[Packet], stream: &Value| {
+        assert!(super::super::inspect(edit, stream, packets, None, &mut |_| {}, "test").is_err());
+    };
+    let audio = edit.clip.audio().unwrap();
+    check(&packets[..117], audio);
+    let mut gap = packets.clone();
+    gap[30].pts += 1. / 48_000.;
+    check(&gap, audio);
+    let mut mismatch = packets.clone();
+    mismatch[117].location.as_mut().unwrap().1 -= 1;
+    check(&mismatch, audio);
+    let mut overlong = audio.clone();
+    overlong["duration"] = "2.62".into();
+    check(&packets, &overlong);
+
+    let mut data = fs::read(&path).unwrap();
+    let (offset, size) = packets[40].location.unwrap();
+    data[offset as usize..offset as usize + size].fill(255);
+    fs::write(&path, data).unwrap();
+    let damaged = short_tail_plan(&path);
+    assert!(super::super::for_full(&damaged.edits[0], None, &mut |_| {}, "test").is_err());
 }
 
 #[test]

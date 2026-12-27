@@ -7,6 +7,12 @@ const AAC_FRAME: u64 = 1024;
 
 mod repair;
 
+enum ReadEnd {
+    Normal,
+    VerifiedTail,
+    Recovered(recovery::Recovered),
+}
+
 // MP4 trims the last decoded AAC frame at the end of the track only.
 // A short packet inside a join still decodes to a full 1024 samples.
 pub(super) fn partial_aac_frame<'a>(
@@ -208,6 +214,24 @@ fn truncated(stream: &Value, packets: &[Packet], read_end: f64, origin: f64) -> 
         || number(stream, "nb_frames").is_some_and(|count| count > packets.len() as f64)
 }
 
+// If the first AAC packet lies beyond ffprobe's initial probe, its reported
+// duration can be the movie duration. Bound both that discrepancy and the
+// padding needed by the last retained span with the ordinary tail policy.
+fn verified_tail(edit: &Edit, stream: &Value, packets: &[Packet]) -> bool {
+    number(stream, "start_time") == Some(0.)
+        && number(stream, "nb_frames") == Some(packets.len() as f64)
+        && declared_end(stream).is_some_and(|end| {
+            tail_padding(
+                0.,
+                end,
+                packets.iter().map(|p| (p.pts, p.length, p.discard)),
+            )
+            .is_ok()
+        })
+        && clock(stream, packets, *edit.kept.last().unwrap()).is_ok()
+        && recovery::complete(&edit.clip, packets)
+}
+
 fn supported(clip: &Clip, stream: &Value) -> bool {
     let channels = match (
         stream["channels"].as_u64(),
@@ -305,41 +329,40 @@ pub(super) fn inspect(
     let clip = &edit.clip;
     let origin = clip.video_start();
     let kept_end = origin + edit.kept.last().unwrap().end;
-    let Some(last) = packets.last() else {
-        if !supported(clip, stream) {
-            return Err("音声パケットを取得できません。".into());
-        }
-        let end = round_to_samples(kept_end).div_ceil(AAC_FRAME) as usize;
-        let recovered = recovery::recover(clip, 0, end, operation, progress, detail)?;
-        return repair::inspect(edit, packets, Some(recovered), operation, progress, detail)
-            .map(|suffix| (None, suffix));
-    };
-    let read_end = last.pts + last.length;
+    let read_end = packets.last().map_or(origin, |last| last.pts + last.length);
     let truncated = truncated(stream, packets, read_end, origin);
     if supported(clip, stream) {
-        let recovered = if truncated && kept_end > read_end + 0.000_001 {
+        let source_end = if packets.is_empty() || (truncated && kept_end > read_end + 0.000_001) {
             if packets.iter().enumerate().any(|(i, p)| {
                 p.discard
                     || p.skip_samples != 0
+                    || p.pts < 0.
                     || round_to_samples(p.pts) != i as u64 * AAC_FRAME
                     || round_to_samples(p.length) != AAC_FRAME
             }) {
                 return Err("読み出しが止まった位置と AAC のサンプル時刻が一致しません。".into());
             }
-            let end = round_to_samples(kept_end).div_ceil(AAC_FRAME) as usize;
-            Some(recovery::recover(
-                clip,
-                packets.len(),
-                end,
-                operation,
-                progress,
-                detail,
-            )?)
+            if verified_tail(edit, stream, packets) {
+                ReadEnd::VerifiedTail
+            } else {
+                let end = round_to_samples(kept_end).div_ceil(AAC_FRAME) as usize;
+                ReadEnd::Recovered(recovery::recover(
+                    clip,
+                    packets.len(),
+                    end,
+                    operation,
+                    progress,
+                    detail,
+                )?)
+            }
         } else {
-            None
+            ReadEnd::Normal
         };
-        return repair::inspect(edit, packets, recovered, operation, progress, detail)
+        return repair::inspect(edit, packets, source_end, operation, progress, detail)
             .map(|suffix| (None, suffix));
+    }
+    if packets.is_empty() {
+        return Err("音声パケットを取得できません。".into());
     }
     let mut tail = None;
     let mut report = counted_progress(

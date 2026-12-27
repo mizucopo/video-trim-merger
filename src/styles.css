@@ -33,7 +33,7 @@ input,
 select {
   font: inherit;
 }
-button:where(:not(.gui-button)),
+:where(.app-shell) button:where(:not(.gui-button)),
 select,
 input:not([type="range"], [type="checkbox"]) {
   min-height: 34px;
@@ -50,11 +50,11 @@ select {
 button {
   cursor: pointer;
 }
-button:where(:not(.gui-button)):hover:enabled,
+:where(.app-shell) button:where(:not(.gui-button)):hover:enabled,
 select:hover:not(:disabled) {
   background: var(--selected);
 }
-button:where(:not(.gui-button)):disabled,
+:where(.app-shell) button:where(:not(.gui-button)):disabled,
 input:not([type="range"], [type="checkbox"]):disabled,
 select:disabled {
   background: var(--gui-surface);
@@ -154,7 +154,21 @@ input[type="range"] {
   min-height: 0;
 }
 .library .panel-heading {
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px var(--gui-gap) 3px 14px;
   border-bottom: 1px solid var(--gui-line);
+}
+#refresh-folder {
+  border: none;
+  background: transparent;
+}
+#refresh-folder:enabled {
+  color: var(--gui-help);
+}
+#refresh-folder:hover:enabled {
+  color: var(--gui-primary-hover);
+  background: var(--gui-surface);
 }
 .library-body {
   flex: 1 1 0;
@@ -202,6 +216,26 @@ input[type="range"] {
 .clip-row.current {
   background: var(--selected);
   box-shadow: inset 3px 0 var(--gui-primary);
+}
+/* WKWebView can keep the inactive window's gray checkmark after a scan. */
+@media not (forced-colors: active) {
+  .clip-row input[type="checkbox"]:enabled:checked {
+    appearance: none;
+    display: grid;
+    place-content: center;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: var(--gui-primary);
+  }
+  .clip-row input[type="checkbox"]:enabled:checked::before {
+    content: "";
+    width: 6px;
+    height: 11px;
+    border: solid var(--gui-on-color);
+    border-width: 0 2px 2px 0;
+    transform: translateY(-1px) rotate(36deg);
+  }
 }
 .clip-target {
   flex: 1;
@@ -576,6 +610,14 @@ video {
   color: var(--gui-muted);
   position: absolute;
   left: calc(100% + 3px);
+  pointer-events: none;
+}
+.gui-tip.order-tip:not([hidden]) {
+  display: block;
+  position: fixed;
+  z-index: 4;
+  max-width: min(32rem, calc(100vw - 2 * var(--gui-gap)));
+  white-space: pre-wrap;
 }
 .order-card[aria-current="true"] {
   border-color: var(--gui-primary);
@@ -621,6 +663,45 @@ video {
   color: var(--gui-primary-hover);
   background: var(--selected);
 }
+.media-tool {
+  display: grid;
+  min-width: 0;
+  gap: var(--gui-gap);
+}
+.media-tool-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--gui-gap);
+}
+.media-tool-row input {
+  min-width: 0;
+}
+.media-tool-row button.gui-button:not(.gui-icon) {
+  padding-inline: var(--gui-gap);
+}
+.media-tool-row button.gui-icon[aria-disabled="true"] {
+  color: var(--gui-disabled);
+  cursor: progress;
+}
+.media-tool-row .gui-tip {
+  right: 0;
+  bottom: calc(100% + var(--gui-gap));
+}
+.media-tool .gui-note {
+  white-space: pre-line;
+}
+.media-tool-warning {
+  display: block;
+  color: var(--gui-warning);
+}
+@media (max-width: 420px) {
+  .media-tool-row {
+    grid-template-columns: 1fr auto;
+  }
+  .media-tool-row input {
+    grid-column: 1 / -1;
+  }
+}
 .settings-option {
   justify-content: space-between;
   cursor: pointer;
@@ -635,6 +716,7 @@ video {
 }
 .settings-option [role="switch"] {
   appearance: none;
+  flex: none;
   width: 44px;
   height: 24px;
   border-radius: 12px;
@@ -726,6 +808,12 @@ dialog.export-approval[open] {
   flex-direction: column;
   min-height: min(334px, 90dvh);
 }
+dialog.export-error[open] {
+  min-height: 0;
+}
+dialog.export-error .gui-actions {
+  justify-content: flex-end;
+}
 .export-approval .gui-heading {
   font-size: var(--gui-title);
 }
@@ -737,6 +825,7 @@ dialog.export-approval[open] {
   margin-top: var(--gui-gap);
 }
 .export-approval details {
+  overflow-wrap: anywhere;
   margin-block: calc(2 * var(--gui-space));
   font-size: var(--gui-note);
 }
@@ -749,7 +838,6 @@ dialog.export-approval[open] {
   white-space: pre-line;
 }
 dialog.export-approval .gui-actions {
-  justify-content: flex-end;
   flex-wrap: wrap;
   margin-top: auto;
   border-top: 1px solid var(--gui-line);

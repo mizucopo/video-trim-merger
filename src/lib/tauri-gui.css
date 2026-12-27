@@ -259,8 +259,8 @@ button.gui-close:hover:enabled {
     monospace;
 }
 
-.gui-volume button.gui-icon {
-  padding-inline-start: 12px;
+.gui-volume button.gui-icon,
+.gui-volume button.gui-icon:is(:hover, :disabled) {
   border: none;
   background: transparent;
 }

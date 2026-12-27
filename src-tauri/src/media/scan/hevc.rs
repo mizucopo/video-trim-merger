@@ -102,30 +102,7 @@ pub(super) fn recover(
     let regions = container_metadata(&clip.path)
         .map_err(|e| e.to_string())?
         .media_data;
-    let index = clip.video_index().to_string();
-    let config = run_with_operation(
-        input_options(ffmpeg()?.args([
-            "-v",
-            "error",
-            "-nostdin",
-            &format!("-dump_attachment:{index}"),
-            "pipe:1",
-        ]))
-        .arg("-i")
-        .arg(&clip.path)
-        .args([
-            "-map",
-            &format!("0:{index}"),
-            "-frames:v",
-            "0",
-            "-c",
-            "copy",
-            "-f",
-            "null",
-            "-",
-        ]),
-        operation,
-    )?;
+    let config = clip.video_extradata(operation)?;
     let Some(header) = parameters(&config) else {
         return Ok(());
     };

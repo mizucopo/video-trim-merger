@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -254,6 +254,33 @@ impl Clip {
             .unwrap_or(0.0)
     }
 
+    pub(crate) fn video_extradata(&self, operation: Option<&Operation>) -> Result<Vec<u8>, String> {
+        let index = self.video_index().to_string();
+        run_with_operation(
+            input_options(ffmpeg()?.args([
+                "-v",
+                "error",
+                "-nostdin",
+                &format!("-dump_attachment:{index}"),
+                "pipe:1",
+            ]))
+            .arg("-i")
+            .arg(&self.path)
+            .args([
+                "-map",
+                &format!("0:{index}"),
+                "-frames:v",
+                "0",
+                "-c",
+                "copy",
+                "-f",
+                "null",
+                "-",
+            ]),
+            operation,
+        )
+    }
+
     pub(crate) fn verify(&self) -> Result<(), String> {
         self.identity
             .verify(&self.path)
@@ -377,54 +404,25 @@ fn best_stream(streams: &[Value], kind: &str) -> Option<usize> {
         .map(|(position, _, _)| position)
 }
 
-fn executable(name: &str) -> Result<Command, String> {
-    #[cfg(unix)]
-    let executable = ["/opt/homebrew/bin", "/usr/local/bin"]
-        .into_iter()
-        .map(|directory| Path::new(directory).join(name))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(name));
-    // Native PR tests must use the verified tools even on hosts with Homebrew.
-    #[cfg(all(test, unix))]
-    let executable = std::env::var_os("VIDEO_TRIM_TEST_FFMPEG_DIR")
-        .map(|directory| PathBuf::from(directory).join(name))
-        .unwrap_or(executable);
-    #[cfg(windows)]
-    let executable = {
-        let filename = format!("{name}.exe");
-        std::env::var_os("PATH")
-            .as_deref()
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(&filename))
-            .find(|path| path.is_file())
-            .ok_or_else(|| tool_error(name, &io::Error::from(io::ErrorKind::NotFound)))?
-    };
-    let mut command = Command::new(executable);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command.stdin(Stdio::null());
-    Ok(command)
-}
+pub(crate) mod tools;
+use tools::Tool;
 
 pub(crate) fn ffmpeg() -> Result<Command, String> {
-    executable("ffmpeg")
+    Tool::Ffmpeg.command()
 }
 
 pub(crate) fn ffprobe() -> Result<Command, String> {
-    executable("ffprobe")
+    Tool::Ffprobe.command()
 }
 
 pub(crate) fn check_tools() -> Result<(), String> {
-    for mut command in [ffprobe()?, ffmpeg()?] {
-        run_tool_check(command.arg("-version"), None)?;
-    }
+    check_tools_with_operation(None)
+}
+
+pub(crate) fn check_tools_with_operation(operation: Option<&Operation>) -> Result<(), String> {
+    check_cancelled(operation)?;
+    Tool::Ffprobe.version(operation)?;
+    Tool::Ffmpeg.version(operation)?;
     Ok(())
 }
 
@@ -439,12 +437,9 @@ pub(crate) fn input_options(command: &mut Command) -> &mut Command {
 }
 
 pub(crate) fn tool_error(tool: &str, error: &io::Error) -> String {
-    let setup = if cfg!(target_os = "macos") {
-        "Homebrew で brew install ffmpeg を実行してください。"
-    } else {
-        "FFmpeg と ffprobe をインストールし、PATH に追加してください。"
-    };
-    format!("{tool} を起動できません。{setup}({error})")
+    format!(
+        "{tool} を起動できません。設定の「動画処理」で実行ファイルのパスと実行権限を確認してください。（{error}）"
+    )
 }
 
 pub(crate) fn command_error(tool: &str, output: &[u8]) -> String {
@@ -484,7 +479,7 @@ pub(crate) fn run_with_operation(
     run_streaming(command, operation, read_bytes)
 }
 
-fn read_bytes(mut stream: impl Read) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bytes(mut stream: impl Read) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     stream.read_to_end(&mut output)?;
     Ok(output)
@@ -502,15 +497,31 @@ pub(crate) fn run_streaming<T>(
 pub(crate) fn run_tool_check(
     command: &mut Command,
     operation: Option<&Operation>,
-) -> Result<(), String> {
-    read_process(
-        command,
-        operation,
-        Some(Duration::from_secs(10)),
-        read_bytes,
-        command_error,
-    )
-    .map(|_| ())
+) -> Result<Vec<u8>, String> {
+    check_cancelled(operation)?;
+    // A selected wrapper can leave pipes open in a descendant after the
+    // timeout. Wait only for the process we started and bound diagnostics.
+    let capture = || tempfile::tempfile().map_err(|error| error.to_string());
+    let stdout = capture()?;
+    let stderr = capture()?;
+    let redirect = |file: &File| file.try_clone().map_err(|error| error.to_string());
+    let child = command
+        .stdout(redirect(&stdout)?)
+        .stderr(redirect(&stderr)?)
+        .spawn();
+    let tool = command_name(command);
+    let child = child.map_err(|error| tool_error(tool, &error))?;
+    let status = wait_for_child(child, operation, None, Some(Duration::from_secs(10)))
+        .map_err(|error| format!("{tool}: {error}"))?;
+    check_cancelled(operation)?;
+    let read = |mut file: File| {
+        file.rewind().map_err(|error| error.to_string())?;
+        read_bytes(file.take(8192)).map_err(|error| error.to_string())
+    };
+    if !status.success() {
+        return Err(command_error(tool, &read(stderr)?));
+    }
+    read(stdout)
 }
 
 pub(crate) fn read_process<T, E: From<String>>(
@@ -544,7 +555,8 @@ pub(crate) fn read_with_diagnostics<T, E: From<String>>(
         let stderr = scope.spawn(|| read_bytes(stderr));
         let (read_done, read_status) = mpsc::channel();
         // Cancellation must reach the child even while the caller is blocked on stdout.
-        let watcher = scope.spawn(move || wait_for_child(child, operation, read_status, timeout));
+        let watcher =
+            scope.spawn(move || wait_for_child(child, operation, Some(read_status), timeout));
         let data = read(BufReader::new(stdout));
         let _ = read_done.send(data.is_err());
         let status = watcher
@@ -568,11 +580,10 @@ pub(crate) fn read_with_diagnostics<T, E: From<String>>(
 fn wait_for_child(
     mut child: Child,
     operation: Option<&Operation>,
-    read_status: Receiver<bool>,
+    mut read_status: Option<Receiver<bool>>,
     timeout: Option<Duration>,
 ) -> io::Result<ExitStatus> {
     let started = Instant::now();
-    let mut reading = true;
     loop {
         if operation.is_some_and(Operation::is_cancelled) {
             break;
@@ -582,12 +593,12 @@ fn wait_for_child(
             child.wait()?;
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "FFmpeg の動作確認がタイムアウトしました。",
+                "動作確認がタイムアウトしました。",
             ));
         }
-        if reading {
-            match read_status.recv_timeout(PROCESS_CANCEL_INTERVAL) {
-                Ok(false) => reading = false,
+        if let Some(receiver) = &read_status {
+            match receiver.recv_timeout(PROCESS_CANCEL_INTERVAL) {
+                Ok(false) => read_status = None,
                 Ok(true) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -610,6 +621,7 @@ fn wait_for_child(
     child.wait()
 }
 
+#[cfg(test)]
 pub(crate) fn probe(path: &Path) -> Result<Probe, String> {
     probe_with_operation(path, None)
 }
@@ -619,28 +631,36 @@ pub(crate) fn probe_with_operation(
     operation: Option<&Operation>,
 ) -> Result<Probe, String> {
     check_cancelled(operation)?;
-    let output = run_with_operation(
-        input_options(ffprobe()?.args(["-v", "error"]))
-            .args([
-                "-show_format",
-                "-show_streams",
-                "-show_data_hash",
-                "sha256",
-                "-of",
-                "json",
-                "-i",
-            ])
-            .arg(path),
-        operation,
-    )?;
-    let mut result: Probe = serde_json::from_slice(&output).map_err(|error| error.to_string())?;
+    let output = run_with_operation(&mut probe_command(path)?, operation)?;
+    let result = parse_probe(path, &output)?;
+    check_cancelled(operation)?;
+    Ok(result)
+}
+
+pub(crate) fn probe_command(path: &Path) -> Result<Command, String> {
+    let mut command = ffprobe()?;
+    input_options(command.args(["-v", "error"]))
+        .args([
+            "-show_format",
+            "-show_streams",
+            "-show_data_hash",
+            "sha256",
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(path);
+    Ok(command)
+}
+
+pub(crate) fn parse_probe(path: &Path, output: &[u8]) -> Result<Probe, String> {
+    let mut result: Probe = serde_json::from_slice(output).map_err(|error| error.to_string())?;
     if result.is_mp4_family() {
         let flags = container_metadata(path)
             .map_err(|error| format!("コンテナの付加情報を確認できません。({error})"))?;
         result.has_spatial_boxes = flags.spatial;
         result.has_hdr_boxes = flags.hdr;
     }
-    check_cancelled(operation)?;
     Ok(result)
 }
 
@@ -781,6 +801,15 @@ fn capture_date(probe: &Probe, video: &Value) -> Option<Capture> {
 }
 
 fn clip(root: &Path, path: PathBuf, id: usize) -> Result<(Clip, Option<NaiveDateTime>), String> {
+    clip_with_operation(root, path, id, None)
+}
+
+fn clip_with_operation(
+    root: &Path,
+    path: PathBuf,
+    id: usize,
+    operation: Option<&Operation>,
+) -> Result<(Clip, Option<NaiveDateTime>), String> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -797,7 +826,7 @@ fn clip(root: &Path, path: PathBuf, id: usize) -> Result<(Clip, Option<NaiveDate
     let relative_path = relative.to_owned();
     let identity = FileIdentity::read(&path).map_err(|error| error.to_string())?;
     let folder_identity = directory_identity(path.parent().ok_or("フォルダがありません。")?)?;
-    let probe = probe(&path)?;
+    let probe = probe_with_operation(&path, operation)?;
     let video_position =
         best_stream(&probe.streams, "video").ok_or("映像トラックがありません。")?;
     let audio_position = best_stream(&probe.streams, "audio");
@@ -943,26 +972,65 @@ pub(crate) fn dropped_clips(
                 continue;
             }
         };
-        let label = video.relative_path.clone();
-        let mut number = 2;
-        while !labels.insert(video.relative_path.clone()) {
-            video.relative_path = format!("{label} ({number})");
-            number += 1;
-        }
+        unique_label(&mut video, &mut labels);
         seen.insert(video.identity.file_key());
         clips.push(video);
     }
     DroppedClips { clips, failures }
 }
 
+fn unique_label(video: &mut Clip, labels: &mut HashSet<String>) {
+    let label = video.relative_path.clone();
+    let mut number = 2;
+    while !labels.insert(video.relative_path.clone()) {
+        video.relative_path = format!("{label} ({number})");
+        number += 1;
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> {
+    discover_folder(root, None)
+}
+
+pub(crate) fn discover_folder(
+    root: &Path,
+    refresh: Option<&Operation>,
+) -> Result<(Vec<Clip>, Vec<String>), String> {
+    let (mut clips, warnings) = read_folder(root, refresh, None)?;
+    // Manual refresh replaces the entire library, including any drops.
+    // Do not reset edits when every candidate failed to load.
+    if refresh.is_some() && clips.is_empty() && !warnings.is_empty() {
+        return Err(warnings.join("\n"));
+    }
+    for (id, clip) in clips.iter_mut().enumerate() {
+        clip.id = id;
+    }
+    Ok((clips, warnings))
+}
+
+fn search_subfolder(path: &Path, after_export: bool) -> bool {
+    if after_export && cfg!(target_os = "macos") && refresh::system_trash(path) {
+        return false;
+    }
+    !path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(STAGING_PREFIX))
+}
+
+fn read_folder(
+    root: &Path,
+    refresh: Option<&Operation>,
+    previous: Option<&HashMap<&Path, &Clip>>,
+) -> Result<(Vec<Clip>, Vec<String>), String> {
     let mut folders = vec![root.to_path_buf()];
     let mut warnings = Vec::new();
     let mut clips = Vec::new();
     while let Some(folder) = folders.pop() {
+        check_cancelled(refresh)?;
         let entries = match fs::read_dir(&folder) {
             Ok(entries) => entries,
-            Err(error) if folder == root => return Err(error.to_string()),
+            Err(error) if folder == root || refresh.is_some() => return Err(error.to_string()),
             Err(error) => {
                 warnings.push(format!(
                     "{}: {error}",
@@ -972,28 +1040,47 @@ pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> 
             }
         };
         for entry in entries {
+            check_cancelled(refresh)?;
             let entry = match entry {
                 Ok(entry) => entry,
+                Err(error) if refresh.is_some() => return Err(error.to_string()),
                 Err(error) => {
                     warnings.push(error.to_string());
                     continue;
                 }
             };
             let path = entry.path();
-            let result = (|| -> Result<(), String> {
-                let kind = entry.file_type().map_err(|error| error.to_string())?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if kind.is_dir() && !name.starts_with(STAGING_PREFIX) {
-                    folders.push(path.clone());
-                } else if kind.is_file() && video_candidate(&path) {
-                    clips.push(clip(root, path.clone(), clips.len())?);
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                // An unreadable entry could be a whole subtree.
+                Err(error) if refresh.is_some() => return Err(error.to_string()),
+                Err(error) => {
+                    warnings.push(format!(
+                        "{}: {error}",
+                        path.strip_prefix(root).unwrap_or(&path).display()
+                    ));
+                    continue;
                 }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                let path = path.strip_prefix(root).unwrap_or(&path);
-                warnings.push(format!("{}: {error}", path.display()));
+            };
+            if kind.is_dir() && search_subfolder(&path, previous.is_some()) {
+                folders.push(path);
+            } else if kind.is_file() && video_candidate(&path) {
+                let old = previous
+                    .and_then(|clips| clips.get(path.as_path()))
+                    .copied();
+                match refresh::read_video(root, &path, old, refresh) {
+                    Ok(video) => clips.push(video),
+                    Err(error) => {
+                        check_cancelled(refresh)?;
+                        let relative = path.strip_prefix(root).unwrap_or(&path);
+                        warnings.push(format!("{}: {error}", relative.display()));
+                        // A failed probe cannot confirm deletion. Retain the old
+                        // identity so preview and export still verify the original.
+                        if let Some(clip) = old {
+                            clips.push(refresh::cached_video(clip));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1004,17 +1091,16 @@ pub(crate) fn discover(root: &Path) -> Result<(Vec<Clip>, Vec<String>), String> 
             &right.relative_path,
         ))
     });
-    let clips = clips
-        .into_iter()
-        .enumerate()
-        .map(|(id, (mut clip, _))| {
-            clip.id = id;
-            clip
-        })
-        .collect();
+    let clips = clips.into_iter().map(|(clip, _)| clip).collect();
     warnings.sort();
     Ok((clips, warnings))
 }
+
+mod refresh;
+pub(crate) use refresh::refresh_clips;
+
+#[cfg(test)]
+mod refresh_tests;
 
 #[derive(Clone, Copy)]
 struct Luma {
@@ -1383,7 +1469,7 @@ mod tests {
         );
     }
 
-    fn make_drop_video(path: &Path) {
+    pub(super) fn make_test_video(path: &Path, size: &str) {
         run(ffmpeg()
             .unwrap()
             .args([
@@ -1392,12 +1478,115 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=size=160x90:duration=1",
+                &format!("color=size={size}:duration=1"),
                 "-c:v",
                 "libx264",
             ])
             .arg(path))
         .unwrap();
+    }
+
+    #[test]
+    fn refresh_can_be_cancelled_while_a_preview_holds_the_library() {
+        let state = std::sync::Mutex::new(crate::AppState::default());
+        let preview = state.lock().unwrap();
+        let operation = Operation::default();
+        thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let pending = &operation;
+            let library = &state;
+            scope.spawn(move || {
+                send.send(
+                    crate::refresh_library(library, pending, crate::AppState::refresh_folder).err(),
+                )
+                .unwrap();
+            });
+            assert_eq!(operation.cancel(), CancelStatus::Cancelling);
+            let result = receive.recv_timeout(Duration::from_secs(3));
+            drop(preview);
+            assert_eq!(result.unwrap().as_deref(), Some(CANCELLED));
+        });
+    }
+
+    #[test]
+    fn refresh_folder_requires_a_selected_directory_and_preserves_state_on_failure() {
+        let mut state = crate::AppState::default();
+        assert!(state.refresh_folder(&Operation::default()).is_err());
+        let source = crate::Source::new(None, vec![], vec!["original".into()]).unwrap();
+        let cache = source.cache.path().to_owned();
+        state.source = Some(source);
+        assert!(state.refresh_folder(&Operation::default()).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        state.source.as_mut().unwrap().root = Some(dir.path().canonicalize().unwrap());
+        let operation = Operation::default();
+        operation.cancel();
+        assert!(matches!(state.refresh_folder(&operation), Err(error) if error == CANCELLED));
+        dir.close().unwrap();
+        assert!(state.refresh_folder(&Operation::default()).is_err());
+        let source = state.source.unwrap();
+        assert_eq!(source.warnings, ["original"]);
+        assert_eq!(source.cache.path(), cache);
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn refresh_folder_reprobes_changes_and_replaces_the_cache_only_on_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("library");
+        fs::create_dir(&root).unwrap();
+        let changed = root.join("a.mp4");
+        let removed = root.join("b.mp4");
+        make_test_video(&changed, "160x90");
+        fs::copy(&changed, &removed).unwrap();
+        let mut state = crate::AppState::default();
+        let initial = state.load_folder(root.clone(), None).unwrap();
+        assert_eq!(initial.clips.len(), 2);
+        assert_eq!(initial.clips[0].width, 160);
+        let source = state.source.as_mut().unwrap();
+        let cache = source.cache.path().to_owned();
+        source.thumbnails.insert((0, 0), cache.join("old.jpg"));
+        source.previews.insert(0, cache.join("old.mp4"));
+
+        let nested = root.join("camera");
+        fs::create_dir(&nested).unwrap();
+        let added = nested.join("output.mp4");
+        fs::rename(removed, &added).unwrap();
+        let original = fs::read(&added).unwrap();
+        let outside = base.join("outside.mp4");
+        fs::rename(&changed, &outside).unwrap();
+        state.add_dropped(vec![outside.clone()], |_| true).unwrap();
+        make_test_video(&changed, "320x180");
+        let replacement = fs::read(&changed).unwrap();
+
+        let operation = Operation::default();
+        let updated = state.refresh_folder(&operation).unwrap();
+        assert_eq!(operation.cancel(), CancelStatus::Finished);
+        assert!(updated.warnings.is_empty());
+        assert_eq!(updated.root, root);
+        assert_eq!(updated.clips.len(), 2);
+        assert_eq!(updated.clips[0].relative_path, "a.mp4");
+        assert_eq!(updated.clips[0].width, 320);
+        assert_eq!(updated.clips[1].relative_path, "camera/output.mp4");
+        let source = state.source.as_ref().unwrap();
+        assert_eq!(source.next_id, 2);
+        assert_ne!(source.cache.path(), cache);
+        assert!(source.thumbnails.is_empty() && source.previews.is_empty());
+        assert_eq!(fs::read(&changed).unwrap(), replacement);
+        assert_eq!(fs::read(&added).unwrap(), original);
+        assert_eq!(fs::read(outside).unwrap(), original);
+
+        fs::remove_file(changed).unwrap();
+        fs::remove_file(added).unwrap();
+        let broken = root.join("broken.mp4");
+        fs::write(&broken, b"not a video").unwrap();
+        assert!(state.refresh_folder(&Operation::default()).is_err());
+        assert_eq!(state.source.as_ref().unwrap().clips.len(), 2);
+        fs::remove_file(broken).unwrap();
+        let empty = state.refresh_folder(&Operation::default()).unwrap();
+        assert!(empty.clips.is_empty() && empty.warnings.is_empty());
+        assert_eq!(state.source.unwrap().root, Some(root));
     }
 
     #[test]
@@ -1409,7 +1598,7 @@ mod tests {
         fs::create_dir(&other).unwrap();
         let first = base.join("clip.mp4");
         let second = other.join("clip.mp4");
-        make_drop_video(&first);
+        make_test_video(&first, "160x90");
         fs::copy(&first, &second).unwrap();
         let mut state = crate::AppState::default();
         let rejected = state.add_dropped(vec![other.clone()], |_| true).unwrap();
@@ -1481,7 +1670,7 @@ mod tests {
             fs::create_dir_all(directory).unwrap();
         }
         let original = root.join("clip.MP4");
-        make_drop_video(&original);
+        make_test_video(&original, "160x90");
         let a = first.join("clip.MP4");
         let b = second.join("clip.MP4");
         let unsupported = first.join("clip.txt");

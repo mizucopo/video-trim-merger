@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use super::{
-    Clip, Operation, Progress, check_cancelled, counted_progress, media, number, simple_tracks,
+    Clip, Operation, Packet, Progress, check_cancelled, counted_progress, media, number,
+    simple_tracks,
 };
 
 const INVALID: &str = "MP4 の音声サンプルの位置または時刻を確認できません。";
@@ -232,11 +233,68 @@ struct Chunk {
     size: u64,
 }
 
+struct SampleTable {
+    audio: Vec<Chunk>,
+    video: Vec<Chunk>,
+    mdat: Range<u64>,
+}
+
+// For a complete track the media header and the single stts run must both
+// describe exactly the units we read. Do not require a valid media duration
+// for recovery of a damaged table.
+fn check_duration(header: &[u8], count: usize) -> io::Result<()> {
+    let (rate, duration) = match header.first() {
+        Some(0) if header.len() >= 24 => (uint(&header[12..16]), u64::from(uint(&header[16..20]))),
+        Some(1) if header.len() >= 36 => (
+            uint(&header[20..24]),
+            u64::from_be_bytes(header[24..32].try_into().unwrap()),
+        ),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    require(rate == 48_000 && duration == count as u64 * 1024)
+}
+
+pub(super) fn complete(clip: &Clip, packets: &[Packet]) -> bool {
+    File::open(&clip.path)
+        .and_then(|file| verify_complete(&mut BufReader::new(file), packets))
+        .is_ok()
+}
+
+fn verify_complete(input: &mut (impl Read + Seek), packets: &[Packet]) -> io::Result<()> {
+    let mut table = sample_table(input, Some(packets.len()))?;
+    require(table.audio.len() == packets.len())?;
+    validate_chunks(
+        &mut table.audio,
+        &table.video,
+        table.mdat,
+        None,
+        packets.len(),
+    )?;
+    for (chunk, packet) in table.audio.iter().zip(packets) {
+        require(packet.location == Some((chunk.offset, chunk.size as usize)))?;
+    }
+    Ok(())
+}
+
 fn samples(
     input: &mut (impl Read + Seek),
     first_missing: usize,
     end_exclusive: usize,
 ) -> io::Result<(usize, Vec<Chunk>)> {
+    let table = sample_table(input, None)?;
+    selected_chunks(
+        table.audio,
+        &table.video,
+        table.mdat,
+        first_missing,
+        end_exclusive,
+    )
+}
+
+fn sample_table(
+    input: &mut (impl Read + Seek),
+    complete_count: Option<usize>,
+) -> io::Result<SampleTable> {
     let end = input.seek(SeekFrom::End(0))?;
     let root = Boxes::read(input, 0..end)?;
     let mdat = root.one(b"mdat")?.body.clone();
@@ -253,19 +311,20 @@ fn samples(
         match handler.get(8..12) {
             Some(b"soun") if audio.is_none() => {
                 require(!trak.has(b"edts") && !stbl.has(b"ctts"))?;
+                if let Some(count) = complete_count {
+                    check_duration(&mdia.one(b"mdhd")?.data(input)?, count)?;
+                }
                 audio = Some(stbl.chunks(input, true)?);
             }
             Some(b"vide") if video.is_none() => video = Some(stbl.chunks(input, false)?),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
     }
-    selected_chunks(
-        audio.ok_or(io::ErrorKind::InvalidData)?,
-        &video.ok_or(io::ErrorKind::InvalidData)?,
+    Ok(SampleTable {
+        audio: audio.ok_or(io::ErrorKind::InvalidData)?,
+        video: video.ok_or(io::ErrorKind::InvalidData)?,
         mdat,
-        first_missing,
-        end_exclusive,
-    )
+    })
 }
 
 fn selected_chunks(
@@ -278,6 +337,26 @@ fn selected_chunks(
     require(first_missing < end_exclusive && end_exclusive <= audio.len())?;
     require(audio[first_missing].size > i32::MAX as u64)?;
 
+    let skip_failed = validate_chunks(&mut audio, video, mdat, Some(first_missing), end_exclusive)?;
+    let first = first_missing + usize::from(skip_failed);
+    // A verified oversized unit can be the last one the edit needs.
+    // An empty suffix then represents just that gap on the audio clock.
+    audio.truncate(end_exclusive);
+    let file_start = if first == first_missing {
+        first.saturating_sub(1)
+    } else {
+        first
+    };
+    Ok((first, audio.split_off(file_start)))
+}
+
+fn validate_chunks(
+    audio: &mut [Chunk],
+    video: &[Chunk],
+    mdat: Range<u64>,
+    first_missing: Option<usize>,
+    end_exclusive: usize,
+) -> io::Result<bool> {
     // The anomalous sample may itself occupy a huge chunk. Validate the next
     // independent offsets against BOTH tracks, never by adding its stsz entry.
     let mut previous_end = mdat.start;
@@ -286,7 +365,7 @@ fn selected_chunks(
         require(chunk.size <= mdat.end - chunk.offset)?;
         previous_end = chunk.offset + chunk.size;
     }
-    let mut first = first_missing;
+    let mut skip_failed = false;
     let mut previous_audio_end = mdat.start;
     for index in 0..end_exclusive {
         let next_audio = audio.get(index + 1).map_or(mdat.end, |other| other.offset);
@@ -304,11 +383,11 @@ fn selected_chunks(
         let limit = next_video.min(next_audio);
         require(limit > chunk.offset)?;
         let available = limit - chunk.offset;
-        if index == first_missing {
+        if Some(index) == first_missing {
             require(previous_video_end.max(previous_audio_end) == chunk.offset)?;
             if available == chunk.size {
                 // Even the physical chunk exceeds the signed packet size.
-                first += 1;
+                skip_failed = true;
             } else {
                 require((2..=MAX_PAYLOAD).contains(&available))?;
                 chunk.size = available;
@@ -318,15 +397,7 @@ fn selected_chunks(
         }
         previous_audio_end = chunk.offset + chunk.size;
     }
-    // A verified oversized unit can be the last one the edit needs.
-    // An empty suffix then represents just that gap on the audio clock.
-    audio.truncate(end_exclusive);
-    let file_start = if first == first_missing {
-        first.saturating_sub(1)
-    } else {
-        first
-    };
-    Ok((first, audio.split_off(file_start)))
+    Ok(skip_failed)
 }
 
 struct Atom {
