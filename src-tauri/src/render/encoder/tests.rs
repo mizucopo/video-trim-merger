@@ -460,7 +460,7 @@ fn copied_part_mismatch_stops_after_approved_reencode_and_cleans_up() {
         || ["large.mp4", "small.mp4"].map(|name| std::fs::read(input.path().join(name)).unwrap());
     let originals = read_sources();
     let mut state = crate::AppState {
-        pending: Some((pending, Default::default())),
+        pending: Some((pending, Default::default(), Default::default())),
         ..Default::default()
     };
     let result = state

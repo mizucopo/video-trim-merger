@@ -382,9 +382,21 @@ fn partial_audio_converts_one_track_and_pads_only_its_short_tail() {
     )
     .unwrap();
     assert!(matches!(video, Video::Copy));
-    let result = partial
-        .render(&plan, stage.path(), &video, None, |_| {})
+    let log = timing::Log::new(Some(stage.path()));
+    let result = log
+        .record(|| partial.render(&plan, stage.path(), &video, None, |_| {}))
         .unwrap();
+    let trace = fs::read_to_string(stage.path().join("export-timing.log")).unwrap();
+    for expected in [
+        "stage=partial method=copy audio=mixed",
+        "stage=packet_scan method=sha256",
+        "stage=mux method=concat_staged",
+        "stage=final_verify method=partialReencode",
+        "stage=boundary_seek method=output",
+    ] {
+        assert!(trace.contains(expected), "{trace}");
+    }
+    assert!(!trace.contains(".mp4"));
     let record: Value = serde_json::from_str(&result.record).unwrap();
     assert_eq!(record["mode"], "partialReencode");
     assert_eq!(record["adopted"][0]["source"], "z-short-audio.mp4");

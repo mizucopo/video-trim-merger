@@ -210,6 +210,15 @@ impl Video {
         )))
     }
 
+    pub(super) fn encoder_name(&self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Hevc => "libx265",
+            Self::Cpu | Self::Fallback(_) => "libx264",
+            Self::Gpu(hw) => hw.name,
+        }
+    }
+
     pub(crate) fn description(&self) -> String {
         match self {
             Self::Hevc => "必要な映像区間を CPU（libx265、CRF 18）で HEVC に変換しました。".into(),

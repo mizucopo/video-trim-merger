@@ -32,7 +32,7 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct AppState {
     source: Option<Source>,
-    pending: Option<(Pending, ToolPaths)>,
+    pending: Option<(Pending, ToolPaths, render::timing::Log)>,
     saved: Option<SavedExport>,
 }
 
@@ -227,6 +227,14 @@ impl Pending {
                 None
             };
             let attempt = gpu.as_ref().map_or(folder.as_path(), TempDir::path);
+            let timer = render::timing::Timer::new(
+                "render_attempt",
+                match &self.render {
+                    ExportMethod::Copy => "direct",
+                    ExportMethod::Partial(_) => "staged",
+                    ExportMethod::Encode(_) => "full",
+                },
+            );
             let result = match &self.render {
                 ExportMethod::Partial(settings) => settings.render_reusing(
                     &self.plan,
@@ -238,6 +246,11 @@ impl Pending {
                 ),
                 other => other.render(&self.plan, attempt, &self.video, operation, &mut report),
             };
+            if result.is_ok() {
+                timer.finish();
+            } else {
+                drop(timer);
+            }
             let error = match result {
                 Ok(rendered) => {
                     verify_sources(&self.plan, &mut report)?;
@@ -820,12 +833,15 @@ async fn prepare_export(
         operations.run(operation_id, operation, |operation| {
             verify_sources(&plan, &mut report)?;
             report(Progress::step("保存先を確認中", ""));
-            let (render, video) = tools.clone().run(|| {
-                media::check_tools_with_operation(Some(operation))?;
-                destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
-                let render = ExportMethod::prepare(&mut plan, operation, &mut report)?;
-                let video = render.select_video(gpu_mode, operation, &mut report)?;
-                Ok::<_, String>((render, video))
+            let log = render::timing::Log::new(app.path().app_log_dir().ok().as_deref());
+            let (render, video) = log.record(|| {
+                tools.clone().run(|| {
+                    media::check_tools_with_operation(Some(operation))?;
+                    destination.verify_overwrite(&source.clips, &plan, Some(operation))?;
+                    let render = ExportMethod::prepare(&mut plan, operation, &mut report)?;
+                    let video = render.select_video(gpu_mode, operation, &mut report)?;
+                    Ok::<_, String>((render, video))
+                })
             })?;
             let pending = Pending {
                 plan,
@@ -840,7 +856,7 @@ async fn prepare_export(
             };
             operation.finish()?;
             if !assessment.reencode.as_ref().is_some_and(Approval::blocked) {
-                state.pending = Some((pending, tools));
+                state.pending = Some((pending, tools, log));
             }
             Ok(Some(assessment))
         })
@@ -924,7 +940,7 @@ impl AppState {
     ) -> Result<ExportResult, String> {
         self.saved = None;
         report(Progress::step("保存先を確認中", ""));
-        let (mut pending, tools) = self
+        let (mut pending, tools, log) = self
             .pending
             .take()
             .ok_or("先に保存先を選択してください。")?;
@@ -949,9 +965,11 @@ impl AppState {
             });
         }
         // Approval, retries and verification use the pair from prepare_export.
-        let attempt = tools
-            .clone()
-            .run(|| pending.render(staging.path(), operation, &mut report));
+        let attempt = log.record(|| {
+            tools
+                .clone()
+                .run(|| pending.render(staging.path(), operation, &mut report))
+        });
         let rendered = match attempt {
             Ok(ExportAttempt::Rendered(rendered)) => rendered,
             Ok(ExportAttempt::VerificationFailed(reason)) => {
@@ -962,7 +980,7 @@ impl AppState {
                 operation.finish()?;
                 let gpu_unavailable = pending.video.unavailable_reason();
                 if !retry.blocked() {
-                    self.pending = Some((pending, tools));
+                    self.pending = Some((pending, tools, log));
                 }
                 return Ok(ExportResult::Retry {
                     retry,

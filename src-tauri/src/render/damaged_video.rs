@@ -2,6 +2,9 @@
 //! alone cannot tell us whether a dependent picture can still be decoded.
 use super::*;
 use std::collections::HashSet;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 fn inspection_windows(edit: &Edit) -> Vec<Span> {
     let clip = &edit.clip;
@@ -28,56 +31,170 @@ fn inspection_windows(edit: &Edit) -> Vec<Span> {
     windows
 }
 
+#[derive(Clone, Copy)]
+struct Window<'a> {
+    source: usize,
+    index: usize,
+    offset: f64,
+    clip: &'a Clip,
+    span: Span,
+}
+
+impl Window<'_> {
+    // Limit simultaneous decoder surfaces, packet tables and sustained input
+    // bandwidth. For unknown sizes and very large recordings keep a single reader.
+    fn can_pair(self) -> bool {
+        self.span.length() >= 4.
+            && (1..=3840 * 2160)
+                .contains(&(u64::from(self.clip.width) * u64::from(self.clip.height)))
+            && number(self.clip.video(), "nb_frames").is_some_and(|n| n > 0. && n <= 1_000_000.)
+            && number(&self.clip.probe.format, "bit_rate")
+                .is_some_and(|rate| rate > 0. && rate <= 64_000_000.)
+    }
+}
+
 pub(crate) fn exclude_bad_video(
     plan: &mut Plan,
     operation: &Operation,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<(), String> {
-    let (total, duration) = plan
-        .adopted_edits()
-        .flat_map(inspection_windows)
-        .fold((0_usize, 0.), |(count, seconds), window| {
-            (count + 1, seconds + window.length())
-        });
-    let mut completed = 0;
-    let mut processed = 0.;
-    let mut clock = ProgressClock::default();
-    plan.exclude_bad_video(|edit| {
-        let clip = &edit.clip;
-        let mut damage = Vec::<Span>::new();
-        let mut report = |completed, processed| {
-            progress(Progress::Timed {
-                label: "映像を検査中",
-                detail: format!("{total}区間のうち{completed}区間完了（{}）", clip.name),
-                processed,
-                duration,
+    let parallel = thread::available_parallelism().is_ok_and(|n| n.get() >= 4);
+    diagnose(plan, operation, progress, parallel)
+}
+
+fn diagnose(
+    plan: &mut Plan,
+    operation: &Operation,
+    progress: &mut dyn FnMut(Progress),
+    parallel: bool,
+) -> Result<(), String> {
+    let mut damage = Vec::new();
+    let mut windows = Vec::new();
+    let mut duration = 0.;
+    for (source, edit) in plan.adopted_edits().enumerate() {
+        damage.push(Vec::<Span>::new());
+        for span in inspection_windows(edit) {
+            windows.push(Window {
+                source,
+                index: windows.len(),
+                offset: duration,
+                clip: &edit.clip,
+                span,
             });
-        };
-        for window in inspection_windows(edit) {
-            report(completed, (completed > 0).then_some(processed));
-            let gaps = inspect(clip, window, operation, |time| {
-                // Seeking may return earlier keyframes outside this window.
-                if time > window.start && time < window.end {
-                    let seconds = processed + (time - window.start);
-                    if clock.advance(seconds) {
-                        report(completed, Some(seconds));
-                    }
+            duration += span.length();
+        }
+    }
+    let total = windows.len();
+    let mut clock = ProgressClock::default();
+    let mut emit = |clip: &Clip, completed, processed| {
+        progress(Progress::Timed {
+            label: "映像を検査中",
+            detail: format!("{total}区間のうち{completed}区間完了（{}）", clip.name),
+            processed,
+            duration,
+        });
+    };
+    let mut report = |job: Window<'_>, time: Option<f64>| {
+        let processed = match time {
+            Some(time) if time > job.span.start && time < job.span.end => {
+                let seconds = job.offset + (time - job.span.start);
+                if !clock.advance(seconds) {
+                    return;
                 }
-            })?;
-            for gap in gaps {
-                if let Some(prev) = damage.last_mut().filter(|d| d.end >= gap.start) {
-                    prev.end = prev.end.max(gap.end);
-                } else {
-                    damage.push(gap);
-                }
+                Some(seconds)
             }
-            processed += window.length();
-            completed += 1;
-            if completed == total {
-                report(completed, Some(processed));
+            Some(_) => return,
+            None => (job.index > 0).then_some(job.offset),
+        };
+        emit(job.clip, job.index, processed);
+    };
+    let mut finish = |job: Window<'_>, gaps: Vec<Span>| {
+        let damage = &mut damage[job.source];
+        for gap in gaps {
+            if let Some(prev) = damage.last_mut().filter(|d| d.end >= gap.start) {
+                prev.end = prev.end.max(gap.end);
+            } else {
+                damage.push(gap);
             }
         }
-        Ok(damage)
+    };
+    let mut remaining = windows.as_slice();
+    while let Some((&first, rest)) = remaining.split_first() {
+        operation.check_cancelled()?;
+        if parallel
+            && first.can_pair()
+            && let Some(&second) = rest.first().filter(|w| w.can_pair())
+        {
+            let timer = Timer::new("diagnosis", "ffprobe_pair");
+            inspect_pair([first, second], operation, &mut report, &mut finish)?;
+            timer.finish();
+            remaining = &rest[1..];
+        } else {
+            let timer = Timer::new("diagnosis", "ffprobe");
+            report(first, None);
+            let gaps = inspect(media::ffprobe()?, first, operation, |time| {
+                report(first, Some(time))
+            })?;
+            finish(first, gaps);
+            timer.finish();
+            remaining = rest;
+        }
+    }
+    operation.check_cancelled()?;
+    if let Some(last) = windows.last() {
+        emit(last.clip, total, Some(duration));
+    }
+    plan.exclude_bad_video(damage)
+}
+
+// Keep ffprobe's decoder settings unchanged. Frame threading can change the
+// decoded PTS set for a damaged GOP. Only overlap independent invocations.
+fn inspect_pair(
+    pair: [Window<'_>; 2],
+    operation: &Operation,
+    report: &mut impl FnMut(Window<'_>, Option<f64>),
+    finish: &mut impl FnMut(Window<'_>, Vec<Span>),
+) -> Result<(), String> {
+    let batch = &Operation::default();
+    thread::scope(|scope| {
+        let workers = pair.map(|job| {
+            // Tool paths are task-local to the export thread.
+            let command = media::ffprobe();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let worker = scope.spawn(move || {
+                let mut clock = ProgressClock::default();
+                inspect(command?, job, batch, |time| {
+                    if clock.advance(time - job.span.start) {
+                        let _ = tx.try_send(time);
+                    }
+                })
+            });
+            (job, rx, worker)
+        });
+        // Drain in timeline order, even when the second process finishes first.
+        // A blocked stdout reader is interrupted by its existing child watcher.
+        let result = workers.into_iter().try_for_each(|(job, rx, worker)| {
+            report(job, None);
+            loop {
+                operation.check_cancelled()?;
+                match rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(time) => report(job, Some(time)),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let result = worker.join();
+            operation.check_cancelled()?;
+            finish(
+                job,
+                result.map_err(|_| "映像の検査結果を取得できませんでした。")??,
+            );
+            Ok(())
+        });
+        if result.is_err() {
+            batch.cancel();
+        }
+        result
     })
 }
 
@@ -128,12 +245,14 @@ fn scan(reader: impl BufRead, mut progress: impl FnMut(i64)) -> io::Result<Scan>
 }
 
 fn inspect(
-    clip: &Clip,
-    window: Span,
+    mut command: Command,
+    job: Window<'_>,
     operation: &Operation,
     mut progress: impl FnMut(f64),
 ) -> Result<Vec<Span>, String> {
-    let mut command = media::ffprobe()?;
+    let Window {
+        clip, span: window, ..
+    } = job;
     let origin = clip.video_start();
     let start = if window.start == 0. {
         String::new()
@@ -324,6 +443,115 @@ mod tests {
         assert_eq!(times, [10, 20]);
         assert!(scan.ambiguous);
         assert_eq!(scan.decoded.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn paired_inspection_matches_serial_damage_errors_and_cancellation() {
+        let input = tempfile::tempdir().unwrap();
+        let first = input.path().join("private-first.mp4");
+        let second = input.path().join("private-second.mp4");
+        partial::tests::video_fixture(&first, "testsrc2=size=160x96:rate=8:duration=8");
+        fs::copy(&first, &second).unwrap();
+        let packets = packet_tracks(&second, &[Some(0)], false, None).unwrap();
+        let mut bytes = fs::read(&second).unwrap();
+        // A broken reference in the middle and an unreadable tail.
+        for index in [10, 62, 63] {
+            let (pos, size) = packets[0][index].location.unwrap();
+            bytes[pos as usize..pos as usize + size].fill(0xff);
+        }
+        fs::write(&second, bytes).unwrap();
+        let (clips, warnings) = media::discover(input.path()).unwrap();
+        let make_plan = || {
+            let request = [first.as_path(), second.as_path()].map(|path| {
+                let id = clips.iter().find(|clip| clip.path == path).unwrap().id;
+                serde_json::json!({"id":id,"exclusions":[]})
+            });
+            Plan::new(
+                &clips,
+                serde_json::from_value(Value::Array(request.into())).unwrap(),
+                &warnings,
+            )
+            .unwrap()
+        };
+        let op = Operation::default();
+        let mut serial = make_plan();
+        diagnose(&mut serial, &op, &mut |_| {}, false).unwrap();
+        let mut paired = make_plan();
+        let trace = tempfile::tempdir().unwrap();
+        let log = timing::Log::new(Some(trace.path()));
+        log.record(|| diagnose(&mut paired, &op, &mut |_| {}, true))
+            .unwrap();
+        let text = fs::read_to_string(trace.path().join("export-timing.log")).unwrap();
+        assert!(text.contains("method=ffprobe_pair"));
+        assert!(!text.contains("private"));
+        assert_eq!(serial.duration, paired.duration);
+        assert!(paired.edits[0].video_damage.is_empty());
+        assert_eq!(paired.edits[1].video_damage.len(), 2);
+        for (before, after) in serial.edits.iter().zip(&paired.edits) {
+            assert_eq!(before.video_damage, after.video_damage);
+            assert_eq!(before.kept, after.kept);
+        }
+
+        let mut plan = make_plan();
+        plan.edits[1].clip.probe.format["bit_rate"] = 65_000_000.into();
+        let serial_log = timing::Log::new(Some(input.path()));
+        serial_log
+            .record(|| diagnose(&mut plan, &op, &mut |_| {}, true))
+            .unwrap();
+        let text = fs::read_to_string(input.path().join("export-timing.log")).unwrap();
+        assert_eq!(text.matches("method=ffprobe ").count(), 2);
+
+        let mut plan = make_plan();
+        let cancel = Operation::default();
+        let result = diagnose(
+            &mut plan,
+            &cancel,
+            &mut |event| {
+                if matches!(
+                    event,
+                    Progress::Timed {
+                        processed: Some(_),
+                        ..
+                    }
+                ) {
+                    cancel.cancel();
+                }
+            },
+            true,
+        );
+        assert_eq!(result.unwrap_err(), crate::operation::CANCELLED);
+        assert!(plan.edits.iter().all(|edit| edit.video_damage.is_empty()));
+
+        let paths: media::tools::ToolPaths = serde_json::from_value(serde_json::json!({
+            "ffmpeg": "", "ffprobe": "relative.exe"
+        }))
+        .unwrap();
+        let error = paths
+            .run(|| diagnose(&mut plan, &op, &mut |_| {}, true))
+            .unwrap_err();
+        assert!(error.contains("絶対パス"));
+        assert!(!op.is_cancelled());
+
+        // A truncated file may fail at demux time. Preserve the original result.
+        let mut truncated = make_plan();
+        let mut baseline = make_plan();
+        let bytes = fs::read(&second).unwrap();
+        fs::write(&second, &bytes[..bytes.len() / 2]).unwrap();
+        let expected = diagnose(&mut baseline, &op, &mut |_| {}, false);
+        let actual = diagnose(&mut truncated, &op, &mut |_| {}, true);
+        assert_eq!(actual.is_ok(), expected.is_ok());
+        assert_eq!(baseline.edits[1].kept, truncated.edits[1].kept);
+
+        // Simulate a source disappearing after the plan was validated.
+        plan.edits[0].clip.path = input.path().join("missing-first.mp4");
+        plan.edits[1].clip.path = input.path().join("missing-second.mp4");
+        let original = diagnose(&mut plan, &op, &mut |_| {}, false).unwrap_err();
+        assert_eq!(
+            diagnose(&mut plan, &op, &mut |_| {}, true).unwrap_err(),
+            original
+        );
+        assert!(!op.is_cancelled());
     }
 
     #[test]

@@ -190,12 +190,19 @@ impl Section {
         } else {
             "切り口をエンコード中"
         };
+        let method = match (copy, self.codec) {
+            (true, _) => "copy",
+            (false, Codec::H264) => "libx264",
+            (false, Codec::Hevc) => "libx265",
+        };
+        let timer = Timer::new("splice", method);
         run_with_progress(
             &mut command,
             operation,
             None,
             timed_progress(progress, label, &clip.name, 0., self.time(range.len())),
         )?;
+        timer.finish();
         Ok(())
     }
 

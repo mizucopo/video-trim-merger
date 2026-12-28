@@ -227,6 +227,16 @@ HDR、360 度・立体映像、追加トラックなどは、必要な情報の�
 ffprobe -v error -show_entries format_tags=comment -of default=nw=1:nk=1 '結合結果.mp4'
 ```
 
+### 書き出しに時間がかかるとき
+
+保存先を選ぶと、アプリのログフォルダに直近の書き出しの `export-timing.log` が作成されます。素材名、パス、エラー本文は記録しません。ログを書き込めなくても処理は続きます。
+
+- macOS は `~/Library/Logs/dev.mizu.video-trim-merger/`
+- Windows は `%LOCALAPPDATA%\dev.mizu.video-trim-merger\logs\`
+- Linux は `${XDG_DATA_HOME:-~/.local/share}/dev.mizu.video-trim-merger/logs/`
+
+`stage` は工程、`method` と `audio` は処理方式、`elapsed_us` は実際にかかった時間（マイクロ秒）です。`complete=false` はその工程が失敗または中止されたことを示します。再試行も同じファイルに残ります。詳しくは[工程別の見方と並列診断の測定結果](docs/export-timing.md)を参照してください。
+
 ## 検証
 
 ```sh

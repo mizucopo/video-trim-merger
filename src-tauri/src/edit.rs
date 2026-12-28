@@ -162,12 +162,15 @@ impl Plan {
         self.edits.iter().filter(|edit| !edit.kept.is_empty())
     }
 
-    pub(crate) fn exclude_bad_video(
-        &mut self,
-        mut inspect: impl FnMut(&Edit) -> Result<Vec<Span>, String>,
-    ) -> Result<(), String> {
-        for edit in self.edits.iter_mut().filter(|e| !e.kept.is_empty()) {
-            edit.video_damage = inspect(edit)?;
+    pub(crate) fn exclude_bad_video(&mut self, damage: Vec<Vec<Span>>) -> Result<(), String> {
+        assert_eq!(damage.len(), self.adopted_edits().count());
+        for (edit, gaps) in self
+            .edits
+            .iter_mut()
+            .filter(|e| !e.kept.is_empty())
+            .zip(damage)
+        {
+            edit.video_damage = gaps;
             if edit.video_damage.is_empty() {
                 continue;
             }
