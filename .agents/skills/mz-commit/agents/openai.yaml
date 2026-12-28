@@ -1,0 +1,4 @@
+interface:
+  display_name: "変更をコミット"
+  short_description: "現在の変更をステージし、日本語のメッセージでコミット"
+  default_prompt: "$mz-commit を使って、現在の変更をステージし、日本語でコミットしてください。"

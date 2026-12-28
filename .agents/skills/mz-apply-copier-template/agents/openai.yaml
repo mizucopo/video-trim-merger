@@ -1,0 +1,4 @@
+interface:
+  display_name: "Copier を手元で適用"
+  short_description: "プロジェクトを生成するか、手元でテンプレートを適用して差分を分類"
+  default_prompt: "$mz-apply-copier-template を使って、Copier テンプレートを手元で適用し、回答値の影響と差分の分類を報告してください。"

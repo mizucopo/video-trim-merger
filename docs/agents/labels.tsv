@@ -1,0 +1,9 @@
+用途	ラベル	説明
+Issue	implementation:cloud	Codex Cloudで自動実装（マージは手動）
+Issue	implementation:local	所有者のPCで自動実装（マージは手動）
+Issue	implementation:manual	自動着手せず手動対応
+Issue	blocked	着手保留・解除条件待ち
+PR	release:major	互換性を壊す変更
+PR	release:minor	互換性を保つ機能追加
+PR	release:patch	互換性を保つ修正・保守
+PR	dependencies	依存関係の更新

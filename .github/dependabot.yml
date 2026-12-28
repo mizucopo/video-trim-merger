@@ -2,6 +2,7 @@ version: 2
 updates:
   - package-ecosystem: "cargo"
     directory: "/src-tauri"
+    labels: ["dependencies"]
     schedule:
       interval: "weekly"
     groups:
@@ -11,6 +12,7 @@ updates:
           - "patch"
   - package-ecosystem: "npm"
     directory: "/"
+    labels: ["dependencies"]
     schedule:
       interval: "weekly"
     groups:
@@ -69,6 +71,7 @@ updates:
           - "version-update:semver-patch"
   - package-ecosystem: "github-actions"
     directory: "/"
+    labels: ["dependencies"]
     schedule:
       interval: "weekly"
     groups:
