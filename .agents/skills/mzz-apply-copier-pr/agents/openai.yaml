@@ -1,0 +1,4 @@
+interface:
+  display_name: "repo-template を更新して PR を作成"
+  short_description: "利用先でテンプレートを更新し、PR のレビュー指摘を Issue に記録"
+  default_prompt: "$mzz-apply-copier-pr を使って、このリポジトリに最新の repo-template を適用し、main 向け PR の作成または再開と GitHub の Codex レビュー指摘の Issue 化まで進めてください。"

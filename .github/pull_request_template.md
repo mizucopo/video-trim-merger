@@ -1,6 +1,7 @@
 <!--
 取り込み先（base）の最新コミットにある CONTRIBUTING.md を読んでから PR を作成・確認してください。
 base が main の場合は [CONTRIBUTING.md](../blob/main/CONTRIBUTING.md) を参照してください。
+Issue のラベルは PR に引き継ぎません。依存更新の `dependencies` は公開分類と独立です。
 この案内を、変更内容・検証結果・方式に応じたリリース説明に置き換えてください。
 
 ## 変更内容

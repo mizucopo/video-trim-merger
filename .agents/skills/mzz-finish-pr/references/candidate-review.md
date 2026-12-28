@@ -1,0 +1,7 @@
+# Candidate review
+
+1. Fetch the resolved base into its remote-tracking ref. Block on failure. Record base SHA and local HEAD. Inspect Git status and the full committed diff from the merge base against the original scope, source Issue, applicable guidance and [trusted policy](../../mz-create-pr/references/release-classification.md). Include uncommitted changes in inspection and return them to preparation before publication.
+2. Trace affected behavior across callers, alternate paths, delegated steps, errors and resumes. Check documentation, verification and regressions. Investigate each cause throughout the affected behavior.
+3. When available and authorized, obtain one independent read-only review in a separate subagent context. Supply the request, guidance, complete candidate, surrounding material and prior findings without the implementer's conclusions. Otherwise do this pass yourself.
+4. Record candidate content, covered paths, evidence-backed findings, dispositions and checks. Return findings through the [review cycle](github-review-cycle.md). Before publication require verified fixes, no undetermined findings and matching committed content. Reinspect the revised complete diff after corrections or base changes. Reuse unaffected evidence.
+5. For a recurring cause or regression explain what was missed and revisit the shared design and coverage. Local review never counts as a GitHub Codex round or replaces external review.

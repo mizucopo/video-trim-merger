@@ -1,0 +1,4 @@
+interface:
+  display_name: "実装を PR レビューまで完了"
+  short_description: "実装をコミットし、PR の作成または再開からレビュー対応まで実行"
+  default_prompt: "$mzz-finish-pr を使って、実装済みの変更をコミットし、PR の作成または再開から GitHub の Codex レビュー対応まで完了してください。"

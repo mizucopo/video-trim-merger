@@ -134,6 +134,10 @@ class Render:
             f.relative_to(path).as_posix() for name in ("workflows", "scripts")
             for f in (path / ".github" / name).rglob("*") if f.is_file()
         }
+        self.skills = {
+            f.relative_to(path).as_posix()
+            for f in (path / ".agents/skills").rglob("*") if f.is_file()
+        }
 
     def read(self, name):
         path = self.path / name
@@ -309,6 +313,11 @@ def managed_values(name, key, configs):
 def differences(base, head, old, new, updated_base, rules):
     local_workflows, local_keys = rules
     failures = []
+    # An untouched file can still be missing or stale after a partial update.
+    # Only the canonical renders define which paths belong to the shared bundle.
+    for name in sorted(old.skills | new.skills):
+        if head.read(name) != new.read(name):
+            failures.append(name)
     dockerignore = new.read(".dockerignore")
     if dockerignore is not None:
         if head.read(".dockerignore") != dockerignore:
