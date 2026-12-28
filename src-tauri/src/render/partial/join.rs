@@ -122,6 +122,7 @@ pub(super) fn verify(
         command.args(["-video_track_timescale", &scale.to_string()]);
     }
     let duration = (tail + head) as f64 * step;
+    let timer = Timer::new("mux", "preflight_copy");
     run_with_progress(
         command.arg(&path),
         operation,
@@ -134,6 +135,7 @@ pub(super) fn verify(
             duration,
         ),
     )?;
+    timer.finish();
     let staged = packet_tracks_with_progress(
         &path,
         &[Some(0)],
@@ -162,6 +164,11 @@ pub(super) fn verify(
         } else {
             "つなぎ目のシークを検証中"
         };
+        let timer = if position.is_some() {
+            Timer::new("boundary_seek", "preflight")
+        } else {
+            Timer::new("preflight_decode", "continuous")
+        };
         verify_decode(
             &path,
             position,
@@ -169,6 +176,7 @@ pub(super) fn verify(
             operation,
             counted_progress(progress, label, detail, expected, "フレーム"),
         )?;
+        timer.finish();
     }
     Ok(())
 }

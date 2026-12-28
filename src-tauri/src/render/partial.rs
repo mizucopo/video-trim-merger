@@ -737,6 +737,22 @@ impl Partial {
         self.parts.len() > 1 && !self.audio[track].reuse_config
     }
 
+    fn audio_method(&self, part: Option<&Part>) -> &'static str {
+        let mut methods = (0..self.audio.len()).map(|i| match part {
+            Some(part) if matches!(part.audio[i], Track::Copy(_)) => "copy",
+            Some(_) if self.continuous(i) => "alac",
+            Some(_) => "aac",
+            None if self.continuous(i) => "aac",
+            None => "copy",
+        });
+        let first = methods.next().unwrap_or("none");
+        if methods.all(|method| method == first) {
+            first
+        } else {
+            "mixed"
+        }
+    }
+
     pub(crate) fn target(&self) -> Option<Target<'_>> {
         self.parts
             .iter()
@@ -883,6 +899,8 @@ impl Partial {
                 clips: edits.len(),
                 audio_tracks: self.audio.len(),
                 record: &record,
+                method: "concat_staged",
+                audio_method: self.audio_method(None),
             },
             cursor,
             operation,
@@ -934,6 +952,7 @@ impl Partial {
                 }
             },
         )?;
+        let verify = Timer::new("final_verify", mode);
         let actual = packet_tracks_with_progress(
             &path,
             &indexes,
@@ -996,7 +1015,9 @@ impl Partial {
         if let Some(last) = actual[0].iter().max_by(|a, b| a.pts.total_cmp(&b.pts)) {
             seek_points.push(last.pts);
         }
+        verify.finish();
         let total = seek_points.len();
+        let seek_timer = Timer::new("boundary_seek", "output");
         for (index, point) in seek_points.into_iter().enumerate() {
             check_cancelled(operation)?;
             progress(Progress::Counted {
@@ -1029,6 +1050,7 @@ impl Partial {
                 },
             )?;
         }
+        seek_timer.finish();
         Ok(Rendered { path, record })
     }
 
@@ -1176,9 +1198,16 @@ impl Partial {
             .args(["-avoid_negative_ts", "disabled", "-f", "mp4"])
             .arg(path);
         progress.report(part, None);
+        let method = match encoder {
+            Some(video) if stitched.is_none() => video.encoder_name(),
+            _ => "copy",
+        };
+        let timer = Timer::new("partial", method).audio(self.audio_method(Some(part)));
         run_with_progress(&mut command, operation, encoder, |time| {
             progress.report(part, Some(time))
-        })
+        })?;
+        timer.finish();
+        Ok(())
     }
 
     fn encode_video(

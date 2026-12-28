@@ -18,8 +18,10 @@ mod encoder;
 mod partial;
 mod recovery;
 mod retained_audio;
+pub(crate) mod timing;
 pub(crate) use encoder::{GpuMode, RenderError, Target, Video};
 pub(crate) use partial::{CheckedParts, Partial};
+use timing::Timer;
 
 const TICK: f64 = 0.001;
 const SAMPLE_RATE: u32 = 48_000;
@@ -679,6 +681,12 @@ pub(crate) fn copy(
             audio_tracks: usize::from(first.audio().is_some()),
             clips: count,
             record: &record,
+            method: if direct { "direct_copy" } else { "concat_copy" },
+            audio_method: if first.audio().is_some() {
+                "copy"
+            } else {
+                "none"
+            },
         },
         plan.duration,
         operation,
@@ -703,6 +711,7 @@ pub(crate) fn copy(
             }
         },
     )?;
+    let verify = Timer::new("final_verify", "stream_copy");
     let actual = packets(
         &path,
         None,
@@ -762,6 +771,7 @@ pub(crate) fn copy(
             "コピー後に色・向き・追加情報を含むトラック設定の一致を確認できません。".into(),
         ));
     }
+    verify.finish();
     Ok(Rendered { path, record })
 }
 
@@ -851,6 +861,8 @@ pub(crate) fn encode(
             audio_tracks: usize::from(settings.audio),
             clips: plan.adopted_edits().count(),
             record: &record,
+            method: "concat_encoded",
+            audio_method: if settings.audio { "aac" } else { "none" },
         },
         duration,
         operation,
@@ -862,6 +874,7 @@ pub(crate) fn encode(
             }
         },
     )?;
+    let verify = Timer::new("final_verify", "full");
     let output = verify_output(
         &path,
         duration,
@@ -888,6 +901,7 @@ pub(crate) fn encode(
         operation,
         &mut progress,
     )?;
+    verify.finish();
     Ok(Rendered { path, record })
 }
 
@@ -1037,7 +1051,13 @@ fn encode_part(
             "mov",
         ])
         .arg(path);
+    let timer = Timer::new("full_encode", encoding.encoder_name()).audio(if settings.audio {
+        "pcm"
+    } else {
+        "none"
+    });
     run_with_progress(&mut command, operation, Some(encoding), progress)?;
+    timer.finish();
     let output = probe_output(path, operation)?;
     let actual = output
         .streams
@@ -1115,6 +1135,8 @@ struct Mux<'a> {
     folder: &'a Path,
     audio_tracks: usize,
     record: &'a str,
+    method: &'static str,
+    audio_method: &'static str,
 }
 
 fn finish(
@@ -1131,6 +1153,8 @@ fn finish(
         folder,
         audio_tracks,
         record,
+        method,
+        audio_method,
     } = mux;
     let record_path = folder.join("edit.ffmetadata");
     let record = record
@@ -1169,9 +1193,11 @@ fn finish(
         })
     };
     report(None);
+    let timer = Timer::new("mux", method).audio(audio_method);
     run_with_progress(&mut command, operation, None, |elapsed| {
         report(Some(elapsed.min(duration)));
     })?;
+    timer.finish();
     Ok(path)
 }
 
@@ -1242,6 +1268,7 @@ fn packet_tracks_with_progress(
     if hash {
         command.args(["-show_data_hash", "sha256"]);
     }
+    let timer = Timer::new("packet_scan", if hash { "sha256" } else { "plain" });
     let (streams, invalid) = media::read_process(
         command.args(["-of", "compact=p=1:nk=0", "-i"]).arg(path),
         operation,
@@ -1254,6 +1281,7 @@ fn packet_tracks_with_progress(
             "映像または音声に不連続な時刻のパケットがあります。".into(),
         ));
     }
+    timer.finish();
     Ok(streams)
 }
 

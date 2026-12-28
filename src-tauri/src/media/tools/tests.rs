@@ -159,6 +159,7 @@ fn uses_explicit_tools_outside_path_for_loading_scanning_preview_and_verified_ex
                 video: Video::Copy,
             },
             tools,
+            Default::default(),
         ));
     });
     // A new setting must not change which tools render an already approved export.
