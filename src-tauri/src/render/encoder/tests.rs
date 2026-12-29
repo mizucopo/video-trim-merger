@@ -111,6 +111,33 @@ fn distinguish_decoder_and_encoder_failures_with_the_same_vendor_codec() {
 }
 
 #[test]
+fn qsv_device_loss_is_not_a_disk_error_but_storage_failures_still_stop() {
+    let classify = |s: &str| RenderError::decoding("ffmpeg", s.as_bytes(), &Video::Gpu(QSV));
+    for failure in ["device lost", "device failed", "GPU Hang"] {
+        let log = format!(
+            "[hevc_qsv @ 0] Error during QSV decoding.: {failure} (-13)\n\
+             [dec:hevc_qsv @ 0] Decoding error: Input/output error\n\
+             [dec:hevc_qsv @ 0] Task finished with error code: -5 (Input/output error)"
+        );
+        assert!(matches!(classify(&log), RenderError::Decoder(_)));
+        for io in [
+            "No space left on device",
+            "Error writing trailer",
+            "[in#0 @ 0] Input/output error",
+        ] {
+            assert!(matches!(
+                classify(&format!("{log}\n{io}")),
+                RenderError::Stop(_)
+            ));
+        }
+    }
+    assert!(matches!(
+        classify("[dec:h264_qsv @ 0] Decoding error: Input/output error"),
+        RenderError::Stop(_)
+    ));
+}
+
+#[test]
 fn only_hardware_failures_are_retried_during_encoding() {
     let video = Video::Gpu(VIDEOTOOLBOX);
     let classify = |line: &str| RenderError::process("ffmpeg", line.as_bytes(), Some(&video));

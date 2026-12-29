@@ -349,32 +349,48 @@ impl RenderError {
     // encoder, mux, audio and I/O handling for unrelated failures.
     pub(super) fn decoding(tool: &str, stderr: &[u8], video: &Video) -> Self {
         let log = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+        // FFmpeg maps QSV device loss to EIO. Ignore that specific text only
+        // on decoder lines and only with an explicit QSV device diagnostic.
+        let qsv_fault = log.lines().any(|line| {
+            line.contains("error during qsv decoding")
+                && ["device lost", "device failed", "gpu hang"]
+                    .iter()
+                    .any(|message| line.contains(message))
+        });
+        let io_failure = log.lines().any(|line| {
+            if qsv_fault && (line.contains("[dec:h264_qsv ") || line.contains("[dec:hevc_qsv ")) {
+                storage_error(&line.replace("input/output error", ""))
+            } else {
+                storage_error(line)
+            }
+        });
+        let decode_error = qsv_fault
+            || [
+                "hwaccel",
+                "hwdownload",
+                "stats_enc_pre",
+                "wrapped_avframe",
+                "enc_time_base",
+                "[dec:h264 ",
+                "[dec:hevc ",
+                "[dec:h264_qsv ",
+                "[dec:hevc_qsv ",
+                "[dec:h264_amf ",
+                "[dec:hevc_amf ",
+                "[h264 @",
+                "[hevc @",
+                "cuda_error",
+                "cuviddecodepicture",
+                "d3d11va",
+                "vtdecompressionsession",
+            ]
+            .iter()
+            .any(|s| log.contains(s));
         // Driver setup can report "Operation not permitted" even before
         // FFmpeg opens the input or output.
         if log.contains("device setup failed for decoder")
             || log.contains("no device available for decoder")
-            || (!storage_error(&log)
-                && [
-                    "hwaccel",
-                    "hwdownload",
-                    "stats_enc_pre",
-                    "wrapped_avframe",
-                    "enc_time_base",
-                    "[dec:h264 ",
-                    "[dec:hevc ",
-                    "[dec:h264_qsv ",
-                    "[dec:hevc_qsv ",
-                    "[dec:h264_amf ",
-                    "[dec:hevc_amf ",
-                    "[h264 @",
-                    "[hevc @",
-                    "cuda_error",
-                    "cuviddecodepicture",
-                    "d3d11va",
-                    "vtdecompressionsession",
-                ]
-                .iter()
-                .any(|s| log.contains(s)))
+            || (!io_failure && decode_error)
         {
             return Self::Decoder(media::command_error(tool, stderr));
         }
