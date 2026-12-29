@@ -44,6 +44,100 @@ fn settings_probe_each_encoder_and_report_actual_encoding_failures() {
 }
 
 #[test]
+fn only_decoder_failures_retry_the_current_part() {
+    let classify =
+        |message: &str| RenderError::decoding("ffmpeg", message.as_bytes(), &Video::Gpu(NVENC));
+    for message in [
+        "[aac @ 0] Error encoding a frame",
+        "Invalid data found when processing input",
+        "Error opening output file part.mov.",
+        "[Parsed_hwdownload_0] Failed\nNo space left on device",
+    ] {
+        assert!(
+            matches!(classify(message), RenderError::Stop(_)),
+            "{message}"
+        );
+    }
+    for message in [
+        "Device setup failed for decoder: Operation not permitted",
+        "Unrecognized hwaccel: unavailable_device.",
+        "[Parsed_hwdownload_0] Failed to download frame",
+        "Unrecognized option 'stats_enc_pre:v'",
+        "[dec:hevc @ 0] Error submitting packet to decoder",
+    ] {
+        assert!(
+            matches!(classify(message), RenderError::Decoder(_)),
+            "{message}"
+        );
+    }
+    assert!(matches!(
+        classify("Non-monotonic DTS\nError submitting a packet to the muxer"),
+        RenderError::Invalid(_)
+    ));
+    assert!(matches!(
+        classify("[h264_nvenc @ 0] Error encoding a frame"),
+        RenderError::Hardware(_)
+    ));
+}
+
+#[test]
+fn distinguish_decoder_and_encoder_failures_with_the_same_vendor_codec() {
+    for hw in [AMF, QSV] {
+        let classify =
+            |log: String| RenderError::decoding("ffmpeg", log.as_bytes(), &Video::Gpu(hw));
+        for codec in [hw.name.to_owned(), hw.name.replace("h264", "hevc")] {
+            assert!(matches!(
+                classify(format!(
+                    "[dec:{codec} @ 0] Hardware device setup failed for decoder: Unknown error occurred"
+                )),
+                RenderError::Decoder(_)
+            ));
+            assert!(matches!(
+                classify(format!(
+                    "[dec:{codec} @ 0] Error submitting packet to decoder"
+                )),
+                RenderError::Decoder(_)
+            ));
+            assert!(matches!(
+                classify(format!("[dec:{codec} @ 0] Error\nNo space left on device")),
+                RenderError::Stop(_)
+            ));
+        }
+        assert!(matches!(
+            classify(format!("[enc:{} @ 0] Error encoding a frame", hw.name)),
+            RenderError::Hardware(_)
+        ));
+    }
+}
+
+#[test]
+fn qsv_device_loss_is_not_a_disk_error_but_storage_failures_still_stop() {
+    let classify = |s: &str| RenderError::decoding("ffmpeg", s.as_bytes(), &Video::Gpu(QSV));
+    for failure in ["device lost", "device failed", "GPU Hang"] {
+        let log = format!(
+            "[hevc_qsv @ 0] Error during QSV decoding.: {failure} (-13)\n\
+             [dec:hevc_qsv @ 0] Decoding error: Input/output error\n\
+             [dec:hevc_qsv @ 0] Task finished with error code: -5 (Input/output error)"
+        );
+        assert!(matches!(classify(&log), RenderError::Decoder(_)));
+        for io in [
+            "No space left on device",
+            "Error writing trailer",
+            "[in#0 @ 0] Input/output error",
+        ] {
+            assert!(matches!(
+                classify(&format!("{log}\n{io}")),
+                RenderError::Stop(_)
+            ));
+        }
+    }
+    assert!(matches!(
+        classify("[dec:h264_qsv @ 0] Decoding error: Input/output error"),
+        RenderError::Stop(_)
+    ));
+}
+
+#[test]
 fn only_hardware_failures_are_retried_during_encoding() {
     let video = Video::Gpu(VIDEOTOOLBOX);
     let classify = |line: &str| RenderError::process("ffmpeg", line.as_bytes(), Some(&video));
