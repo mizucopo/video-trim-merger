@@ -9,6 +9,7 @@ Consult the guides relevant to the task.
 - For Codex, select the [repository skill](docs/agents/skills.md) matching the requested scope. Use `mzz-finish-pr` for implementation and `mzz-apply-copier-pr` for routine template updates. For commit, PR creation or local Copier work alone, use the corresponding `mz-` skill and stop there.
 - Before staging or committing, follow the [commit guidelines](docs/agents/commits.md).
 - Use [CONTRIBUTING.md](CONTRIBUTING.md) from the fetched PR base for publication policy.
+- When adding or fixing features, changing documentation or reviewing those PRs, follow the [README and docs guide](docs/agents/readme.md).
 - [Tauri checks](.codex/languages/typescript.md) apply to both `src/` and `src-tauri/`, even for Rust-only app changes.
 - [Rust setup](.codex/languages/rust.md) covers the app lockfile in `src-tauri/`.
 - Before changing terminology or architecture, read [the domain guide](docs/agents/domain.md).

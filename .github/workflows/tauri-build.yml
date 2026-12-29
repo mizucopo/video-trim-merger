@@ -23,6 +23,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
+      actions: read
     outputs:
       publish: ${{ steps.prepare.outputs.publish || 'false' }}
       release_sha: ${{ steps.prepare.outputs.release_sha }}
@@ -91,10 +92,13 @@ jobs:
         with:
           python-version: "3.14"
       - name: Verify and checkout numbering commit
+        id: numbering
         run: python -I .github/scripts/release.py checkout-numbered
 
       - name: Verify numbering commit and read publication data
         env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
           export RELEASE_PLAN_OUTPUT="$RUNNER_TEMP/release-plan.json"
@@ -338,6 +342,7 @@ jobs:
         with:
           python-version: "3.14"
       - name: Verify and checkout numbering commit
+        id: numbering
         run: python -I .github/scripts/release.py checkout-numbered
 
       - name: Set up Node.js
@@ -419,6 +424,7 @@ jobs:
         with:
           python-version: "3.14"
       - name: Verify and checkout numbering commit
+        id: numbering
         run: python -I .github/scripts/release.py checkout-numbered
 
       - name: Set up Node.js
@@ -669,6 +675,7 @@ jobs:
             dbus-run-session -- xvfb-run -a bash tests/gui-smoke.sh "$RUST_TARGET" "${applications[0]}" "$ZIP_PATH"
           fi
       - name: Upload distribution ZIP
+        if: steps.numbering.outputs.tag_exists == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ZIP_PREFIX }}-${{ matrix.platform }}.zip
@@ -678,6 +685,8 @@ jobs:
           if-no-files-found: error
 
   publish:
+    outputs:
+      tag_oid: ${{ steps.finalize.outputs.tag_oid }}
     env:
       RELEASE_SHA: ${{ needs.preflight.outputs.release_sha }}
     permissions:
@@ -698,10 +707,13 @@ jobs:
         with:
           python-version: "3.14"
       - name: Verify and checkout numbering commit
+        id: numbering
         run: python -I .github/scripts/release.py checkout-numbered
 
       - name: Verify numbering commit and read publication data
         env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
           export RELEASE_PLAN_OUTPUT="$RUNNER_TEMP/release-plan.json"
@@ -738,6 +750,7 @@ jobs:
           done
 
       - name: Finalize verified Git tag
+        id: finalize
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERIFIED_DIR: ${{ needs.preflight.outputs.needs_artifacts == 'true' && format('{0}/release-assets', runner.temp) || '' }}
@@ -1031,10 +1044,13 @@ jobs:
         with:
           python-version: "3.14"
       - name: Verify and checkout numbering commit
+        id: numbering
         run: python -I .github/scripts/release.py checkout-numbered
 
       - name: Verify numbering commit and read publication data
         env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
           export RELEASE_PLAN_OUTPUT="$RUNNER_TEMP/release-plan.json"
@@ -1098,3 +1114,38 @@ jobs:
           done
           echo '::error::Tap notification failed. Rerun this failed job or run the Tap workflow manually.'
           exit 1
+
+  cleanup-candidate:
+    name: cleanup-candidate ${{ needs.prepare.outputs.release_sha }} ${{ needs.publish.outputs.tag_oid }}
+    needs: [prepare, preflight, quality, build, publish, promote-latest, notify-homebrew]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.publish == 'true' &&
+      needs.preflight.result == 'success' && needs.publish.result == 'success' &&
+      ((needs.preflight.outputs.needs_build == 'true' && needs.quality.result == 'success' && needs.build.result == 'success') ||
+      (needs.preflight.outputs.needs_build == 'false' && needs.quality.result == 'skipped' && needs.build.result == 'skipped')) &&
+      (needs.notify-homebrew.result == 'success' ||
+      (needs.notify-homebrew.result == 'skipped' && !(needs.promote-latest.outputs.promoted == 'true' && !contains(needs.preflight.outputs.version, '-') && !contains(needs.preflight.outputs.version, '+') && vars.HOMEBREW_TAP_NOTIFY_ENABLED == 'true'))) &&
+      ((needs.preflight.outputs.is_prerelease == 'false' && needs.promote-latest.result == 'success') ||
+      (needs.preflight.outputs.is_prerelease == 'true' && needs.promote-latest.result == 'skipped'))
+      }}
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_TAG_OID: ${{ needs.publish.outputs.tag_oid }}
+      RELEASE_PROMOTED: ${{ needs.promote-latest.outputs.promoted }}
+      NOTIFICATION_RESULT: ${{ needs.notify-homebrew.result }}
+    steps:
+      - name: Checkout release control code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Verify publication and remove this run's candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/release.py cleanup-candidate
