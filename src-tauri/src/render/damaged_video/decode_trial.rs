@@ -229,6 +229,9 @@ fn normal_export_selects_decoder_after_diagnosis() {
             );
         }
         if required {
+            let edit = &plan.edits[0];
+            let selected = settings.decoder_for(edit, edit.kept[0], &video);
+            qualify(&clip, &baseline(&clip).unwrap(), selected).unwrap();
             // Simulate an extra decoded frame. Even a valid MOV of exactly
             // the requested duration must be discarded and regenerated.
             plan.edits[0].verified_video_pts.remove(20);

@@ -95,7 +95,7 @@ pub(super) fn render(
                 let _ = dir.keep();
                 return Ok((relative, output));
             }
-            Err(RenderError::Hardware(_)) => (),
+            Err(RenderError::Decoder(_)) => (),
             Err(error) => return Err(error),
         }
     }
@@ -156,6 +156,7 @@ pub(super) fn run(
     path: &Path,
     edit: &Edit,
     span: Span,
+    encoding: &Video,
     operation: Option<&Operation>,
     progress: impl FnMut(f64),
 ) -> Result<(), RenderError> {
@@ -190,41 +191,21 @@ pub(super) fn run(
         operation,
         None,
         |stdout| read_progress(stdout, progress),
-        decoder_error,
+        |tool, stderr| RenderError::decoding(tool, stderr, encoding),
     )?;
     if !diagnostics.is_empty() {
-        return Err(decoder_error("ffmpeg", &diagnostics));
+        return Err(RenderError::decoding("ffmpeg", &diagnostics, encoding));
     }
     let file = fs::File::open(stats).map_err(|e| e.to_string())?;
     let (base, pts) = expected(edit, span).ok_or("復号時刻を確認できません。")?;
     let valid = matches_pts(BufReader::new(file), base, pts).map_err(|e| e.to_string())?;
     check_cancelled(operation)?;
     if !valid {
-        return Err(RenderError::Hardware(
+        return Err(RenderError::Decoder(
             "復号したフレームの時刻が CPU 診断と一致しません。".into(),
         ));
     }
     Ok(())
-}
-
-fn decoder_error(tool: &str, stderr: &[u8]) -> RenderError {
-    let log = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    let reason = media::command_error(tool, stderr);
-    // Drivers can report e.g. "Operation not permitted" for device setup.
-    // Process launch and cancellation never reach this callback.
-    if log.contains("device setup failed for decoder")
-        || log.contains("no device available for decoder")
-    {
-        return RenderError::Hardware(reason);
-    }
-    if encoder::storage_error(&log)
-        || log.contains("error opening output file ")
-        || log.contains("error submitting a packet to the muxer")
-        || log.contains("error muxing a packet")
-    {
-        return RenderError::Stop(reason);
-    }
-    RenderError::Hardware(reason)
 }
 
 #[cfg(test)]
@@ -279,10 +260,7 @@ mod tests {
             attempts.push(decoder.name);
             if decoder.hardware() {
                 fs::write(path, "unfinished").unwrap();
-                return Err(decoder_error(
-                    "ffmpeg",
-                    b"Device setup failed for decoder: Operation not permitted",
-                ));
+                return Err(RenderError::Decoder("unavailable".into()));
             }
             assert!(!path.exists());
             assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
@@ -291,8 +269,8 @@ mod tests {
         assert!(matches!(failed, Err(RenderError::Stop(s)) if s == "original CPU failure"));
         assert_eq!(attempts, ["cuda", "cpu"]);
         for failure in [
-            decoder_error("ffmpeg", b"Error writing trailer: No space left on device"),
-            decoder_error("ffmpeg", b"Error opening output file path"),
+            RenderError::Hardware("encoder".into()),
+            RenderError::Stop("disk".into()),
             RenderError::Stop(crate::operation::CANCELLED.into()),
         ] {
             let mut error = Some(failure);
@@ -300,7 +278,10 @@ mod tests {
                 assert!(decoder.hardware());
                 Err(error.take().unwrap())
             });
-            assert!(matches!(result, Err(RenderError::Stop(_))));
+            assert!(matches!(
+                result,
+                Err(RenderError::Stop(_) | RenderError::Hardware(_))
+            ));
         }
     }
 }

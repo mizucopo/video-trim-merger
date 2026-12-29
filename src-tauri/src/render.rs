@@ -1089,7 +1089,15 @@ fn encode_part(
         .decoder(decoder.name)
         .audio(if settings.audio { "pcm" } else { "none" });
     if decoder.hardware() {
-        decoder::run(&mut command, path, edit, span, operation, progress)?;
+        decoder::run(
+            &mut command,
+            path,
+            edit,
+            span,
+            encoding,
+            operation,
+            progress,
+        )?;
     } else {
         run_with_progress(&mut command, operation, Some(encoding), progress)?;
     }

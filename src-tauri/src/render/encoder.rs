@@ -308,6 +308,7 @@ pub(crate) enum RenderError {
     Incompatible(String),
     Invalid(String),
     Hardware(String),
+    Decoder(String),
 }
 
 // Unclassified errors (including process launch, file I/O and cancellation)
@@ -330,7 +331,8 @@ impl RenderError {
             Self::Invalid(reason)
             | Self::Incompatible(reason)
             | Self::Stop(reason)
-            | Self::Hardware(reason) => reason,
+            | Self::Hardware(reason)
+            | Self::Decoder(reason) => reason,
         }
     }
 
@@ -339,6 +341,38 @@ impl RenderError {
             Self::Invalid(reason) => Self::Incompatible(reason),
             other => other,
         }
+    }
+
+    // A failed device decode retries just the part. Preserve the usual
+    // encoder, mux, audio and I/O handling for unrelated failures.
+    pub(super) fn decoding(tool: &str, stderr: &[u8], video: &Video) -> Self {
+        let log = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+        // Driver setup can report "Operation not permitted" even before
+        // FFmpeg opens the input or output.
+        if log.contains("device setup failed for decoder")
+            || log.contains("no device available for decoder")
+            || (!storage_error(&log)
+                && [
+                    "hwaccel",
+                    "hwdownload",
+                    "stats_enc_pre",
+                    "wrapped_avframe",
+                    "enc_time_base",
+                    "[dec:h264 ",
+                    "[dec:hevc ",
+                    "[h264 @",
+                    "[hevc @",
+                    "cuda_error",
+                    "cuviddecodepicture",
+                    "d3d11va",
+                    "vtdecompressionsession",
+                ]
+                .iter()
+                .any(|s| log.contains(s)))
+        {
+            return Self::Decoder(media::command_error(tool, stderr));
+        }
+        Self::process(tool, stderr, Some(video))
     }
 
     pub(super) fn process(tool: &str, stderr: &[u8], video: Option<&Video>) -> Self {
@@ -404,7 +438,7 @@ impl RenderError {
     }
 }
 
-pub(super) fn storage_error(log: &str) -> bool {
+fn storage_error(log: &str) -> bool {
     [
         "no space left",
         "disk full",
@@ -454,7 +488,9 @@ impl Hardware {
         let reason = match error {
             RenderError::Hardware(_) => "映像のエンコードに失敗しました。",
             RenderError::Invalid(_) => "出力の形式または同期を検証できませんでした。",
-            RenderError::Stop(_) | RenderError::Incompatible(_) => return None,
+            RenderError::Stop(_) | RenderError::Incompatible(_) | RenderError::Decoder(_) => {
+                return None;
+            }
         };
         Some(format!("GPU（{}）での{reason}", self.name))
     }

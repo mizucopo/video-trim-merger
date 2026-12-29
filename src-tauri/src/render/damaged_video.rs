@@ -231,6 +231,7 @@ struct Scan {
     packets: Vec<Picture>,
     decoded: HashSet<i64>,
     ambiguous: bool,
+    corrupt_packet: bool,
 }
 
 fn scan(reader: impl BufRead, mut progress: impl FnMut(i64)) -> io::Result<Scan> {
@@ -241,6 +242,7 @@ fn scan(reader: impl BufRead, mut progress: impl FnMut(i64)) -> io::Result<Scan>
         let number = |key| field(key).and_then(|s| s.parse::<i64>().ok());
         if line.starts_with("packet|") {
             let flags = field("flags=").unwrap_or_default();
+            scan.corrupt_packet |= flags.contains('C');
             if flags.contains('D') {
                 continue;
             }
@@ -338,7 +340,8 @@ fn inspect(
     if !scan.ambiguous && scan.packets.iter().all(|p| scan.decoded.contains(&p.pts)) {
         // Absence of a gap alone does not qualify a source for HW decoding.
         // Do not change the existing CPU damage/recovery decision.
-        let clean = diagnostics.is_empty()
+        let clean = !scan.corrupt_packet
+            && diagnostics.is_empty()
             && decoder::eligible(clip)
             && time_base.is_some()
             && scan.packets.first().is_some_and(|p| p.key)
@@ -482,6 +485,14 @@ pub(super) fn bounded_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_packet_disqualifies_device_even_with_matching_pts() {
+        let data = b"packet|pts=0|dts=0|duration=1|flags=K_C\nframe|pts=0\n";
+        let scan = scan(&data[..], |_| {}).unwrap();
+        assert!(!scan.ambiguous && scan.decoded.contains(&scan.packets[0].pts));
+        assert!(scan.corrupt_packet);
+    }
 
     #[test]
     fn reports_only_packet_times_used_by_the_inspection() {

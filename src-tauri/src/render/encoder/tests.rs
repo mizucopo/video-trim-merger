@@ -44,6 +44,43 @@ fn settings_probe_each_encoder_and_report_actual_encoding_failures() {
 }
 
 #[test]
+fn only_decoder_failures_retry_the_current_part() {
+    let classify =
+        |message: &str| RenderError::decoding("ffmpeg", message.as_bytes(), &Video::Gpu(NVENC));
+    for message in [
+        "[aac @ 0] Error encoding a frame",
+        "Invalid data found when processing input",
+        "Error opening output file part.mov.",
+        "[Parsed_hwdownload_0] Failed\nNo space left on device",
+    ] {
+        assert!(
+            matches!(classify(message), RenderError::Stop(_)),
+            "{message}"
+        );
+    }
+    for message in [
+        "Device setup failed for decoder: Operation not permitted",
+        "Unrecognized hwaccel: unavailable_device.",
+        "[Parsed_hwdownload_0] Failed to download frame",
+        "Unrecognized option 'stats_enc_pre:v'",
+        "[dec:hevc @ 0] Error submitting packet to decoder",
+    ] {
+        assert!(
+            matches!(classify(message), RenderError::Decoder(_)),
+            "{message}"
+        );
+    }
+    assert!(matches!(
+        classify("Non-monotonic DTS\nError submitting a packet to the muxer"),
+        RenderError::Invalid(_)
+    ));
+    assert!(matches!(
+        classify("[h264_nvenc @ 0] Error encoding a frame"),
+        RenderError::Hardware(_)
+    ));
+}
+
+#[test]
 fn only_hardware_failures_are_retried_during_encoding() {
     let video = Video::Gpu(VIDEOTOOLBOX);
     let classify = |line: &str| RenderError::process("ffmpeg", line.as_bytes(), Some(&video));
