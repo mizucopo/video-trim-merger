@@ -14,6 +14,11 @@ pub(super) const CPU: Decoder = Decoder {
     options: &[],
 };
 
+const D3D11VA: Decoder = Decoder {
+    name: "d3d11va",
+    options: &["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"],
+};
+
 pub(super) fn backend(os: &str, encoder: &str) -> Decoder {
     match (os, encoder) {
         ("macos", "h264_videotoolbox") => Decoder {
@@ -29,10 +34,15 @@ pub(super) fn backend(os: &str, encoder: &str) -> Decoder {
             name: "cuda",
             options: &["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
         },
-        ("windows", "h264_qsv" | "h264_amf" | "h264_mf") => Decoder {
-            name: "d3d11va",
-            options: &["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"],
+        ("windows", "h264_qsv") => Decoder {
+            name: "qsv",
+            options: &["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"],
         },
+        ("windows", "h264_amf") => Decoder {
+            name: "amf",
+            options: &["-hwaccel", "amf", "-hwaccel_output_format", "amf"],
+        },
+        ("windows", "h264_mf") => D3D11VA,
         _ => CPU,
     }
 }
@@ -71,6 +81,14 @@ impl Decoder {
             "hwdownload,format=nv12,format=yuv420p,"
         }
     }
+
+    fn fallback(self) -> Self {
+        // The three vendor backends are Windows-only in full conversion.
+        match self.name {
+            "cuda" | "amf" | "qsv" => D3D11VA,
+            _ => CPU,
+        }
+    }
 }
 
 // The trial has its own files. A partial MOV must never be concatenated,
@@ -78,16 +96,16 @@ impl Decoder {
 pub(super) fn render(
     folder: &Path,
     index: usize,
-    decoder: Decoder,
+    decoder: &mut Decoder,
     mut attempt: impl FnMut(&Path, Decoder) -> Result<media::Probe, RenderError>,
 ) -> Result<(String, media::Probe), RenderError> {
     let name = format!("part-{index}.mov");
-    if decoder.hardware() {
+    while decoder.hardware() {
         let dir = tempfile::Builder::new()
             .prefix("decode-")
             .tempdir_in(folder)
             .map_err(|e| e.to_string())?;
-        match attempt(&dir.path().join(&name), decoder) {
+        match attempt(&dir.path().join(&name), *decoder) {
             Ok(output) => {
                 let component = dir.path().file_name().unwrap().to_string_lossy();
                 let relative = format!("{component}/{name}");
@@ -95,7 +113,10 @@ pub(super) fn render(
                 let _ = dir.keep();
                 return Ok((relative, output));
             }
-            Err(RenderError::Decoder(_)) => (),
+            Err(RenderError::Decoder(_)) => *decoder = decoder.fallback(),
+            // A timeline mismatch is not a capability problem. Use the
+            // strict CPU reference directly, without another device trial.
+            Err(RenderError::DecodedTimeline(_)) => *decoder = CPU,
             Err(error) => return Err(error),
         }
     }
@@ -201,7 +222,7 @@ pub(super) fn run(
     let valid = matches_pts(BufReader::new(file), base, pts).map_err(|e| e.to_string())?;
     check_cancelled(operation)?;
     if !valid {
-        return Err(RenderError::Decoder(
+        return Err(RenderError::DecodedTimeline(
             "復号したフレームの時刻が CPU 診断と一致しません。".into(),
         ));
     }
@@ -214,11 +235,16 @@ mod tests {
 
     #[test]
     fn only_supported_gpu_encoders_enable_device_frames() {
-        for encoder in ["h264_qsv", "h264_mf", "h264_amf"] {
+        for (encoder, name, format) in [
+            ("h264_qsv", "qsv", "qsv"),
+            ("h264_amf", "amf", "amf"),
+            ("h264_mf", "d3d11va", "d3d11"),
+        ] {
             let d = backend("windows", encoder);
+            assert_eq!(d.name, name);
             assert_eq!(
                 d.options,
-                ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]
+                ["-hwaccel", name, "-hwaccel_output_format", format]
             );
         }
         assert_eq!(backend("windows", "h264_nvenc").name, "cuda");
@@ -233,6 +259,48 @@ mod tests {
                 assert!(!backend(os, v.encoder_name()).hardware());
             }
         }
+    }
+
+    #[test]
+    fn vendor_failure_uses_d3d11_then_cpu_and_keeps_the_choice_for_this_source() {
+        for (encoder, first) in [
+            ("h264_amf", "amf"),
+            ("h264_qsv", "qsv"),
+            ("h264_nvenc", "cuda"),
+        ] {
+            for (available, expected) in [
+                (first, vec![first, first]),
+                ("d3d11va", vec![first, "d3d11va", "d3d11va"]),
+                ("cpu", vec![first, "d3d11va", "cpu", "cpu"]),
+            ] {
+                let folder = tempfile::tempdir().unwrap();
+                let mut device = backend("windows", encoder);
+                let mut attempts = Vec::new();
+                for index in 0..2 {
+                    let (part, _) = render(folder.path(), index, &mut device, |path, decoder| {
+                        assert!(!path.exists());
+                        attempts.push(decoder.name);
+                        if decoder.name != available {
+                            fs::write(path, "partial").unwrap();
+                            return Err(RenderError::Decoder("unavailable".into()));
+                        }
+                        fs::write(path, decoder.name).unwrap();
+                        Ok(
+                            serde_json::from_value(serde_json::json!({"streams":[], "format":{}}))
+                                .unwrap(),
+                        )
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        fs::read_to_string(folder.path().join(part)).unwrap(),
+                        available
+                    );
+                }
+                assert_eq!(attempts, expected);
+                assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+            }
+        }
+        assert!(!backend("macos", "h264_videotoolbox").fallback().hardware());
     }
 
     #[test]
@@ -252,15 +320,15 @@ mod tests {
     }
 
     #[test]
-    fn retry_only_the_failed_device_attempt_in_a_new_file() {
+    fn timeline_mismatch_goes_straight_to_cpu_and_unrelated_failures_stop() {
         let folder = tempfile::tempdir().unwrap();
-        let hw = backend("windows", "h264_nvenc");
+        let mut hw = backend("windows", "h264_nvenc");
         let mut attempts = Vec::new();
-        let failed = render(folder.path(), 1, hw, |path, decoder| {
+        let failed = render(folder.path(), 1, &mut hw, |path, decoder| {
             attempts.push(decoder.name);
             if decoder.hardware() {
                 fs::write(path, "unfinished").unwrap();
-                return Err(RenderError::Decoder("unavailable".into()));
+                return Err(RenderError::DecodedTimeline("mismatch".into()));
             }
             assert!(!path.exists());
             assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
@@ -274,7 +342,8 @@ mod tests {
             RenderError::Stop(crate::operation::CANCELLED.into()),
         ] {
             let mut error = Some(failure);
-            let result = render(folder.path(), 2, hw, |_, decoder| {
+            let mut hw = backend("windows", "h264_nvenc");
+            let result = render(folder.path(), 2, &mut hw, |_, decoder| {
                 assert!(decoder.hardware());
                 Err(error.take().unwrap())
             });

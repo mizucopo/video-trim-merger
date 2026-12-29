@@ -822,6 +822,8 @@ pub(crate) fn encode(
         .output_range
         .end;
     for edit in plan.adopted_edits() {
+        // Remember a failed backend for the rest of this source only.
+        let mut source_decoder = None;
         for _ in &edit.kept {
             check_cancelled(operation)?;
             let (entry, frames) = &timeline[index];
@@ -839,7 +841,13 @@ pub(crate) fn encode(
             };
             report((index > 0).then_some(entry.output_range.start));
             total_frames += frames;
-            let decoder = settings.decoder_for(edit, entry.source_range, video);
+            let preferred = settings.decoder_for(edit, entry.source_range, video);
+            let mut cpu = decoder::CPU;
+            let decoder = if preferred.hardware() {
+                source_decoder.get_or_insert(preferred)
+            } else {
+                &mut cpu
+            };
             let (name, output) = decoder::render(folder, index, decoder, |path, decoder| {
                 check_cancelled(operation)?;
                 encode_part(

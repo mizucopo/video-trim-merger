@@ -309,6 +309,7 @@ pub(crate) enum RenderError {
     Invalid(String),
     Hardware(String),
     Decoder(String),
+    DecodedTimeline(String),
 }
 
 // Unclassified errors (including process launch, file I/O and cancellation)
@@ -332,7 +333,8 @@ impl RenderError {
             | Self::Incompatible(reason)
             | Self::Stop(reason)
             | Self::Hardware(reason)
-            | Self::Decoder(reason) => reason,
+            | Self::Decoder(reason)
+            | Self::DecodedTimeline(reason) => reason,
         }
     }
 
@@ -360,6 +362,10 @@ impl RenderError {
                     "enc_time_base",
                     "[dec:h264 ",
                     "[dec:hevc ",
+                    "[dec:h264_qsv ",
+                    "[dec:hevc_qsv ",
+                    "[dec:h264_amf ",
+                    "[dec:hevc_amf ",
                     "[h264 @",
                     "[hevc @",
                     "cuda_error",
@@ -488,7 +494,10 @@ impl Hardware {
         let reason = match error {
             RenderError::Hardware(_) => "映像のエンコードに失敗しました。",
             RenderError::Invalid(_) => "出力の形式または同期を検証できませんでした。",
-            RenderError::Stop(_) | RenderError::Incompatible(_) | RenderError::Decoder(_) => {
+            RenderError::Stop(_)
+            | RenderError::Incompatible(_)
+            | RenderError::Decoder(_)
+            | RenderError::DecodedTimeline(_) => {
                 return None;
             }
         };

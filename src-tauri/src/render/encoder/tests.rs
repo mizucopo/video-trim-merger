@@ -81,6 +81,36 @@ fn only_decoder_failures_retry_the_current_part() {
 }
 
 #[test]
+fn distinguish_decoder_and_encoder_failures_with_the_same_vendor_codec() {
+    for hw in [AMF, QSV] {
+        let classify =
+            |log: String| RenderError::decoding("ffmpeg", log.as_bytes(), &Video::Gpu(hw));
+        for codec in [hw.name.to_owned(), hw.name.replace("h264", "hevc")] {
+            assert!(matches!(
+                classify(format!(
+                    "[dec:{codec} @ 0] Hardware device setup failed for decoder: Unknown error occurred"
+                )),
+                RenderError::Decoder(_)
+            ));
+            assert!(matches!(
+                classify(format!(
+                    "[dec:{codec} @ 0] Error submitting packet to decoder"
+                )),
+                RenderError::Decoder(_)
+            ));
+            assert!(matches!(
+                classify(format!("[dec:{codec} @ 0] Error\nNo space left on device")),
+                RenderError::Stop(_)
+            ));
+        }
+        assert!(matches!(
+            classify(format!("[enc:{} @ 0] Error encoding a frame", hw.name)),
+            RenderError::Hardware(_)
+        ));
+    }
+}
+
+#[test]
 fn only_hardware_failures_are_retried_during_encoding() {
     let video = Video::Gpu(VIDEOTOOLBOX);
     let classify = |line: &str| RenderError::process("ffmpeg", line.as_bytes(), Some(&video));

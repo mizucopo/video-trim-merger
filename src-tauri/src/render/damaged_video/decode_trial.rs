@@ -213,7 +213,9 @@ fn normal_export_selects_decoder_after_diagnosis() {
         let name = match encoder {
             "h264_videotoolbox" => "videotoolbox",
             "h264_nvenc" => "cuda",
-            "h264_qsv" | "h264_amf" | "h264_mf" if cfg!(windows) => "d3d11va",
+            "h264_qsv" if cfg!(windows) => "qsv",
+            "h264_amf" if cfg!(windows) => "amf",
+            "h264_mf" if cfg!(windows) => "d3d11va",
             "libx264" if !required => "cpu",
             _ => panic!("unsupported hardware decoder for {encoder}"),
         };
@@ -314,25 +316,10 @@ fn compare_hardware_decode() {
             "decoder=videotoolbox identifies the FFmpeg backend only. Check HEVC hardware use separately."
         );
     }
-    let device = candidate(std::env::consts::OS);
     for codec in ["libx264", "libx265"] {
         let input = tempfile::tempdir().unwrap();
         let clip = fixture(input.path(), codec, required);
         assert!(eligible(&clip), "{}", clip.video());
-        let start = Instant::now();
-        let cpu = baseline(&clip).unwrap();
-        let trial = device
-            .ok_or_else(|| "unsupported OS".to_owned())
-            .and_then(|d| qualify(&clip, &cpu, d));
-        eprintln!("{codec} comparison={:?}", start.elapsed());
-        let decoder = match trial {
-            Ok(decoder) => decoder,
-            Err(reason) => {
-                assert!(!required, "{reason}");
-                eprintln!("CPU fallback: {reason}");
-                CPU
-            }
-        };
         let encoder = if required && std::env::var_os("VIDEO_TRIM_TEST_REQUIRE_GPU").is_some() {
             let settings = Encode::new(&trimmed(&clip), "test".into(), None, &mut |_| {}).unwrap();
             let video = Video::select(
@@ -346,6 +333,37 @@ fn compare_hardware_decode() {
             video
         } else {
             Video::Cpu
+        };
+        // A named requirement can exercise a specific Windows decoder
+        // even on a multi-GPU system. Never accept a fallback as that device.
+        let device = if cfg!(windows) {
+            let requested =
+                std::env::var("VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND").unwrap_or_default();
+            let paired = match requested.as_str() {
+                "qsv" => "h264_qsv",
+                "amf" => "h264_amf",
+                "d3d11va" => "h264_mf",
+                "cuda" => "h264_nvenc",
+                _ if matches!(encoder, Video::Gpu(_)) => encoder.encoder_name(),
+                _ => "h264_nvenc",
+            };
+            Some(decoder::backend("windows", paired))
+        } else {
+            candidate(std::env::consts::OS)
+        };
+        let start = Instant::now();
+        let cpu = baseline(&clip).unwrap();
+        let trial = device
+            .ok_or_else(|| "unsupported OS".to_owned())
+            .and_then(|d| qualify(&clip, &cpu, d));
+        eprintln!("{codec} comparison={:?}", start.elapsed());
+        let decoder = match trial {
+            Ok(decoder) => decoder,
+            Err(reason) => {
+                assert!(!required, "{reason}");
+                eprintln!("CPU fallback: {reason}");
+                CPU
+            }
         };
         for i in 0..if required { 4 } else { 1 } {
             let mut order = [CPU, decoder];

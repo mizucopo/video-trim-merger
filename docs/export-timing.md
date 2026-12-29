@@ -22,7 +22,9 @@ stage=diagnosis method=ffprobe_pair audio=- elapsed_us=188443 decoder=cpu comple
 
 `decoder` は `diagnosis`、`full_encode`、`final_decode` の映像の復号方式です。その他の工程では `-` です。たとえば `stage=full_encode method=h264_videotoolbox` で `decoder=cpu` なら、CPU で復号し、VideoToolbox でエンコードしています。失敗した行では試みた方式を示します。
 
-全体変換では、GPU 支援が有効な場合に Windows の NVDEC（`decoder=cuda`）または D3D11VA（`decoder=d3d11va`）、macOS の VideoToolbox（`decoder=videotoolbox`）を試します。入力が対象外なら最初から `decoder=cpu` です。復号に失敗した場合や、採用区間のフレームの時間基準・整数 PTS・枚数が CPU 診断と一致しない場合、未完了の `full_encode` の後に同じ `method` で `decoder=cpu` の行が続きます。フレームレート補正や末尾の補完より前に時刻を取り出し、映像の欠落を見逃さないようにします。`diagnosis` と `final_decode` は常に CPU です。
+Windows で GPU 支援による全体変換を行うときは、NVENC には NVDEC（`decoder=cuda`）、AMD Radeon の AMF には `decoder=amf`、Intel Arc などの Quick Sync Video には `decoder=qsv` を優先します。復号に失敗すると、同じ `method` で `decoder=d3d11va` を試し、これも失敗すると `decoder=cpu` に戻ります。Media Foundation は D3D11VA から開始します。macOS は VideoToolbox（`decoder=videotoolbox`）から CPU に切り替えます。GPU 支援がオフの場合や入力が対象外なら最初から `decoder=cpu` です。
+
+採用区間のフレームの時間基準・整数 PTS・枚数が CPU 診断と一致しない場合は、未完了の `full_encode` の後に同じ `method` で直接 `decoder=cpu` の行が続きます。フレームレート補正や末尾の補完より前に時刻を取り出し、映像の欠落を見逃さないようにします。`diagnosis` と `final_decode` は常に CPU です。
 
 通常の全体変換で選ばれた復号方式と診断・最終検証のログを実機で確認するには、Windows または macOS で次を実行します。
 
@@ -45,11 +47,22 @@ VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND=1 VIDEO_TRIM_TEST_REQUIRE_GPU=1 cargo tes
 
 ### 実機での再現
 
-リポジトリのルートで実行します。macOS では VideoToolbox、Windows・Linux では CUDA 経由の NVDEC を試します。2 行目はエンコードにも GPU を使う場合です。
+リポジトリのルートで実行します。macOS では VideoToolbox、Windows・Linux では既定で CUDA 経由の NVDEC を試します。2 行目はエンコードにも GPU を使い、Windows では選ばれたエンコーダーに対応する復号方式を試します。
 
 ```sh
 VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
 VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND=1 VIDEO_TRIM_TEST_REQUIRE_GPU=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
+```
+
+Windows で特定の復号方式を必須にして比較するには、`compare_hardware_decode` で `VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND` の値を `amf`、`qsv`、`cuda`、`d3d11va` のいずれかにします。次は Radeon を使う PowerShell の例です。Intel Arc では `amf` を `qsv` に置き換えます。
+
+```powershell
+$env:VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND = "amf"
+try {
+    cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
+} finally {
+    Remove-Item Env:VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND
+}
 ```
 
 - FFmpeg にデバイス上のフレーム形式を指定し、`hwdownload` で取り出します。必須モードでは指定の復号経路が使えないときや CPU と一致しないときにテストが失敗します。通常の追加テストでは小さい映像で CPU への切り替えも確認します。
