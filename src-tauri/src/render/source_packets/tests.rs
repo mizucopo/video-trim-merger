@@ -12,6 +12,13 @@ fn reuse_requires_complete_clean_sha256_packets_and_summaries() {
             .verified_version
     };
     assert_eq!(parse(&probe).as_deref(), Some("9.1"));
+    let aac = probe.replace("h264", "aac|sample_rate=48000");
+    assert_eq!(parse(&aac).as_deref(), Some("9.1"));
+    for summary in [&aac, &probe] {
+        assert!(parse(&summary.replace("start_time=0", "start_time=NaN")).is_none());
+        assert!(parse(&summary.replace("duration=1", "duration=inf")).is_none());
+        assert!(parse(&summary.replace("duration=1|", "")).is_none());
+    }
     for (from, to) in [
         ("program_version|version=9.1\n", ""),
         ("stream_index=0", "stream_index=N/A"),

@@ -1373,8 +1373,12 @@ fn parse_packets(
                 .and_then(track_for)
             {
                 let count = field("nb_read_packets=").and_then(|s| s.parse::<usize>().ok());
+                let time = |key| field(key).and_then(|s| s.parse::<f64>().ok());
                 complete &= counts[track].is_none()
                     && count == Some(streams[track].len())
+                    && time("start_time=")
+                        .zip(time("duration="))
+                        .is_some_and(|(start, length)| length > 0. && (start + length).is_finite())
                     && field("codec_name=").is_some_and(|codec| !codec.is_empty())
                     && (field("codec_name=") != Some("aac") || aac_timing(stream).is_some());
                 counts[track] = count;
