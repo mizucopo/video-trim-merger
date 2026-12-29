@@ -1,6 +1,18 @@
 # 書き出しの工程別計測
 
-[ログの場所](../README.md#書き出しに時間がかかるとき)にある `export-timing.log` を開きます。各行は工程を終えた順に並びます。たとえば、次の行は 2 区間の破損診断が合わせて約 0.19 秒で終わったことを示します。
+## ログの場所
+
+保存先を選ぶと、アプリのログフォルダに直近の書き出しの `export-timing.log` が作成されます。素材名、パス、エラー本文は記録しません。ログを書き込めなくても処理は続きます。
+
+- macOS は `~/Library/Logs/dev.mizu.video-trim-merger/`
+- Windows は `%LOCALAPPDATA%\dev.mizu.video-trim-merger\logs\`
+- Linux は `${XDG_DATA_HOME:-~/.local/share}/dev.mizu.video-trim-merger/logs/`
+
+`stage` は工程、`method` と `audio` は処理方式、`elapsed_us` は実際にかかった時間（マイクロ秒）です。破損診断・全体変換・最終復号検査では `decoder` に映像の復号方式を記録します。`complete=false` はその工程が失敗または中止されたことを示します。再試行も同じファイルに残ります。
+
+## 工程の見方
+
+次の場所にある `export-timing.log` を開きます。各行は工程を終えた順に並びます。たとえば、次の行は 2 区間の破損診断が合わせて約 0.19 秒で終わったことを示します。
 
 ```text
 stage=diagnosis method=ffprobe_pair audio=- elapsed_us=188443 decoder=cpu complete=true

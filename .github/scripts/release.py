@@ -1313,18 +1313,18 @@ def records(git, main):
         and not record.get("tag_marker")
     ]
     tags = numbered_tags(git)
+    history.extend(tags)
+    require(
+        len({record["Run"] for record in history}) == len(history),
+        "Ambiguous numbering records for the same run",
+    )
     if not tags:
         return history
     positions = {sha: index for index, sha in enumerate(git.ancestors(main))}
-    history.extend(tags)
     sources = [numbering_source(record) for record in history]
     require(
         set(sources) <= positions.keys() and len(sources) == len(set(sources)),
         "Numbering tags must identify distinct commits on main",
-    )
-    require(
-        len({record["Run"] for record in history}) == len(history),
-        "Ambiguous numbering records for the same run",
     )
     return sorted(history, key=lambda record: positions[numbering_source(record)])
 
@@ -1617,7 +1617,7 @@ def saved_candidate(git, run_id):
     return record
 
 
-def preparation_input(git, gh, run_id, control_commit=None):
+def preparation_input(git, gh, run_id, control_commit=None, *, attempt=1):
     require(str(run_id).isdigit(), "GITHUB_RUN_ID is required")
     require(
         gh.repo()["default_branch"] == "main", "Release requires default branch main"
@@ -1633,7 +1633,15 @@ def preparation_input(git, gh, run_id, control_commit=None):
         )
         return {"record": saved}
     if prior:
+        if "Base" in prior:
+            oid = verified_release_tag(git, prior)
+            if attempt > 1:
+                verify_cleanup_history(gh, prior, oid, attempt)
         return {"record": prior}
+    # A deleted tag-only release has no marker on main. Never allocate another
+    # number on a rerun if both sources of identity have disappeared.
+    if attempt != 1:
+        verify_unprepared_attempts(gh, run_id, attempt)
     if control_commit:
 
         def controls(commit):
@@ -1727,8 +1735,8 @@ def preparation_input(git, gh, run_id, control_commit=None):
     }
 
 
-def intent(git, gh, run_id, control_commit=None):
-    candidate = preparation_input(git, gh, run_id, control_commit)
+def intent(git, gh, run_id, control_commit=None, *, attempt=1):
+    candidate = preparation_input(git, gh, run_id, control_commit, attempt=attempt)
     if candidate is None:
         return {"publish": "false"}
     if "record" in candidate:
@@ -1765,8 +1773,8 @@ def initial_baseline_version(git, baseline, introduction, policy):
     return baseline, version
 
 
-def prepare(git, gh, run_id, control_commit=None):
-    candidate = preparation_input(git, gh, run_id, control_commit)
+def prepare(git, gh, run_id, control_commit=None, *, attempt=1):
+    candidate = preparation_input(git, gh, run_id, control_commit, attempt=attempt)
     if candidate is None:
         return {"publish": "false"}
     if "record" in candidate:
@@ -1865,6 +1873,13 @@ def finalized_tag(git, record):
     if oid is None:
         return None
     git.command("fetch", "--no-tags", "origin", f"{ref}:{ref}")
+    verify_tag_object(git, record, oid)
+    verify_remote_tag(git, record["Tag"], oid)
+    return oid
+
+
+def verify_tag_object(git, record, oid):
+    ref = f"refs/tags/{record['Tag']}"
     require(
         git.text("rev-parse", ref) == oid
         and git.text("rev-parse", oid + "^{commit}") == record["commit"],
@@ -1880,8 +1895,6 @@ def finalized_tag(git, record):
             and message.partition("\n")[0] == marker,
             "Release tag annotation differs from its numbering record",
         )
-    verify_remote_tag(git, record["Tag"], oid)
-    return oid
 
 
 def tag_verification(git, oid):
@@ -1973,7 +1986,14 @@ def finalize(git, gh, commit, run_id, *, verification=None, tag_trailers=None):
     return oid
 
 
-def checkout_numbered(git, commit, run_id):
+def verified_release_tag(git, record):
+    oid = finalized_tag(git, record)
+    require(oid, "Missing finalized release tag")
+    tag_verification(git, oid)
+    return oid
+
+
+def verify_numbered(git, commit, run_id, *, read_only=False):
     require(SHA.fullmatch(commit), "Prepared release SHA must be a full commit SHA")
     record = record_at(git, commit)
     require(record and record["Run"] == run_id, "Expected this run's numbering commit")
@@ -1982,16 +2002,42 @@ def checkout_numbered(git, commit, run_id):
         source in git.ancestors("refs/remotes/origin/main"),
         "Release numbering must come from the first-parent history of origin/main",
     )
-    if "Base" in record:
-        local_candidate = "refs/remotes/origin/" + candidate_ref(run_id).removeprefix(
-            "refs/heads/"
-        )
-        require(
-            git.text("rev-parse", local_candidate) == commit,
-            "Checkout differs from the frozen release candidate",
-        )
     prepared(git, record)
+    if "Base" not in record:
+        return record
+    ref = candidate_ref(run_id)
+    tracking = "refs/remotes/origin/" + ref.removeprefix("refs/heads/")
+    local = git.text("for-each-ref", "--format=%(objectname)", tracking)
+    require(
+        not local or local == commit,
+        "Checkout differs from the frozen release candidate",
+    )
+    # Tauri build runners discard credentials after a fresh full checkout.
+    # Only read their snapshot. Writers must also check the live refs.
+    candidate = local if read_only else remote_ref(git, ref)
+    if candidate:
+        require(candidate == commit, "Remote release candidate changed")
+    elif read_only:
+        oid = git.text("rev-parse", f"refs/tags/{record['Tag']}")
+        verify_tag_object(git, record, oid)
+        tag_verification(git, oid)
+        require(
+            numbering_source(record) in git.ancestors("refs/remotes/origin/main"),
+            "Missing finalized numbering history",
+        )
+    else:
+        require(
+            record in records(git, git.fetch_main()),
+            "Missing finalized numbering history",
+        )
+        verified_release_tag(git, record)
+    return record
+
+
+def checkout_numbered(git, commit, run_id, *, read_only=False):
+    record = verify_numbered(git, commit, run_id, read_only=read_only)
     git.command("checkout", "--detach", commit)
+    return record
 
 
 def verify_remote_tag(git, tag, oid):
@@ -2919,15 +2965,22 @@ def completed_image_run(git, gh, plan):
     jobs = gh.pages(
         f"/actions/runs/{run_id}/attempts/{state['run_attempt']}/jobs", key="jobs"
     )
-    for name in ("release", "promote-latest"):
-        matches = [j for j in jobs if j["name"] == name]
+    results = release_job_results(
+        gh,
+        run_id,
+        state["run_attempt"],
+        jobs,
+        {"release", "promote-latest"},
+        retained=not historical_run,
+    )
+    for name, result in results.items():
         allowed = {"success"}
         if name == "promote-latest" and (
             plan["is_prerelease"] or not plan["latest_image"]
         ):
             allowed.add("skipped")
         require(
-            len(matches) == 1 and matches[0]["conclusion"] in allowed,
+            result in allowed,
             f"Release job is incomplete: {name}",
         )
 
@@ -3044,7 +3097,7 @@ def publish_verified_images(git, gh, commit, run_id, images=None):
     verification = {"images": images}
     if directory := os.environ.get("RELEASE_VERIFIED_DIR"):
         verification["files"] = verified_files(directory)
-    finalize(git, gh, commit, run_id, verification=verification)
+    oid = finalize(git, gh, commit, run_id, verification=verification)
 
     owner = Path(__file__).with_name("manage-docker-image-owner.sh")
     published = existing_tag and any(
@@ -3075,6 +3128,205 @@ def publish_verified_images(git, gh, commit, run_id, images=None):
         require(
             verify_published_image(image) == digest, f"Published image differs: {tag}"
         )
+    return oid
+
+
+def check_prepared_outputs(record):
+    require(
+        record["Tag"] == os.environ["RELEASE_TAG"]
+        and record["Version"] == os.environ["RELEASE_VERSION"],
+        "Release tag or version differs from prepare",
+    )
+
+
+def cleanup_name(record, oid):
+    # Keep the prepare and finalize identities in the run, independently of Git.
+    return f"cleanup-candidate {record['commit']} {oid}"
+
+
+def verify_cleanup_history(gh, record, oid, attempt):
+    jobs = gh.pages(f"/actions/runs/{record['Run']}/jobs?filter=all", key="jobs")
+    previous = {
+        job["name"]
+        for job in jobs
+        if job["name"].startswith("cleanup-candidate ")
+        and job["conclusion"] == "success"
+        and 0 < job["run_attempt"] < attempt
+    }
+    require(
+        previous == {cleanup_name(record, oid)},
+        "Could not verify the original release SHA and tag against cleanup history",
+    )
+
+
+def verify_unprepared_attempts(gh, run_id, attempt):
+    # Retry a failure before numbering, but never reinterpret a successful
+    # prepare (including a no-op) as permission to number the current main.
+    jobs = gh.pages(f"/actions/runs/{run_id}/jobs?filter=all", key="jobs")
+    prior = [j for j in jobs if j["name"] == "prepare" and j["run_attempt"] < attempt]
+    require(
+        attempt > 1
+        and sorted(j["run_attempt"] for j in prior) == list(range(1, attempt))
+        and all(
+            j["conclusion"] in ("failure", "cancelled")
+            and not any(
+                step["name"] == "Prepare an immutable release candidate"
+                and step["conclusion"] == "success"
+                for step in j["steps"]
+            )
+            for j in prior
+        ),
+        "No verifiable candidate or finalized record for this rerun",
+    )
+
+
+def check_candidate_users(gh, ref, commit):
+    # Fail closed on a truncated search, including GitHub's search result cap.
+    branch = parse.quote(ref.removeprefix("refs/heads/"), safe="")
+    for query in (f"branch={branch}", f"head_sha={commit}"):
+        result = gh.repo(f"/actions/runs?{query}&per_page=100")
+        runs = result["workflow_runs"]
+        require(
+            isinstance(runs, list)
+            and type(result["total_count"]) is int
+            and len(runs) == result["total_count"]
+            and all(run["status"] == "completed" for run in runs),
+            "Release candidate may still be in use",
+        )
+
+
+def release_job_results(gh, run_id, attempt, jobs, required, *, retained=True):
+    # A rerun of a single downstream job does not repeat successful ancestors.
+    # Consult earlier attempts only for jobs missing from the current one.
+    missing = required - {job["name"] for job in jobs}
+    if missing and attempt > 1 and retained:
+        history = gh.pages(f"/actions/runs/{run_id}/jobs?filter=all", key="jobs")
+        for name in missing:
+            prior = [
+                j
+                for j in history
+                if j["name"] == name and 0 < j["run_attempt"] < attempt
+            ]
+            if prior:
+                last = max(j["run_attempt"] for j in prior)
+                jobs = jobs + [j for j in prior if j["run_attempt"] == last]
+    results = {}
+    for name in required:
+        matches = [job for job in jobs if job["name"] == name]
+        require(len(matches) == 1, f"Missing or ambiguous release job: {name}")
+        results[name] = matches[0]["conclusion"]
+    return results
+
+
+def check_cleanup_run(gh, record, oid, plan):
+    path = f"/actions/runs/{record['Run']}"
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    jobs = gh.pages(f"{path}/attempts/{attempt}/jobs", key="jobs")
+    # On individual reruns only some jobs run again. The workflow's direct
+    # needs include retained results too. No other job may still be running.
+    active = []
+    for job in jobs:
+        if job["status"] != "completed":
+            active.append((job["name"], job["status"], job["conclusion"]))
+        else:
+            require(
+                job["conclusion"] in ("success", "skipped"),
+                "Release job did not succeed",
+            )
+    require(
+        active == [(cleanup_name(record, oid), "in_progress", None)],
+        "Expected only this release candidate cleanup to be running",
+    )
+    expected = {"prepare": "success", "promote-latest": "success"}
+    expected.update(preflight="success", publish="success")
+    expected["notify-homebrew"] = os.environ["NOTIFICATION_RESULT"]
+    if plan["images"]:
+        expected["cleanup-image-owners"] = "success"
+    if plan["is_prerelease"] or (plan["images"] and not plan["latest_image"]):
+        expected["promote-latest"] = "skipped"
+    require(
+        release_job_results(gh, record["Run"], attempt, jobs, set(expected))
+        == expected,
+        "Release jobs differ from the completed publication plan",
+    )
+    state = gh.repo(path)
+    require(
+        str(state["id"]) == record["Run"]
+        and state["head_branch"] == "main"
+        and state["head_sha"] == os.environ["GITHUB_SHA"]
+        and state["run_attempt"] == attempt
+        and state["status"] == "in_progress"
+        and state["conclusion"] is None,
+        "Release run or attempt changed",
+    )
+
+
+def verify_candidate_publication(git, gh, record, oid, plan):
+    receipt = tag_verification(git, oid)
+    release = gh.repo("/releases/tags/" + parse.quote(record["Tag"], safe=""))
+    checked_release_id(release, plan)
+    require(not release["draft"], "Release is still a draft")
+    if os.environ.get("RELEASE_PROMOTED") == "true":
+        require(
+            gh.repo("/releases/latest")["id"] == release["id"],
+            "GitHub Latest promotion is incomplete",
+        )
+    files = receipt.get("files", {})
+    if plan.get("rust"):
+        # The build manifests are retained in Actions, not published.
+        require(files, "Missing Rust build receipts")
+        files = {p: d for p, d in files.items() if Path(p).name != "manifest.json"}
+    require(files, "Missing distribution receipts")
+    if files:
+        verify_release_uploads(git, gh, files, release["assets"])
+    if plan["images"]:
+        retained = retained_image_receipt(release.get("body") or "")
+        require(
+            retained
+            and retained["release_sha"] == record["commit"]
+            and retained["release_tag"] == record["Tag"]
+            and retained["images"]
+            == [{**i, "digest": receipt["images"][i["name"]]} for i in plan["images"]],
+            "Missing or conflicting completed image ownership receipt",
+        )
+
+
+def cleanup_candidate(git, gh):
+    require(
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_JOB") == "cleanup-candidate",
+        "Cleanup requires the serialized final Actions job",
+    )
+    run_id = os.environ["GITHUB_RUN_ID"]
+    ref = candidate_ref(run_id)
+    commit = os.environ["RELEASE_SHA"]
+    record = verify_numbered(git, commit, run_id)
+    require("Base" in record, "Historical releases have no cleanup contract")
+    check_prepared_outputs(record)
+    oid = verified_release_tag(git, record)
+    require(oid == os.environ["RELEASE_TAG_OID"], "Finalized tag changed")
+    require(
+        record in records(git, git.fetch_main())
+        and os.environ["GITHUB_SHA"] in git.ancestors(record["Source"]),
+        "Missing finalized numbering history",
+    )
+    plan = publication_at(git, commit)
+    verify_candidate_publication(git, gh, record, oid, plan)
+    if not remote_ref(git, ref):
+        return
+    check_candidate_users(gh, ref, commit)
+    check_cleanup_run(gh, record, oid, plan)
+    # Read the candidate and both identities of the annotated tag together.
+    tag = "refs/tags/" + record["Tag"]
+    peeled = tag + "^{}"
+    rows = git.text("ls-remote", "origin", ref, tag, peeled).splitlines()
+    require(
+        sorted(rows)
+        == sorted([f"{commit}\t{ref}", f"{oid}\t{tag}", f"{commit}\t{peeled}"]),
+        "Candidate or finalized tag changed before cleanup",
+    )
+    git.command("push", f"--force-with-lease={ref}:{commit}", "origin", f":{ref}")
+    require(not remote_ref(git, ref), "Release candidate still exists after cleanup")
 
 
 def latest(git, gh, commit):
@@ -3690,6 +3942,7 @@ def main():
             "intent",
             "prepare",
             "checkout-numbered",
+            "cleanup-candidate",
             "finalize",
             "publish-images",
             "verify-rust-artifacts",
@@ -3738,7 +3991,20 @@ def main():
         require(
             os.environ.get("GITHUB_REF") == "refs/heads/main", "Release requires main"
         )
-        checkout_numbered(git, os.environ["RELEASE_SHA"], os.environ["GITHUB_RUN_ID"])
+        record = checkout_numbered(
+            git,
+            os.environ["RELEASE_SHA"],
+            os.environ["GITHUB_RUN_ID"],
+            read_only=os.environ.get("GITHUB_JOB") in ("quality", "build"),
+        )
+        # An individual build rerun may inherit finalized=false from prepare.
+        tagged = git.text(
+            "for-each-ref", "--format=%(objectname)", f"refs/tags/{record['Tag']}"
+        )
+        if tagged:
+            verify_tag_object(git, record, tagged)
+        if os.environ.get("GITHUB_JOB") != "prepare":
+            output("tag_exists", str(bool(tagged)).lower())
         return
     gh = GitHub()
     if args.action == "classification":
@@ -3754,13 +4020,25 @@ def main():
     if args.action == "tauri-monitor":
         monitor_tauri_releases(git, gh, time.time())
         return
-    if args.action == "intent":
-        values = intent(git, gh, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
-    elif args.action == "prepare":
-        values = prepare(git, gh, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_SHA"])
+    if args.action == "cleanup-candidate":
+        cleanup_candidate(git, gh)
+        return
+    if args.action in ("intent", "prepare"):
+        operation = intent if args.action == "intent" else prepare
+        values = operation(
+            git,
+            gh,
+            os.environ["GITHUB_RUN_ID"],
+            os.environ["GITHUB_SHA"],
+            attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+        )
     else:
         plan = checkout_plan(git)
         if args.action == "plan":
+            record = verify_numbered(
+                git, os.environ["RELEASE_SHA"], os.environ["GITHUB_RUN_ID"]
+            )
+            check_prepared_outputs(record)
             Path(os.environ["RELEASE_PLAN_OUTPUT"]).write_bytes(canonical(plan))
             values = {"version": plan["generated_version"]}
         elif args.action in {"finalize", "publish-images"}:
@@ -3771,11 +4049,11 @@ def main():
                 if digest := os.environ.get("VERIFIED_IMAGE_DIGEST"):
                     (image,) = plan["publication"]["images"]
                     images = {image["name"]: digest}
-                publish_verified_images(git, gh, commit, run_id, images)
+                oid = publish_verified_images(git, gh, commit, run_id, images)
             else:
                 directory = os.environ.get("RELEASE_VERIFIED_DIR")
                 verification = {"files": verified_files(directory)} if directory else {}
-                finalize(
+                oid = finalize(
                     git,
                     gh,
                     commit,
@@ -3789,7 +4067,7 @@ def main():
                         Path(os.environ["GITHUB_EVENT_PATH"]),
                     ),
                 )
-            values = {}
+            values = {"tag_oid": oid}
         elif args.action == "verify-rust-artifacts":
             rust_deliverables(
                 git,

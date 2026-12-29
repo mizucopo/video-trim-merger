@@ -1,5 +1,6 @@
-_commit: 28ebc86
+_commit: e20bdb9
 _src_path: https://github.com/mizucopo/repo-template.git
+accept_contributions: false
 author_email: mizu.copo@gmail.com
 author_name: みず
 homebrew_tap_repository: mizucopo/homebrew-tap

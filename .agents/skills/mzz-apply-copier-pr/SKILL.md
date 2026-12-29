@@ -22,9 +22,10 @@ Follow [shared PR mechanics](../mz-create-pr/references/release-classification.m
 ## Apply and commit
 
 1. Recheck source, clean state and full scope after synchronization. Stop on unrelated work.
-2. Read the [Issue rules](references/review-issue-cycle.md#issue-tracking) and call [mz-apply-copier-template](../mz-apply-copier-template/SKILL.md) without arguments. Require reviewed answers, approvals, classified changes, resolved conflicts and passing [guideline checks](../mz-apply-copier-template/SKILL.md#verify-and-return). Handle returned template candidates under the Issue rules within authorization.
-3. Inspect the whole result. Ask how to preserve unrelated changes before staging. Otherwise call [mz-commit](../mz-commit/SKILL.md) without arguments. `nothing to commit` completes only this step. Recheck the worktree and commit only remaining verified Copier changes or stop.
-4. Refetch main. If no PR was selected and no committed diff remains, return `Result: no-change`. Otherwise reconfirm scope and apply refreshed release policy to the complete diff.
+2. Check prior update Issues and PRs for the [README and docs review](../../../docs/agents/readme.md#このガイドを初めて定例更新で適用するとき). Include any outstanding review in the local application scope. Recheck the document index and roles against the incoming guide even if a previous review covered only the older rules. Require the review and any product documentation fixes before guideline checks, and carry the evidence into the same update PR. On resume, refresh affected evidence.
+3. Read the [Issue rules](references/review-issue-cycle.md#issue-tracking) and call [mz-apply-copier-template](../mz-apply-copier-template/SKILL.md) without arguments. Require reviewed answers, approvals, classified changes, resolved conflicts and passing [guideline checks](../mz-apply-copier-template/SKILL.md#verify-and-return). Handle returned template candidates under the Issue rules within authorization.
+4. Inspect the whole result. Ask how to preserve unrelated changes before staging. Otherwise call [mz-commit](../mz-commit/SKILL.md) without arguments. `nothing to commit` completes only this step. Recheck the worktree and commit only remaining verified update changes or stop.
+5. Refetch main. If no PR was selected and no committed diff remains, return `Result: no-change`. Otherwise reconfirm scope and apply refreshed release policy to the complete diff.
 
 ## Publish and track findings
 
