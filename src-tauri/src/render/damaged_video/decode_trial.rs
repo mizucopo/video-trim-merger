@@ -3,44 +3,14 @@
 use super::*;
 use std::time::Instant;
 
-fn candidate(os: &str) -> Option<Decoder> {
-    let (name, options) = match os {
-        "macos" => (
-            "videotoolbox",
-            &[
-                "-hwaccel",
-                "videotoolbox",
-                "-hwaccel_output_format",
-                "videotoolbox_vld",
-            ],
-        ),
-        "windows" | "linux" => (
-            "cuda",
-            &["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
-        ),
-        _ => return None,
-    };
-    Some(Decoder {
-        name,
-        options,
-        download: "hwdownload,format=nv12,format=yuv420p,",
-    })
-}
+use decoder::{CPU, eligible};
 
-fn eligible(clip: &Clip) -> bool {
-    let v = clip.video();
-    clip.probe.is_mp4_family()
-        && simple_tracks(clip)
-        && matches!(v["codec_name"].as_str(), Some("h264" | "hevc"))
-        && v["has_b_frames"] == 0
-        && v["field_order"] == "progressive"
-        && v["pix_fmt"] == "yuv420p"
-        && v["color_range"] == "tv"
-        && ["color_space", "color_transfer", "color_primaries"]
-            .iter()
-            .all(|k| v[*k] == "bt709")
-        && v.get("side_data_list").is_none()
-        && clip.protected_features().is_empty()
+fn candidate(os: &str) -> Option<Decoder> {
+    match os {
+        "macos" => Some(decoder::backend(os, "h264_videotoolbox")),
+        "windows" | "linux" => Some(decoder::backend("windows", "h264_nvenc")),
+        _ => None,
+    }
 }
 
 // hwdownload rejects FFmpeg's software frames. VideoToolbox can itself
@@ -52,7 +22,7 @@ fn hashes(clip: &Clip, decoder: Decoder) -> Result<String, String> {
         .arg("-i")
         .arg(&clip.path)
         .args(["-map", "0:v:0"]);
-    if let Some(download) = decoder.download.strip_suffix(',') {
+    if let Some(download) = decoder.download(clip).strip_suffix(',') {
         command.args(["-vf", download]);
     }
     command.args([
@@ -151,6 +121,10 @@ fn missing_replaced_or_reordered_frames_do_not_qualify() {
 }
 
 fn fixture(folder: &Path, codec: &str, large: bool) -> Clip {
+    color_fixture(folder, codec, large, false)
+}
+
+fn color_fixture(folder: &Path, codec: &str, large: bool, full_range: bool) -> Clip {
     let mut cmd = output_command().unwrap();
     let size = if large { "1920x1080" } else { "640x360" };
     let seconds = if large { 6 } else { 2 };
@@ -175,6 +149,7 @@ fn fixture(folder: &Path, codec: &str, large: bool) -> Clip {
         "30",
     ]);
     let color = "colorprim=bt709:transfer=bt709:colormatrix=bt709";
+    let range = if full_range { ":range=full" } else { "" };
     match codec {
         "libx264" => cmd.args(["-preset", "veryfast", "-x264-params", color]),
         "libx265" => cmd.args([
@@ -183,7 +158,7 @@ fn fixture(folder: &Path, codec: &str, large: bool) -> Clip {
             "-tag:v",
             "hvc1",
             "-x265-params",
-            &format!("log-level=error:open-gop=0:{color}"),
+            &format!("log-level=error:open-gop=0:{color}{range}"),
         ]),
         _ => &mut cmd,
     };
@@ -202,6 +177,83 @@ fn trimmed(clip: &Clip) -> Plan {
     .unwrap()
 }
 
+#[test]
+#[ignore = "requires FFmpeg, libx264, libx265 and AAC; hardware optional"]
+fn normal_export_selects_decoder_after_diagnosis() {
+    let required = std::env::var_os("VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND").is_some()
+        && std::env::var_os("VIDEO_TRIM_TEST_REQUIRE_GPU").is_some();
+    for codec in ["libx264", "libx265"] {
+        let input = tempfile::tempdir().unwrap();
+        let clip = color_fixture(input.path(), codec, required, codec == "libx265");
+        if codec == "libx265" {
+            assert_eq!(clip.video()["color_range"], "pc");
+            assert_eq!(clip.video()["pix_fmt"], "yuvj420p");
+        }
+        let op = Operation::default();
+        let mut plan = trimmed(&clip);
+        let stage = tempfile::tempdir().unwrap();
+        let trace = timing::Log::new(Some(stage.path()));
+        let (settings, video) = trace.record(|| {
+            exclude_bad_video(&mut plan, &op, &mut |_| {}).unwrap();
+            let settings = Encode::new(&plan, "test".into(), Some(&op), &mut |_| {}).unwrap();
+            assert!(!plan.edits[0].verified_video_pts.is_empty());
+            let mode = if required {
+                GpuMode::Enabled
+            } else {
+                GpuMode::Off
+            };
+            let video = Video::select(mode, Some(settings.target()), &op, &mut |_| {}).unwrap();
+            assert_eq!(required, matches!(video, Video::Gpu(_)), "{video:?}");
+            encode(&plan, stage.path(), &settings, &video, Some(&op), |_| {}).unwrap();
+            (settings, video)
+        });
+        let log = fs::read_to_string(stage.path().join("export-timing.log")).unwrap();
+        eprintln!("{codec} {log}");
+        let encoder = video.encoder_name();
+        let name = match encoder {
+            "h264_videotoolbox" => "videotoolbox",
+            "h264_nvenc" => "cuda",
+            "h264_qsv" | "h264_amf" | "h264_mf" if cfg!(windows) => "d3d11va",
+            "libx264" if !required => "cpu",
+            _ => panic!("unsupported hardware decoder for {encoder}"),
+        };
+        for (stage, decoder) in [
+            ("diagnosis", "cpu"),
+            ("full_encode", name),
+            ("final_decode", "cpu"),
+        ] {
+            assert!(
+                log.lines()
+                    .any(|s| s.starts_with(&format!("stage={stage} "))
+                        && s.ends_with(&format!("decoder={decoder} complete=true")))
+            );
+        }
+        if required {
+            // Simulate an extra decoded frame. Even a valid MOV of exactly
+            // the requested duration must be discarded and regenerated.
+            plan.edits[0].verified_video_pts.remove(20);
+            let retry = tempfile::tempdir().unwrap();
+            let log = timing::Log::new(Some(retry.path()));
+            log.record(|| {
+                encode(&plan, retry.path(), &settings, &video, Some(&op), |_| {}).unwrap();
+            });
+            let log = fs::read_to_string(retry.path().join("export-timing.log")).unwrap();
+            let attempts: Vec<_> = log
+                .lines()
+                .filter(|line| line.starts_with("stage=full_encode "))
+                .collect();
+            assert_eq!(attempts.len(), 2);
+            assert!(
+                attempts
+                    .iter()
+                    .all(|line| line.contains(&format!("method={encoder} ")))
+            );
+            assert!(attempts[0].ends_with(&format!("decoder={name} complete=false")));
+            assert!(attempts[1].ends_with("decoder=cpu complete=true"));
+        }
+    }
+}
+
 // Keep the encoder, audio, clock, edit and final verification identical.
 // Compare every packet after measuring, including AAC priming and payloads.
 fn export(clip: &Clip, decoder: Decoder, encoder: &Video) -> Vec<(f64, f64, u32, String)> {
@@ -214,7 +266,7 @@ fn export(clip: &Clip, decoder: Decoder, encoder: &Video) -> Vec<(f64, f64, u32,
         exclude_bad_video(&mut plan, &op, &mut |_| {}).unwrap();
         assert!(plan.edits[0].video_damage.is_empty());
         let mut settings = Encode::new(&plan, "test".into(), Some(&op), &mut |_| {}).unwrap();
-        settings.decoder = decoder;
+        settings.decoder = Some(decoder);
         encode(&plan, stage.path(), &settings, encoder, Some(&op), |_| {}).unwrap()
     });
     let total = start.elapsed();
@@ -310,7 +362,6 @@ fn rejects_unsupported_damaged_and_unavailable_decoders() {
     let missing = Decoder {
         name: "unavailable_device",
         options: &["-hwaccel", "unavailable_device"],
-        ..device
     };
     let input = tempfile::tempdir().unwrap();
     let unsupported = fixture(input.path(), "mpeg4", false);
@@ -322,6 +373,47 @@ fn rejects_unsupported_damaged_and_unavailable_decoders() {
         assert!(eligible(&clip));
         let cpu = baseline(&clip).unwrap();
         assert!(qualify(&clip, &cpu, missing).is_err());
+        let op = Operation::default();
+        let mut plan = trimmed(&clip);
+        let stage = tempfile::tempdir().unwrap();
+        let trace = timing::Log::new(Some(stage.path()));
+        trace.record(|| {
+            let mut settings = Encode::new(&plan, "test".into(), Some(&op), &mut |_| {}).unwrap();
+            settings.decoder = Some(missing);
+            let edit = &plan.edits[0];
+            assert!(
+                !settings
+                    .decoder_for(edit, edit.kept[0], &Video::Cpu)
+                    .hardware()
+            );
+            exclude_bad_video(&mut plan, &op, &mut |_| {}).unwrap();
+            encode(
+                &plan,
+                stage.path(),
+                &settings,
+                &Video::Cpu,
+                Some(&op),
+                |_| {},
+            )
+            .unwrap();
+        });
+        let log = fs::read_to_string(stage.path().join("export-timing.log")).unwrap();
+        let mut attempts = log
+            .lines()
+            .filter(|line| line.starts_with("stage=full_encode "));
+        assert!(
+            attempts
+                .next()
+                .unwrap()
+                .ends_with("decoder=unavailable_device complete=false")
+        );
+        assert!(
+            attempts
+                .next()
+                .unwrap()
+                .ends_with("decoder=cpu complete=true")
+        );
+        assert!(attempts.next().is_none());
         let mut protected = clip.clone();
         protected.probe.streams[0]["color_transfer"] = "smpte2084".into();
         assert!(!eligible(&protected));
@@ -330,6 +422,9 @@ fn rejects_unsupported_damaged_and_unavailable_decoders() {
         rotated.probe.streams[0]["side_data_list"] =
             serde_json::json!([{"side_data_type":"Display Matrix","rotation":90}]);
         assert!(!eligible(&rotated));
+        let mut reordered = clip.clone();
+        reordered.probe.streams[0]["has_b_frames"] = 1.into();
+        assert!(!eligible(&reordered));
 
         let tracks = packet_tracks(&clip.path, &[Some(0)], false, None).unwrap();
         let (pos, size) = tracks[0][19].location.unwrap();
@@ -347,5 +442,6 @@ fn rejects_unsupported_damaged_and_unavailable_decoders() {
         let mut plan = trimmed(&broken);
         exclude_bad_video(&mut plan, &Operation::default(), &mut |_| {}).unwrap();
         assert!(!plan.edits[0].video_damage.is_empty());
+        assert!(plan.edits[0].verified_video_pts.is_empty());
     }
 }

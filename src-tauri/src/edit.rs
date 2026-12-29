@@ -34,6 +34,8 @@ pub(crate) struct Edit {
     pub(crate) kept: Vec<Span>,
     exclusions: Vec<Exclusion>,
     pub(crate) video_damage: Vec<Span>,
+    // Original stream ticks confirmed by both the demuxer and strict CPU decode.
+    pub(crate) verified_video_pts: Vec<i64>,
 }
 
 pub(crate) struct Plan {
@@ -123,6 +125,7 @@ impl Plan {
                 kept,
                 exclusions,
                 video_damage: Vec::new(),
+                verified_video_pts: Vec::new(),
             });
         }
         let duration = plan

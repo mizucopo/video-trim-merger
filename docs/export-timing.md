@@ -22,9 +22,17 @@ stage=diagnosis method=ffprobe_pair audio=- elapsed_us=188443 decoder=cpu comple
 
 `decoder` は `diagnosis`、`full_encode`、`final_decode` の映像の復号方式です。その他の工程では `-` です。たとえば `stage=full_encode method=h264_videotoolbox` で `decoder=cpu` なら、CPU で復号し、VideoToolbox でエンコードしています。失敗した行では試みた方式を示します。
 
+全体変換では、GPU 支援が有効な場合に Windows の NVDEC（`decoder=cuda`）または D3D11VA（`decoder=d3d11va`）、macOS の VideoToolbox（`decoder=videotoolbox`）を試します。入力が対象外なら最初から `decoder=cpu` です。復号に失敗した場合や、採用区間のフレームの時間基準・整数 PTS・枚数が CPU 診断と一致しない場合、未完了の `full_encode` の後に同じ `method` で `decoder=cpu` の行が続きます。フレームレート補正や末尾の補完より前に時刻を取り出し、映像の欠落を見逃さないようにします。`diagnosis` と `final_decode` は常に CPU です。
+
+通常の全体変換で選ばれた復号方式と診断・最終検証のログを実機で確認するには、Windows または macOS で次を実行します。
+
+```sh
+VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND=1 VIDEO_TRIM_TEST_REQUIRE_GPU=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib normal_export_selects_decoder_after_diagnosis -- --ignored --nocapture
+```
+
 ## ハードウェア復号の比較
 
-Apple M6、macOS、FFmpeg 9.1 では、正規化の復号を VideoToolbox に切り替えると、どの組み合わせでも書き出し時間が延びました。アプリでは CPU 復号を維持し、ハードウェア復号は合成素材の比較テストで試せるようにしています。
+全体変換への導入前に Apple M6、macOS、FFmpeg 9.1 で測った結果です。短い合成素材では、正規化の復号を VideoToolbox に切り替えると、どの組み合わせでも書き出し時間が延びました。CPU の負荷と処理時間は別々に評価してください。
 
 | 入力  | エンコーダー      | 正規化の CPU → VideoToolbox 復号 (ms) | 診断開始から最終検証まで (ms) |
 | ----- | ----------------- | ------------------------------------: | ----------------------------: |
@@ -33,7 +41,7 @@ Apple M6、macOS、FFmpeg 9.1 では、正規化の復号を VideoToolbox に切
 | H.264 | h264_videotoolbox |                             607 → 701 |                   1271 → 1386 |
 | HEVC  | h264_videotoolbox |                             613 → 682 |                   1365 → 1568 |
 
-映像は 1920 × 1080、30 fps、6 秒、GOP 30、B フレームなし、BT.709、8-bit 4:2:0、音声は 48 kHz AAC です。先頭 0.2 秒を除く同じ編集を全体変換で比較しました。各方式 1 回のウォームアップ後、実行順を入れ替えて各 3 回測定した中央値です。事前の方式比較（1 素材あたり約 2.3 秒）、エンコーダーの選択と事後の出力比較は表に含みません。長時間素材や Windows・Linux の NVDEC は未計測です。
+映像は 1920 × 1080、30 fps、6 秒、GOP 30、B フレームなし、BT.709、8-bit 4:2:0、音声は 48 kHz AAC です。先頭 0.2 秒を除く同じ編集を全体変換で比較しました。各方式 1 回のウォームアップ後、実行順を入れ替えて各 3 回測定した中央値です。事前の方式比較（1 素材あたり約 2.3 秒）、エンコーダーの選択と事後の出力比較は表に含みません。この表には長時間素材や Windows・Linux での測定値は含めていません。
 
 ### 実機での再現
 

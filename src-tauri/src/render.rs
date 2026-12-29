@@ -14,6 +14,8 @@ use crate::progress::{Progress, ProgressClock, clip_detail, counted_progress, ti
 
 mod damaged_video;
 pub(crate) use damaged_video::exclude_bad_video;
+mod decoder;
+use decoder::Decoder;
 mod encoder;
 mod partial;
 mod recovery;
@@ -49,28 +51,14 @@ impl Approval {
     }
 }
 
-// Only the synthetic comparison supplies a hardware decoder. A device
-// capable of encoding can still miss errors or be slower than CPU decode.
-#[derive(Clone, Copy)]
-struct Decoder {
-    name: &'static str,
-    options: &'static [&'static str],
-    download: &'static str,
-}
-
-const CPU: Decoder = Decoder {
-    name: "cpu",
-    options: &[],
-    download: "",
-};
-
 pub(crate) struct Encode {
     pub(crate) approval: Approval,
     width: u32,
     height: u32,
     fps: (u32, u32),
     audio: bool,
-    decoder: Decoder,
+    #[cfg(test)]
+    decoder: Option<Decoder>,
     recovered: std::collections::HashMap<usize, Result<retained_audio::Suffix, String>>,
 }
 
@@ -412,7 +400,8 @@ impl Encode {
             .collect();
         let mut settings = Self {
             recovered,
-            decoder: CPU,
+            #[cfg(test)]
+            decoder: None,
             approval: Approval {
                 kind: "full",
                 reason,
@@ -850,20 +839,23 @@ pub(crate) fn encode(
             };
             report((index > 0).then_some(entry.output_range.start));
             total_frames += frames;
-            let name = format!("part-{index}.mov");
-            let output = encode_part(
-                edit,
-                &timeline[index],
-                &folder.join(&name),
-                settings,
-                video,
-                operation,
-                |elapsed| {
-                    report(Some(
-                        (entry.output_range.start + elapsed).min(entry.output_range.end),
-                    ));
-                },
-            )?;
+            let decoder = settings.decoder_for(edit, entry.source_range, video);
+            let (name, output) = decoder::render(folder, index, decoder, |path, decoder| {
+                check_cancelled(operation)?;
+                encode_part(
+                    edit,
+                    &timeline[index],
+                    (path, decoder),
+                    settings,
+                    video,
+                    operation,
+                    |elapsed| {
+                        report(Some(
+                            (entry.output_range.start + elapsed).min(entry.output_range.end),
+                        ));
+                    },
+                )
+            })?;
             if matches!(video, Video::Gpu(_)) {
                 verify_gpu_video(&output, settings, *frames, &mut configuration)?;
             }
@@ -995,7 +987,7 @@ fn round_to_samples(seconds: f64) -> u64 {
 fn encode_part(
     edit: &Edit,
     section: &(TimelineEntry<'_>, u64),
-    path: &Path,
+    (path, decoder): (&Path, Decoder),
     settings: &Encode,
     encoding: &Video,
     operation: Option<&Operation>,
@@ -1025,11 +1017,15 @@ fn encode_part(
     } else {
         1 + usize::from(suffix.is_some())
     };
-    let decoder = if input == 0 { settings.decoder } else { CPU };
+    let split = if decoder.hardware() {
+        "split[check][normal];[normal]"
+    } else {
+        ""
+    };
     let video = format!(
-        "[{input}:{}]{}trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
+        "[{input}:{}]{}trim=start={abs_start:.6}:end={abs_end:.6},{split}setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
         clip.video_index(),
-        decoder.download,
+        decoder.download(clip),
         settings.width,
         settings.height,
         encoding.upload(),
@@ -1092,7 +1088,11 @@ fn encode_part(
     let timer = Timer::new("full_encode", encoding.encoder_name())
         .decoder(decoder.name)
         .audio(if settings.audio { "pcm" } else { "none" });
-    run_with_progress(&mut command, operation, Some(encoding), progress)?;
+    if decoder.hardware() {
+        decoder::run(&mut command, path, edit, span, operation, progress)?;
+    } else {
+        run_with_progress(&mut command, operation, Some(encoding), progress)?;
+    }
     timer.finish();
     let output = probe_output(path, operation)?;
     let actual = output

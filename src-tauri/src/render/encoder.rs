@@ -1,7 +1,7 @@
 use super::*;
 
 // The encoder's input format can differ from the decoded H.264 pixel format.
-// No device is used for decoding, scaling, trimming or audio.
+// Device decoding is selected separately for full conversion.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Hardware {
     name: &'static str,
@@ -404,7 +404,7 @@ impl RenderError {
     }
 }
 
-fn storage_error(log: &str) -> bool {
+pub(super) fn storage_error(log: &str) -> bool {
     [
         "no space left",
         "disk full",

@@ -88,6 +88,7 @@ fn diagnose(
         }
     }
     let total = windows.len();
+    let mut verified = vec![Some(Vec::<i64>::new()); damage.len()];
     let mut clock = ProgressClock::default();
     let mut emit = |clip: &Clip, completed, processed| {
         progress(Progress::Timed {
@@ -111,9 +112,19 @@ fn diagnose(
         };
         emit(job.clip, job.index, processed);
     };
-    let mut finish = |job: Window<'_>, gaps: Vec<Span>| {
+    let mut finish = |job: Window<'_>, result: Inspection| {
+        let pts = &mut verified[job.source];
+        if let (Some(previous), Some(current)) = (pts.as_mut(), result.verified) {
+            // Seeking for a later window may return an earlier key frame.
+            let skip = previous
+                .last()
+                .map_or(0, |last| current.partition_point(|p| p <= last));
+            previous.extend_from_slice(&current[skip..]);
+        } else {
+            *pts = None;
+        }
         let damage = &mut damage[job.source];
-        for gap in gaps {
+        for gap in result.gaps {
             if let Some(prev) = damage.last_mut().filter(|d| d.end >= gap.start) {
                 prev.end = prev.end.max(gap.end);
             } else {
@@ -135,10 +146,10 @@ fn diagnose(
         } else {
             let timer = Timer::new("diagnosis", "ffprobe").decoder("cpu");
             report(first, None);
-            let gaps = inspect(media::ffprobe()?, first, operation, |time| {
+            let result = inspect(media::ffprobe()?, first, operation, |time| {
                 report(first, Some(time))
             })?;
-            finish(first, gaps);
+            finish(first, result);
             timer.finish();
             remaining = rest;
         }
@@ -146,6 +157,14 @@ fn diagnose(
     operation.check_cancelled()?;
     if let Some(last) = windows.last() {
         emit(last.clip, total, Some(duration));
+    }
+    for (edit, pts) in plan
+        .edits
+        .iter_mut()
+        .filter(|e| !e.kept.is_empty())
+        .zip(verified)
+    {
+        edit.verified_video_pts = pts.unwrap_or_default();
     }
     plan.exclude_bad_video(damage)
 }
@@ -156,7 +175,7 @@ fn inspect_pair(
     pair: [Window<'_>; 2],
     operation: &Operation,
     report: &mut impl FnMut(Window<'_>, Option<f64>),
-    finish: &mut impl FnMut(Window<'_>, Vec<Span>),
+    finish: &mut impl FnMut(Window<'_>, Inspection),
 ) -> Result<(), String> {
     let batch = &Operation::default();
     thread::scope(|scope| {
@@ -268,12 +287,17 @@ fn inspection_input(command: &mut Command, clip: &Clip) {
     .arg(&clip.path);
 }
 
+struct Inspection {
+    gaps: Vec<Span>,
+    verified: Option<Vec<i64>>,
+}
+
 fn inspect(
     mut command: Command,
     job: Window<'_>,
     operation: &Operation,
     mut progress: impl FnMut(f64),
-) -> Result<Vec<Span>, String> {
+) -> Result<Inspection, String> {
     let Window {
         clip, span: window, ..
     } = job;
@@ -312,7 +336,25 @@ fn inspect(
     )?;
     let errors = String::from_utf8_lossy(&diagnostics);
     if !scan.ambiguous && scan.packets.iter().all(|p| scan.decoded.contains(&p.pts)) {
-        return Ok(Vec::new());
+        // Absence of a gap alone does not qualify a source for HW decoding.
+        // Do not change the existing CPU damage/recovery decision.
+        let clean = diagnostics.is_empty()
+            && decoder::eligible(clip)
+            && time_base.is_some()
+            && scan.packets.first().is_some_and(|p| p.key)
+            && scan.packets.len() == scan.decoded.len()
+            && (window.start != 0.
+                || window.end != clip.duration
+                || number(clip.video(), "nb_frames") == Some(scan.packets.len() as f64))
+            && scan.packets.iter().all(|p| p.duration > 0)
+            && scan
+                .packets
+                .windows(2)
+                .all(|p| p[0].pts.checked_add(p[0].duration) == Some(p[1].pts));
+        return Ok(Inspection {
+            gaps: Vec::new(),
+            verified: clean.then(|| scan.packets.into_iter().map(|p| p.pts).collect()),
+        });
     }
     let invalid = || {
         format!(
@@ -389,7 +431,10 @@ fn inspect(
     if !scan.decoded.is_empty() {
         return Err(invalid());
     }
-    Ok(gaps)
+    Ok(Inspection {
+        gaps,
+        verified: None,
+    })
 }
 
 // A trim filter runs *after* the decoder. Bound its input too, so that
