@@ -40,13 +40,19 @@ Apple M6、macOS、FFmpeg 9.1 では、正規化の復号を VideoToolbox に切
 リポジトリのルートで実行します。macOS では VideoToolbox、Windows・Linux では CUDA 経由の NVDEC を試します。2 行目はエンコードにも GPU を使う場合です。
 
 ```sh
-VIDEO_TRIM_TEST_REQUIRE_HW_DECODE=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
-VIDEO_TRIM_TEST_REQUIRE_HW_DECODE=1 VIDEO_TRIM_TEST_REQUIRE_GPU=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
+VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
+VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND=1 VIDEO_TRIM_TEST_REQUIRE_GPU=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
 ```
 
-- FFmpeg にデバイス上のフレーム形式を指定し、`hwdownload` で取り出します。必須モードではハードウェア復号が使えないときや CPU と一致しないときにテストが失敗します。通常の追加テストでは小さい映像で CPU への切り替えも確認します。
+- FFmpeg にデバイス上のフレーム形式を指定し、`hwdownload` で取り出します。必須モードでは指定の復号経路が使えないときや CPU と一致しないときにテストが失敗します。通常の追加テストでは小さい映像で CPU への切り替えも確認します。
 - 色変換やフレームレート補正の前に、厳密な ffprobe のパケット・フレームと FFmpeg の復号結果を比較します。時間基準、整数 PTS、長さ、全フレームの画素の SHA256 を照合します。出力は映像の表示時刻と長さ、音声の時刻・長さ・スキップ数・SHA256 を照合し、libx264 では映像パケットの SHA256 も比較します。
 - 破損した参照フレームは後続の復号にも影響します。別の合成素材で H.264 の 80 番目のパケット後半を壊すと、CPU は 180 フレームを出力し、VideoToolbox は 79 フレームで停止しました。直接コピーは事前診断を省くため、最終検証を含めて CPU の検査を残します。HDR、回転情報付き、非対応形式もハードウェア復号の比較対象から外します。
+
+### macOS でのデコーダーの確認範囲
+
+`decoder=videotoolbox` で確認できるのは FFmpeg が使った復号経路です。[FFmpeg 9.1 の指定](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/videotoolbox.c#L782-L789)では HEVC で VideoToolbox 内部のソフトウェア復号が許容されます。テストは [Apple のセッション属性](https://developer.apple.com/documentation/videotoolbox/kvtdecompressionpropertykey_usinghardwareacceleratedvideodecoder)を直接取得していません。
+
+この Mac では別途、1080p の合成動画を FFmpeg で復号中に `ioreg -r -c AppleAVDUserClient -l -w 0` の `ClientPID` と FFmpeg の PID を照合しました。H.264・HEVC ともに VideoToolbox 経由のときだけ専用デコーダーへの接続を確認しました。これは別試行での観測で、表の全試行・全フレームのハードウェア使用を保証するものではありません。
 
 ## 診断の並列数を決めた根拠
 

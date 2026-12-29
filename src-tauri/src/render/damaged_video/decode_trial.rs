@@ -43,8 +43,8 @@ fn eligible(clip: &Clip) -> bool {
         && clip.protected_features().is_empty()
 }
 
-// Force device frames all the way into hwdownload. A decoder that silently
-// falls back to software cannot satisfy this filter with CPU frames.
+// hwdownload rejects FFmpeg's software frames. VideoToolbox can itself
+// decode HEVC in software, so this only identifies the FFmpeg backend.
 fn hashes(clip: &Clip, decoder: Decoder) -> Result<String, String> {
     let mut command = output_command()?;
     command.args(["-copyts", "-err_detect", "explode", "-ec", "0"]);
@@ -127,7 +127,7 @@ fn baseline(clip: &Clip) -> Result<String, String> {
 
 fn qualify(clip: &Clip, cpu: &str, device: Decoder) -> Result<Decoder, String> {
     if hashes(clip, device)? != cpu {
-        return Err("hardware frame, timestamp or pixel mismatch".into());
+        return Err("backend frame, timestamp or pixel mismatch".into());
     }
     Ok(device)
 }
@@ -253,7 +253,12 @@ fn export(clip: &Clip, decoder: Decoder, encoder: &Video) -> Vec<(f64, f64, u32,
 #[test]
 #[ignore = "requires FFmpeg, libx264, libx265 and AAC; hardware optional"]
 fn compare_hardware_decode() {
-    let required = std::env::var_os("VIDEO_TRIM_TEST_REQUIRE_HW_DECODE").is_some();
+    let required = std::env::var_os("VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND").is_some();
+    if cfg!(target_os = "macos") {
+        eprintln!(
+            "decoder=videotoolbox identifies the FFmpeg backend only. Check HEVC hardware use separately."
+        );
+    }
     let device = candidate(std::env::consts::OS);
     for codec in ["libx264", "libx265"] {
         let input = tempfile::tempdir().unwrap();
