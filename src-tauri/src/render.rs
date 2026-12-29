@@ -49,12 +49,28 @@ impl Approval {
     }
 }
 
+// Only the synthetic comparison supplies a hardware decoder. A device
+// capable of encoding can still miss errors or be slower than CPU decode.
+#[derive(Clone, Copy)]
+struct Decoder {
+    name: &'static str,
+    options: &'static [&'static str],
+    download: &'static str,
+}
+
+const CPU: Decoder = Decoder {
+    name: "cpu",
+    options: &[],
+    download: "",
+};
+
 pub(crate) struct Encode {
     pub(crate) approval: Approval,
     width: u32,
     height: u32,
     fps: (u32, u32),
     audio: bool,
+    decoder: Decoder,
     recovered: std::collections::HashMap<usize, Result<retained_audio::Suffix, String>>,
 }
 
@@ -396,6 +412,7 @@ impl Encode {
             .collect();
         let mut settings = Self {
             recovered,
+            decoder: CPU,
             approval: Approval {
                 kind: "full",
                 reason,
@@ -1008,9 +1025,11 @@ fn encode_part(
     } else {
         1 + usize::from(suffix.is_some())
     };
+    let decoder = if input == 0 { settings.decoder } else { CPU };
     let video = format!(
-        "[{input}:{}]trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
+        "[{input}:{}]{}trim=start={abs_start:.6}:end={abs_end:.6},setpts=PTS-({abs_start:.6})/TB,{color},fps={fps}:start_time=0:round=near,tpad=stop=1:stop_mode=clone,trim=end_frame={frames},pad={}:{}:(ow-iw)/2:(oh-ih)/2{}[v]",
         clip.video_index(),
+        decoder.download,
         settings.width,
         settings.height,
         encoding.upload(),
@@ -1042,7 +1061,9 @@ fn encode_part(
             &format!("{:.6}", abs_start - 2.0),
         ]);
     }
-    media::input_options(&mut command).arg("-i").arg(&clip.path);
+    media::input_options(command.args(decoder.options))
+        .arg("-i")
+        .arg(&clip.path);
     if let Some(suffix) = suffix {
         suffix.input(&mut command);
     }
@@ -1068,11 +1089,9 @@ fn encode_part(
             "mov",
         ])
         .arg(path);
-    let timer = Timer::new("full_encode", encoding.encoder_name()).audio(if settings.audio {
-        "pcm"
-    } else {
-        "none"
-    });
+    let timer = Timer::new("full_encode", encoding.encoder_name())
+        .decoder(decoder.name)
+        .audio(if settings.audio { "pcm" } else { "none" });
     run_with_progress(&mut command, operation, Some(encoding), progress)?;
     timer.finish();
     let output = probe_output(path, operation)?;
@@ -1555,6 +1574,7 @@ fn verify_output(
     ]);
     // Some invalid NAL units are silently skipped even under -xerror. Do
     // not publish that copy: retry with source packet/frame diagnostics.
+    let timer = Timer::new("final_decode", "ffmpeg").decoder("cpu");
     let frames = read_verification(&mut decode, operation, |reader| {
         let mut frames = None;
         let mut latest = None;
@@ -1579,6 +1599,7 @@ fn verify_output(
             "書き出した映像の全フレームを復号できません。".into(),
         ));
     }
+    timer.finish();
     Ok(output)
 }
 

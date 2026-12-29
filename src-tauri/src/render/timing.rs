@@ -39,6 +39,7 @@ pub(crate) struct Timer {
     stage: &'static str,
     method: &'static str,
     audio: &'static str,
+    decoder: &'static str,
     complete: bool,
 }
 
@@ -49,12 +50,18 @@ impl Timer {
             stage,
             method,
             audio: "-",
+            decoder: "-",
             complete: false,
         }
     }
 
     pub(super) fn audio(mut self, method: &'static str) -> Self {
         self.audio = method;
+        self
+    }
+
+    pub(super) fn decoder(mut self, method: &'static str) -> Self {
+        self.decoder = method;
         self
     }
 
@@ -69,8 +76,8 @@ impl Drop for Timer {
         let _ = LOG.try_with(|mut log| {
             writeln!(
                 log,
-                "stage={} method={} audio={} elapsed_us={elapsed} complete={}",
-                self.stage, self.method, self.audio, self.complete,
+                "stage={} method={} audio={} elapsed_us={elapsed} decoder={} complete={}",
+                self.stage, self.method, self.audio, self.decoder, self.complete,
             )
         });
     }
@@ -85,7 +92,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("export-timing.log");
         let log = Log::new(Some(root.path()));
-        log.record(|| Timer::new("diagnosis", "ffprobe").finish());
+        log.record(|| Timer::new("diagnosis", "ffprobe").decoder("cpu").finish());
         log.record(|| {
             drop(Timer::new("partial", "h264_videotoolbox"));
             Timer::new("partial", "libx264").audio("copy").finish();
@@ -94,6 +101,7 @@ mod tests {
         let lines: Vec<_> = trace.lines().collect();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("stage=diagnosis method=ffprobe audio=- elapsed_us="));
+        assert!(lines[0].ends_with("decoder=cpu complete=true"));
         assert!(lines[1].ends_with("complete=false"));
         assert!(lines[2].ends_with("complete=true"));
         drop(log);

@@ -6,6 +6,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(test)]
+mod decode_trial;
+
 fn inspection_windows(edit: &Edit) -> Vec<Span> {
     let clip = &edit.clip;
     // ffconcat cuts on DTS. Reordered pictures can require packets
@@ -125,12 +128,12 @@ fn diagnose(
             && first.can_pair()
             && let Some(&second) = rest.first().filter(|w| w.can_pair())
         {
-            let timer = Timer::new("diagnosis", "ffprobe_pair");
+            let timer = Timer::new("diagnosis", "ffprobe_pair").decoder("cpu");
             inspect_pair([first, second], operation, &mut report, &mut finish)?;
             timer.finish();
             remaining = &rest[1..];
         } else {
-            let timer = Timer::new("diagnosis", "ffprobe");
+            let timer = Timer::new("diagnosis", "ffprobe").decoder("cpu");
             report(first, None);
             let gaps = inspect(media::ffprobe()?, first, operation, |time| {
                 report(first, Some(time))
@@ -244,6 +247,27 @@ fn scan(reader: impl BufRead, mut progress: impl FnMut(i64)) -> io::Result<Scan>
     Ok(scan)
 }
 
+fn inspection_input(command: &mut Command, clip: &Clip) {
+    media::input_options(command.args([
+        "-v",
+        "error",
+        "-err_detect",
+        "explode",
+        "-ec",
+        "0",
+        "-select_streams",
+        &clip.video_index().to_string(),
+        "-show_packets",
+        "-show_frames",
+        "-show_entries",
+        "packet=pts,dts,duration,flags:frame=pts",
+        "-of",
+        "compact=p=1:nk=0",
+    ]))
+    .arg("-i")
+    .arg(&clip.path);
+}
+
 fn inspect(
     mut command: Command,
     job: Window<'_>,
@@ -267,24 +291,7 @@ fn inspect(
     if !start.is_empty() || !end.is_empty() {
         command.args(["-read_intervals", &format!("{start}%{end}")]);
     }
-    media::input_options(command.args([
-        "-v",
-        "error",
-        "-err_detect",
-        "explode",
-        "-ec",
-        "0",
-        "-select_streams",
-        &clip.video_index().to_string(),
-        "-show_packets",
-        "-show_frames",
-        "-show_entries",
-        "packet=pts,dts,duration,flags:frame=pts",
-        "-of",
-        "compact=p=1:nk=0",
-    ]))
-    .arg("-i")
-    .arg(&clip.path);
+    inspection_input(&mut command, clip);
     let time_base = clip.video()["time_base"]
         .as_str()
         .and_then(|s| ratio(s, '/'));

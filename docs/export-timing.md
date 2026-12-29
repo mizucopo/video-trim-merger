@@ -3,7 +3,7 @@
 [ログの場所](../README.md#書き出しに時間がかかるとき)にある `export-timing.log` を開きます。各行は工程を終えた順に並びます。たとえば、次の行は 2 区間の破損診断が合わせて約 0.19 秒で終わったことを示します。
 
 ```text
-stage=diagnosis method=ffprobe_pair audio=- elapsed_us=188443 complete=true
+stage=diagnosis method=ffprobe_pair audio=- elapsed_us=188443 decoder=cpu complete=true
 ```
 
 | stage                                | 計測対象                                                                                                                                                           |
@@ -15,9 +15,44 @@ stage=diagnosis method=ffprobe_pair audio=- elapsed_us=188443 complete=true
 | `mux`                                | コピーと結合を同時に行う `concat_copy`、単独の `direct_copy`、区間処理後の `concat_staged`、全体変換後の `concat_encoded`、つなぎ目の事前検証用の `preflight_copy` |
 | `preflight_decode` / `boundary_seek` | つなぎ目の連続再生検査 / 事前検証のシークまたは出力の結合位置と末尾のシーク                                                                                        |
 | `final_verify`                       | 出力のパケットや編集記録の照合、全体の復号、音声同期など、方式ごとの最終検証。出力の境界シークは別計測                                                             |
+| `final_decode`                       | 最終検証のうち、FFmpeg による映像と全音声トラックの復号、対象映像のフレーム数照合                                                                                  |
 | `render_attempt`                     | 直接コピー、区間処理、全体変換の各試行。GPU から CPU に切り替えた場合は試行ごとに 1 行                                                                             |
 
-`render_attempt` はその試行中の各工程を含みます。`final_verify` も検証中の `packet_scan` を含むため、全行を足すと重複します。各工程の完了は保存成功を意味しません。保存先の選択、承認待ち、検証後のファイル設置は計測に含めていません。
+`render_attempt` はその試行中の各工程を含みます。`final_verify` も検証中の `packet_scan` と `final_decode` を含むため、全行を足すと重複します。各工程の完了は保存成功を意味しません。保存先の選択、承認待ち、検証後のファイル設置は計測に含めていません。
+
+`decoder` は `diagnosis`、`full_encode`、`final_decode` の映像の復号方式です。その他の工程では `-` です。たとえば `stage=full_encode method=h264_videotoolbox` で `decoder=cpu` なら、CPU で復号し、VideoToolbox でエンコードしています。失敗した行では試みた方式を示します。
+
+## ハードウェア復号の比較
+
+Apple M6、macOS、FFmpeg 9.1 では、正規化の復号を VideoToolbox に切り替えると、どの組み合わせでも書き出し時間が延びました。アプリでは CPU 復号を維持し、ハードウェア復号は合成素材の比較テストで試せるようにしています。
+
+| 入力  | エンコーダー      | 正規化の CPU → VideoToolbox 復号 (ms) | 診断開始から最終検証まで (ms) |
+| ----- | ----------------- | ------------------------------------: | ----------------------------: |
+| H.264 | libx264           |                             653 → 788 |                   1250 → 1383 |
+| HEVC  | libx264           |                             797 → 916 |                   1433 → 1643 |
+| H.264 | h264_videotoolbox |                             607 → 701 |                   1271 → 1386 |
+| HEVC  | h264_videotoolbox |                             613 → 682 |                   1365 → 1568 |
+
+映像は 1920 × 1080、30 fps、6 秒、GOP 30、B フレームなし、BT.709、8-bit 4:2:0、音声は 48 kHz AAC です。先頭 0.2 秒を除く同じ編集を全体変換で比較しました。各方式 1 回のウォームアップ後、実行順を入れ替えて各 3 回測定した中央値です。事前の方式比較（1 素材あたり約 2.3 秒）、エンコーダーの選択と事後の出力比較は表に含みません。長時間素材や Windows・Linux の NVDEC は未計測です。
+
+### 実機での再現
+
+リポジトリのルートで実行します。macOS では VideoToolbox、Windows・Linux では CUDA 経由の NVDEC を試します。2 行目はエンコードにも GPU を使う場合です。
+
+```sh
+VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
+VIDEO_TRIM_TEST_REQUIRE_DECODE_BACKEND=1 VIDEO_TRIM_TEST_REQUIRE_GPU=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib compare_hardware_decode -- --ignored --nocapture
+```
+
+- FFmpeg にデバイス上のフレーム形式を指定し、`hwdownload` で取り出します。必須モードでは指定の復号経路が使えないときや CPU と一致しないときにテストが失敗します。通常の追加テストでは小さい映像で CPU への切り替えも確認します。
+- 色変換やフレームレート補正の前に、厳密な ffprobe のパケット・フレームと FFmpeg の復号結果を比較します。時間基準、整数 PTS、長さ、全フレームの画素の SHA256 を照合します。出力は映像の表示時刻と長さ、音声の時刻・長さ・スキップ数・SHA256 を照合し、libx264 では映像パケットの SHA256 も比較します。
+- 破損した参照フレームは後続の復号にも影響します。別の合成素材で H.264 の 80 番目のパケット後半を壊すと、CPU は 180 フレームを出力し、VideoToolbox は 79 フレームで停止しました。直接コピーは事前診断を省くため、最終検証を含めて CPU の検査を残します。HDR、回転情報付き、非対応形式もハードウェア復号の比較対象から外します。
+
+### macOS でのデコーダーの確認範囲
+
+`decoder=videotoolbox` で確認できるのは FFmpeg が使った復号経路です。[FFmpeg 9.1 の指定](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/videotoolbox.c#L782-L789)では HEVC で VideoToolbox 内部のソフトウェア復号が許容されます。テストは [Apple のセッション属性](https://developer.apple.com/documentation/videotoolbox/kvtdecompressionpropertykey_usinghardwareacceleratedvideodecoder)を直接取得していません。
+
+この Mac では別途、1080p の合成動画を FFmpeg で復号中に `ioreg -r -c AppleAVDUserClient -l -w 0` の `ClientPID` と FFmpeg の PID を照合しました。H.264・HEVC ともに VideoToolbox 経由のときだけ専用デコーダーへの接続を確認しました。これは別試行での観測で、表の全試行・全フレームのハードウェア使用を保証するものではありません。
 
 ## 診断の並列数を決めた根拠
 
