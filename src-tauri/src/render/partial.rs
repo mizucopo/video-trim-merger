@@ -99,39 +99,25 @@ enum Track {
 }
 
 impl Partial {
+    #[cfg(test)]
     pub(crate) fn new(
         plan: &mut Plan,
         reason: String,
         operation: Option<&Operation>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Self, String> {
-        check_cancelled(operation)?;
-        let count = plan.adopted_edits().count();
-        let packets = plan
-            .adopted_edits()
-            .enumerate()
-            .map(|(index, edit)| {
-                let clip = &edit.clip;
-                let detail = clip_detail(index, count, clip);
-                let packets = packet_tracks_with_progress(
-                    &clip.path,
-                    &source_indexes(clip),
-                    true,
-                    operation,
-                    timed_progress(
-                        progress,
-                        "映像と音声の時刻を読み取り中",
-                        &detail,
-                        clip.video_start(),
-                        clip.duration,
-                    ),
-                );
-                check_cancelled(operation)?;
-                packets.map_err(|reason| {
-                    format!("{} の時刻を確認できません。{}", clip.name, reason.message())
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        Self::prepare(plan, reason, operation, progress, Default::default())
+    }
+
+    pub(crate) fn prepare(
+        plan: &mut Plan,
+        reason: String,
+        operation: Option<&Operation>,
+        progress: &mut dyn FnMut(Progress),
+        packets: SourcePackets,
+    ) -> Result<Self, String> {
+        let packets = packets.for_partial(plan, operation, progress)?;
+        let count = packets.len();
         let steps = plan
             .adopted_edits()
             .zip(&packets)
@@ -1344,7 +1330,7 @@ fn verify_audio_formats(expected: &[Value], actual: &[Value]) -> Result<(), Stri
     Ok(())
 }
 
-fn source_indexes(clip: &Clip) -> Vec<Option<usize>> {
+pub(super) fn source_indexes(clip: &Clip) -> Vec<Option<usize>> {
     std::iter::once(Some(clip.video_index()))
         .chain(
             clip.probe
@@ -1453,6 +1439,53 @@ pub(super) mod tests {
                 ]),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg and its H.264 encoder"]
+    fn scans_each_source_once_when_the_last_cut_prevents_copy() {
+        let input = tempfile::tempdir().unwrap();
+        for name in ["a.mp4", "b.mp4"] {
+            video_fixture(
+                &input.path().join(name),
+                "testsrc2=size=320x180:rate=25:duration=4",
+            );
+        }
+        let (clips, warnings) = media::discover(input.path()).unwrap();
+        let requests = serde_json::from_value(serde_json::json!([
+            {"id": clips[0].id, "exclusions": []},
+            {"id": clips[1].id, "exclusions": [{"start":0., "end":0.04, "kind":"manual"}]}
+        ]))
+        .unwrap();
+        let mut plan = Plan::for_export(&clips, requests, &warnings).unwrap();
+        let operation = Operation::default();
+        let render = crate::ExportMethod::prepare(&mut plan, &operation, &mut |_| {}).unwrap();
+        assert!(matches!(render, crate::ExportMethod::Copy));
+        let mut pending = crate::Pending {
+            plan,
+            destination: crate::destination::Destination::confirmed(
+                &input.path().join("out.mp4"),
+                None,
+            )
+            .unwrap(),
+            video: Video::Copy,
+            gpu_mode: GpuMode::Off,
+            render,
+        };
+        let stage = tempfile::tempdir().unwrap();
+        let log = timing::Log::new(Some(stage.path()));
+        let started = std::time::Instant::now();
+        let result = log
+            .record(|| pending.render(stage.path(), &operation, |_| {}))
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(matches!(result, crate::ExportAttempt::Retry(_)));
+        assert!(matches!(pending.render, crate::ExportMethod::Partial(_)));
+        let trace = fs::read_to_string(stage.path().join("export-timing.log")).unwrap();
+        eprintln!("fallback {elapsed:?}\n{trace}");
+        assert!(trace.contains("stage=diagnosis "));
+        assert_eq!(trace.matches("stage=packet_scan ").count(), 2);
+        assert_eq!(trace.matches("stage=packet_scan method=sha256 ").count(), 2);
     }
 
     #[test]

@@ -218,6 +218,7 @@ impl Pending {
     ) -> Result<ExportAttempt, String> {
         let mut folder = staging.to_owned();
         let mut checked = render::CheckedParts::default();
+        let mut packets = render::SourcePackets::default();
         let mut gpu_failure = None;
         loop {
             operation.check_cancelled()?;
@@ -244,7 +245,14 @@ impl Pending {
                     &mut report,
                     &mut checked,
                 ),
-                other => other.render(&self.plan, attempt, &self.video, operation, &mut report),
+                other => other.render_with_packets(
+                    &self.plan,
+                    attempt,
+                    &self.video,
+                    operation,
+                    &mut report,
+                    &mut packets,
+                ),
             };
             if result.is_ok() {
                 timer.finish();
@@ -315,11 +323,12 @@ impl Pending {
             report(Progress::step("保存先を確認中", ""));
             self.destination.check()?;
             self.render = if matches!(self.render, ExportMethod::Copy) {
-                ExportMethod::after_copy(
+                ExportMethod::after_copy_with_packets(
                     &mut self.plan,
                     format!("無劣化コピーを検証できませんでした。{reason}"),
                     operation,
                     &mut report,
+                    std::mem::take(&mut packets),
                 )?
             } else {
                 ExportMethod::full(
@@ -376,11 +385,22 @@ impl ExportMethod {
         operation: &Operation,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Self, String> {
+        Self::after_copy_with_packets(plan, reason, operation, progress, Default::default())
+    }
+
+    fn after_copy_with_packets(
+        plan: &mut Plan,
+        reason: String,
+        operation: &Operation,
+        progress: &mut dyn FnMut(Progress),
+        packets: render::SourcePackets,
+    ) -> Result<Self, String> {
         render::exclude_bad_video(plan, operation, progress)?;
-        match Partial::new(plan, reason.clone(), Some(operation), progress) {
+        match Partial::prepare(plan, reason.clone(), Some(operation), progress, packets) {
             Ok(settings) => Ok(Self::Partial(settings)),
             Err(error) => {
                 operation.check_cancelled()?;
+                plan.verify(|_, _| {})?;
                 Self::full(plan, format!("{reason}\n{error}"), operation, progress)
             }
         }
@@ -419,6 +439,7 @@ impl ExportMethod {
         Video::select(gpu_mode, target, operation, progress)
     }
 
+    #[cfg(test)]
     fn render(
         &self,
         plan: &Plan,
@@ -427,9 +448,28 @@ impl ExportMethod {
         operation: &Operation,
         progress: impl FnMut(Progress),
     ) -> Result<render::Rendered, RenderError> {
+        self.render_with_packets(
+            plan,
+            folder,
+            video,
+            operation,
+            progress,
+            &mut Default::default(),
+        )
+    }
+
+    fn render_with_packets(
+        &self,
+        plan: &Plan,
+        folder: &Path,
+        video: &Video,
+        operation: &Operation,
+        progress: impl FnMut(Progress),
+        packets: &mut render::SourcePackets,
+    ) -> Result<render::Rendered, RenderError> {
         let operation = Some(operation);
         match self {
-            Self::Copy => render::copy(plan, folder, operation, progress),
+            Self::Copy => render::copy_with_packets(plan, folder, operation, progress, packets),
             Self::Partial(settings) => settings.render(plan, folder, video, operation, progress),
             Self::Encode(settings) => {
                 render::encode(plan, folder, settings, video, operation, progress)
