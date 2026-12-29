@@ -18,6 +18,8 @@ mod encoder;
 mod partial;
 mod recovery;
 mod retained_audio;
+mod source_packets;
+pub(crate) use source_packets::SourcePackets;
 pub(crate) mod timing;
 pub(crate) use encoder::{GpuMode, RenderError, Target, Video};
 pub(crate) use partial::{CheckedParts, Partial};
@@ -492,11 +494,28 @@ fn concat_source(path: &Path, _folder: &Path, _index: usize) -> Result<String, S
     Ok(format!("'file:{}'", path.replace('\'', "'\\''")))
 }
 
-pub(crate) fn copy(
+#[cfg(test)]
+fn copy(
+    plan: &Plan,
+    folder: &Path,
+    operation: Option<&Operation>,
+    progress: impl FnMut(Progress),
+) -> Result<Rendered, RenderError> {
+    copy_with_packets(
+        plan,
+        folder,
+        operation,
+        progress,
+        &mut SourcePackets::default(),
+    )
+}
+
+pub(crate) fn copy_with_packets(
     plan: &Plan,
     folder: &Path,
     operation: Option<&Operation>,
     mut progress: impl FnMut(Progress),
+    packets_for_retry: &mut SourcePackets,
 ) -> Result<Rendered, RenderError> {
     check_cancelled(operation)?;
     if let Some(edit) = plan
@@ -525,10 +544,8 @@ pub(crate) fn copy(
     for (index, edit) in plan.adopted_edits().enumerate() {
         let clip = &edit.clip;
         let detail = clip_detail(index, count, clip);
-        let streams = packets(
-            &clip.path,
-            Some(clip),
-            true,
+        let streams = packets_for_retry.for_copy(
+            edit,
             operation,
             timed_progress(
                 &mut progress,
@@ -1255,12 +1272,20 @@ fn packet_tracks_with_progress(
     on_time: impl FnMut(f64),
 ) -> Result<Vec<Vec<Packet>>, RenderError> {
     check_cancelled(operation)?;
+    let mut command = packet_command(path, indexes, hash)?;
+    let timer = Timer::new("packet_scan", if hash { "sha256" } else { "plain" });
+    let scan = scan_packets(&mut command, indexes, operation, on_time)?;
+    timer.finish();
+    Ok(scan.tracks)
+}
+
+fn packet_command(path: &Path, indexes: &[Option<usize>], hash: bool) -> Result<Command, String> {
     let mut command = media::ffprobe()?;
     media::input_options(command.args(["-v", "error"]));
     command.args([
         "-show_packets",
         "-show_entries",
-        "packet=stream_index,pts_time,dts_time,duration_time,flags,pos,size,data_hash:stream=index,codec_name,sample_rate,start_time,duration",
+        "program_version=version:packet=stream_index,pts_time,dts_time,duration_time,flags,pos,size,data_hash:stream=index,codec_name,sample_rate,start_time,duration,nb_read_packets",
     ]);
     if let [Some(index)] = indexes {
         command.args(["-select_streams", &index.to_string()]);
@@ -1268,21 +1293,39 @@ fn packet_tracks_with_progress(
     if hash {
         command.args(["-show_data_hash", "sha256"]);
     }
-    let timer = Timer::new("packet_scan", if hash { "sha256" } else { "plain" });
-    let (streams, invalid) = media::read_process(
-        command.args(["-of", "compact=p=1:nk=0", "-i"]).arg(path),
+    command.args(["-of", "compact=p=1:nk=0", "-i"]).arg(path);
+    Ok(command)
+}
+
+struct PacketScan {
+    tracks: Vec<Vec<Packet>>,
+    invalid: bool,
+    // Only complete SHA256 scans can be transferred to another stage.
+    verified_version: Option<String>,
+}
+
+fn scan_packets(
+    command: &mut Command,
+    indexes: &[Option<usize>],
+    operation: Option<&Operation>,
+    on_time: impl FnMut(f64),
+) -> Result<PacketScan, RenderError> {
+    let (mut scan, diagnostics) = media::read_with_diagnostics(
+        command,
         operation,
         None,
         |stdout| parse_packets(stdout, indexes, on_time),
         |tool, stderr| RenderError::process(tool, stderr, None),
     )?;
-    if invalid {
+    if scan.invalid {
         return Err(RenderError::Invalid(
             "映像または音声に不連続な時刻のパケットがあります。".into(),
         ));
     }
-    timer.finish();
-    Ok(streams)
+    if !diagnostics.is_empty() {
+        scan.verified_version = None;
+    }
+    Ok(scan)
 }
 
 fn aac_timing(stream: &str) -> Option<(usize, u32, f64)> {
@@ -1301,7 +1344,7 @@ fn parse_packets(
     reader: impl BufRead,
     indexes: &[Option<usize>],
     mut on_time: impl FnMut(f64),
-) -> io::Result<(Vec<Vec<Packet>>, bool)> {
+) -> io::Result<PacketScan> {
     let track_for = |index| {
         indexes
             .iter()
@@ -1311,11 +1354,37 @@ fn parse_packets(
     let mut last_dts = vec![None; indexes.len()];
     let mut last_padding = vec![0_u32; indexes.len()];
     let mut invalid = false;
+    let mut version = None;
+    let mut complete = true;
+    let mut counts = vec![None; indexes.len()];
     for line in reader.lines() {
         let line = line?;
+        if let Some(value) = line.strip_prefix("program_version|version=") {
+            complete &= version.is_none() && !value.is_empty();
+            version = Some(value.to_owned());
+            continue;
+        }
         // ffprobe prints stream summaries after the packets. FFmpeg 9.1 can
         // include AAC padding in the last duration, while 8.1 already trims it.
         if let Some(stream) = line.strip_prefix("stream|") {
+            let field = |key| stream.split('|').find_map(|part| part.strip_prefix(key));
+            if let Some(track) = field("index=")
+                .and_then(|s| s.parse().ok())
+                .and_then(track_for)
+            {
+                let count = field("nb_read_packets=").and_then(|s| s.parse::<usize>().ok());
+                let time = |key| field(key).and_then(|s| s.parse::<f64>().ok());
+                complete &= counts[track].is_none()
+                    && count == Some(streams[track].len())
+                    && time("start_time=")
+                        .zip(time("duration="))
+                        .is_some_and(|(start, length)| length > 0. && (start + length).is_finite())
+                    && field("codec_name=").is_some_and(|codec| !codec.is_empty())
+                    && (field("codec_name=") != Some("aac") || aac_timing(stream).is_some());
+                counts[track] = count;
+            } else {
+                complete = false;
+            }
             if let Some((index, rate, end)) = aac_timing(stream)
                 && let Some(track) = track_for(index)
                 && last_padding[track] > 0
@@ -1346,17 +1415,33 @@ fn parse_packets(
                 "data_hash" => hash = value,
                 "flags" => flags = value,
                 "side_datum/skip_samples:skip_samples" | "skip_samples" => {
-                    skip_samples = value.parse().unwrap_or(0)
+                    skip_samples = value.parse().unwrap_or_else(|_| {
+                        complete = false;
+                        0
+                    })
                 }
                 "side_datum/skip_samples:discard_padding" | "discard_padding" => {
-                    discard_padding = value.parse().unwrap_or(0)
+                    discard_padding = value.parse().unwrap_or_else(|_| {
+                        complete = false;
+                        0
+                    })
                 }
                 _ => {}
             }
         }
         let Some(track) = index.and_then(track_for) else {
+            complete = false;
             continue;
         };
+        complete &= line.starts_with("packet|")
+            && counts[track].is_none()
+            && !flags.is_empty()
+            && !flags.contains('C')
+            && pos.is_some()
+            && size.is_some_and(|n| n > 0)
+            && hash
+                .strip_prefix("SHA256:")
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()));
         // Only the first selected stream supplies the clock. A missing
         // DTS may invalidate the copy without preventing measurement.
         if track == 0
@@ -1389,7 +1474,12 @@ fn parse_packets(
             skip_samples,
         });
     }
-    Ok((streams, invalid))
+    complete &= !invalid && counts.iter().all(|count| matches!(count, Some(1..)));
+    Ok(PacketScan {
+        tracks: streams,
+        invalid,
+        verified_version: version.filter(|_| complete),
+    })
 }
 
 // A missing executable or failed spawn must stop the export. Only a tool that
@@ -1592,8 +1682,9 @@ mod tests {
                       stream|index=1|codec_name=aac|sample_rate=48000|start_time=0.000000|duration=2.000000\n\
                       stream|index=2|codec_name=aac|sample_rate=48000|start_time=0.000000|duration=2.000000\n\
                       stream|index=3|codec_name=aac|sample_rate=44100|start_time=1.000000|duration=1.940000\n";
-        let (tracks, invalid) =
-            parse_packets(&probe[..], &[Some(3), Some(1), Some(2)], |_| {}).unwrap();
+        let PacketScan {
+            tracks, invalid, ..
+        } = parse_packets(&probe[..], &[Some(3), Some(1), Some(2)], |_| {}).unwrap();
         assert!(!invalid);
         for (track, end) in tracks.iter().zip([2.94, 2.0, 2.0]) {
             assert!((track[0].pts + track[0].length - end).abs() < 0.000_001);
@@ -1612,7 +1703,9 @@ mod tests {
                  packet|stream_index=1|pts_time=1.984000|dts_time=1.984000|duration_time=0.021333{padding}\n\
                  stream|index=1|codec_name={codec}|sample_rate=48000|start_time=0.000000|duration=2.000000\n"
             );
-            let (tracks, invalid) = parse_packets(probe.as_bytes(), &[Some(1)], |_| {}).unwrap();
+            let PacketScan {
+                tracks, invalid, ..
+            } = parse_packets(probe.as_bytes(), &[Some(1)], |_| {}).unwrap();
             assert!(!invalid);
             assert_eq!(tracks[0][0].length, 0.021333);
             assert_eq!(tracks[0][1].length, 0.021333);
@@ -1659,7 +1752,8 @@ mod tests {
         let probe = b"packet|stream_index=0|pts_time=0|dts_time=N/A|duration_time=1\n\
                       packet|stream_index=0|pts_time=1|dts_time=1|duration_time=1\n";
         let mut times = Vec::new();
-        let (_, invalid) = parse_packets(&probe[..], &[Some(0)], |pts| times.push(pts)).unwrap();
+        let PacketScan { invalid, .. } =
+            parse_packets(&probe[..], &[Some(0)], |pts| times.push(pts)).unwrap();
         assert!(invalid);
         assert_eq!(times.last(), Some(&1.));
     }
