@@ -82,12 +82,28 @@
                 aria-label="再生位置"
               />
               <output id="duration" class="timestamp" aria-live="off">00:00:00.00</output>
-              <select id="speed" aria-label="再生速度" title="再生速度">
-                <option value="1">1.0×</option>
-                <option value="1.25">1.25×</option>
-                <option value="1.5">1.5×</option>
-                <option value="2">2.0×</option>
-              </select>
+              <div class="speed">
+                <select id="speed" aria-label="再生速度" title="再生速度" disabled>
+                  <option value="0.25">0.25×</option>
+                  <option value="0.5">0.5×</option>
+                  <option value="0.75">0.75×</option>
+                  <option value="1" selected>1.0×</option>
+                  <option value="1.25">1.25×</option>
+                  <option value="1.5">1.5×</option>
+                  <option value="1.75">1.75×</option>
+                  <option value="2">2.0×</option>
+                  <option value="3">3.0×</option>
+                  <option value="4">4.0×</option>
+                </select>
+                <svg width="10" height="14" viewBox="0 0 10 14" aria-hidden="true">
+                  <path
+                    d="M1 5l4-4 4 4M1 9l4 4 4-4"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                  />
+                </svg>
+              </div>
             </div>
           </section>
 

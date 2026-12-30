@@ -13,8 +13,63 @@ const progress = document.querySelector("progress")!;
 const percent = document.querySelector<HTMLElement>("#percent")!;
 
 if (options.has("preview")) {
-  const volume = createPreviewVolume(new Audio());
-  document.querySelector(".file")!.append(volume.element);
+  const preview = document.querySelector<HTMLTemplateElement>("#preview")!.content;
+  const file = preview.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const video = preview.querySelector("video")!;
+  const play = preview.querySelector<HTMLButtonElement>("#play")!;
+  const seek = preview.querySelector<HTMLInputElement>("#seek")!;
+  const time = preview.querySelector<HTMLElement>("#time")!;
+  const speed = preview.querySelector("select")!;
+  const volume = createPreviewVolume(video);
+  preview.querySelector(".transport")!.append(volume.element);
+  document.querySelector("main")!.append(preview);
+
+  for (const rate of [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3, 4]) {
+    const label = Number.isInteger(rate) ? rate.toFixed(1) : String(rate);
+    speed.add(new Option(label + "×", String(rate)));
+  }
+  speed.value = "1";
+  speed.addEventListener("change", () => {
+    // Loading another source resets playbackRate to defaultPlaybackRate.
+    video.defaultPlaybackRate = Number(speed.value);
+    video.playbackRate = video.defaultPlaybackRate;
+  });
+
+  function updateControls() {
+    const disabled = !Number.isFinite(video.duration) || !!video.error;
+    play.disabled = seek.disabled = speed.disabled = disabled;
+    volume.setDisabled(disabled);
+    seek.max = disabled ? "0" : String(video.duration);
+    seek.valueAsNumber = video.currentTime;
+    play.textContent = video.paused ? "再生" : "一時停止";
+    time.textContent = video.error
+      ? "動画を再生できません"
+      : formatTime(video.currentTime) + " / " + formatTime(Number(seek.max));
+  }
+
+  function formatTime(seconds: number) {
+    return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
+  }
+
+  file.addEventListener("change", () => {
+    if (video.src) URL.revokeObjectURL(video.src);
+    const selected = file.files?.[0];
+    if (selected) video.src = URL.createObjectURL(selected);
+    else video.removeAttribute("src");
+    video.load();
+    updateControls();
+  });
+  play.addEventListener("click", () => {
+    if (video.paused) void video.play().catch(updateControls);
+    else video.pause();
+  });
+  seek.addEventListener("input", () => {
+    video.currentTime = seek.valueAsNumber;
+  });
+  for (const event of ["loadedmetadata", "timeupdate", "play", "pause", "error"]) {
+    video.addEventListener(event, updateControls);
+  }
+  updateControls();
 }
 
 const key = createApiKeyField({
@@ -89,7 +144,7 @@ about.addEventListener("click", () => {
   about.focus();
   gui.notify({
     title: "音声変換の見本",
-    message: "変換と疎通テストは模擬動作です。ファイル処理や外部通信は行いません。",
+    message: "変換と疎通テストは模擬動作です。ファイルの書き出しや外部通信は行いません。",
   });
 });
 

@@ -3180,19 +3180,36 @@ def verify_unprepared_attempts(gh, run_id, attempt):
     )
 
 
+CANDIDATE_RETRIES = 6
+CANDIDATE_RETRY_SECONDS = 5
+CANDIDATE_ACTIVE_STATUSES = ("queued", "in_progress", "waiting", "requested", "pending")
+
+
 def check_candidate_users(gh, ref, commit):
-    # Fail closed on a truncated search, including GitHub's search result cap.
+    # An active run must not hide an invalid row or an incomplete second search.
     branch = parse.quote(ref.removeprefix("refs/heads/"), safe="")
+    idle = True
     for query in (f"branch={branch}", f"head_sha={commit}"):
-        result = gh.repo(f"/actions/runs?{query}&per_page=100")
-        runs = result["workflow_runs"]
-        require(
-            isinstance(runs, list)
-            and type(result["total_count"]) is int
-            and len(runs) == result["total_count"]
-            and all(run["status"] == "completed" for run in runs),
-            "Release candidate may still be in use",
+        result, has_next = gh.repo(
+            f"/actions/runs?{query}&per_page=100", budget=GitHubReadBudget()
         )
+        require(
+            not has_next
+            and isinstance(result, dict)
+            and isinstance(result.get("workflow_runs"), list)
+            and type(result.get("total_count")) is int
+            and len(result["workflow_runs"]) == result["total_count"] < 100,
+            f"Incomplete or invalid candidate run list for {query}",
+        )
+        for run in result["workflow_runs"]:
+            status = run.get("status") if isinstance(run, dict) else None
+            if status != "completed":
+                require(
+                    status in CANDIDATE_ACTIVE_STATUSES,
+                    f"Unknown candidate run status for {query}",
+                )
+                idle = False
+    return idle
 
 
 def release_job_results(gh, run_id, attempt, jobs, required, *, retained=True):
@@ -3264,11 +3281,11 @@ def check_cleanup_run(gh, record, oid, plan):
 def verify_candidate_publication(git, gh, record, oid, plan):
     receipt = tag_verification(git, oid)
     release = gh.repo("/releases/tags/" + parse.quote(record["Tag"], safe=""))
-    checked_release_id(release, plan)
+    release_id = checked_release_id(release, plan)
     require(not release["draft"], "Release is still a draft")
     if os.environ.get("RELEASE_PROMOTED") == "true":
         require(
-            gh.repo("/releases/latest")["id"] == release["id"],
+            gh.repo("/releases/latest")["id"] == release_id,
             "GitHub Latest promotion is incomplete",
         )
     files = receipt.get("files", {})
@@ -3289,6 +3306,20 @@ def verify_candidate_publication(git, gh, record, oid, plan):
             == [{**i, "digest": receipt["images"][i["name"]]} for i in plan["images"]],
             "Missing or conflicting completed image ownership receipt",
         )
+    return release_id
+
+
+def check_candidate_refs(git, ref, record, oid):
+    # Read the candidate and both identities of the annotated tag together.
+    commit = record["commit"]
+    tag = "refs/tags/" + record["Tag"]
+    peeled = tag + "^{}"
+    rows = git.text("ls-remote", "origin", ref, tag, peeled).splitlines()
+    require(
+        sorted(rows)
+        == sorted([f"{commit}\t{ref}", f"{oid}\t{tag}", f"{commit}\t{peeled}"]),
+        "Candidate or finalized tag changed before cleanup",
+    )
 
 
 def cleanup_candidate(git, gh):
@@ -3311,20 +3342,29 @@ def cleanup_candidate(git, gh):
         "Missing finalized numbering history",
     )
     plan = publication_at(git, commit)
-    verify_candidate_publication(git, gh, record, oid, plan)
+    release_id = verify_candidate_publication(git, gh, record, oid, plan)
     if not remote_ref(git, ref):
         return
-    check_candidate_users(gh, ref, commit)
-    check_cleanup_run(gh, record, oid, plan)
-    # Read the candidate and both identities of the annotated tag together.
-    tag = "refs/tags/" + record["Tag"]
-    peeled = tag + "^{}"
-    rows = git.text("ls-remote", "origin", ref, tag, peeled).splitlines()
-    require(
-        sorted(rows)
-        == sorted([f"{commit}\t{ref}", f"{oid}\t{tag}", f"{commit}\t{peeled}"]),
-        "Candidate or finalized tag changed before cleanup",
-    )
+    for retry in range(CANDIDATE_RETRIES + 1):
+        check_cleanup_run(gh, record, oid, plan)
+        idle = check_candidate_users(gh, ref, commit)
+        check_candidate_refs(git, ref, record, oid)
+        if idle:
+            break
+        require(
+            retry < CANDIDATE_RETRIES,
+            f"Release candidate still in use after {retry} retries, keeping {ref}",
+        )
+        print(
+            f"Release candidate in use, retrying in {CANDIDATE_RETRY_SECONDS}s "
+            f"({retry + 1}/{CANDIDATE_RETRIES})",
+            flush=True,
+        )
+        time.sleep(CANDIDATE_RETRY_SECONDS)
+        require(
+            verify_candidate_publication(git, gh, record, oid, plan) == release_id,
+            "Published release changed while waiting for candidate runs",
+        )
     git.command("push", f"--force-with-lease={ref}:{commit}", "origin", f":{ref}")
     require(not remote_ref(git, ref), "Release candidate still exists after cleanup")
 

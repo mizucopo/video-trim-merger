@@ -318,6 +318,34 @@ video {
 .transport .play {
   min-width: 39px;
 }
+.transport .speed {
+  position: relative;
+  justify-self: start;
+}
+.transport .speed select {
+  appearance: none;
+  padding: 2px 24px 2px var(--gui-gap);
+  border-radius: 5px;
+  background: var(--gui-background);
+  color: var(--gui-text);
+  font: var(--gui-control) / 1.25 var(--gui-font);
+}
+.transport .speed select:disabled {
+  opacity: 1;
+  border-color: var(--gui-line);
+  background: var(--gui-surface);
+  color: var(--gui-disabled);
+}
+.transport .speed svg {
+  position: absolute;
+  right: var(--gui-gap);
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.transport .speed select:disabled + svg {
+  color: var(--gui-disabled);
+}
 .timestamp {
   font-variant-numeric: tabular-nums;
   color: var(--gui-muted);
@@ -871,7 +899,7 @@ pre {
   .transport {
     grid-template-columns: auto auto minmax(24px, 1fr) auto;
   }
-  #speed {
+  .transport .speed {
     grid-column: 1 / span 2;
     justify-self: start;
   }

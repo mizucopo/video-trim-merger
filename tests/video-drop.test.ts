@@ -162,6 +162,49 @@ it("previews, trims and exports a batch dropped before choosing a folder", async
   expect(find("#apply-state").textContent).toBe("除外適用済み");
 });
 
+it("offers the shared preview speed options and keeps playback position, state and speed across clips", async () => {
+  const speed = find<HTMLSelectElement>("#speed");
+  const player = find<HTMLVideoElement>("#player");
+  expect(speed.disabled).toBe(true);
+  expect(speed.value).toBe("1");
+  expect([...speed.options].map(({ value }) => Number(value))).toEqual([
+    0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3, 4,
+  ]);
+  await emit(TauriEvent.DRAG_DROP, { paths, position });
+  await vi.waitFor(() => expect(player.hasAttribute("src")).toBe(true));
+  player.dispatchEvent(new Event("loadedmetadata"));
+  expect(speed.disabled).toBe(false);
+  player.currentTime = 3;
+  const pause = vi.spyOn(player, "pause");
+  pause.mockClear();
+  const play = vi.spyOn(player, "play").mockResolvedValue();
+  for (const rate of ["0.25", "1.75", "4"]) {
+    speed.value = rate;
+    speed.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(player.playbackRate).toBe(Number(rate));
+    expect(player.currentTime).toBe(3);
+    expect(pause).not.toHaveBeenCalled();
+    expect(play).not.toHaveBeenCalled();
+    expect(player.paused).toBe(true);
+  }
+  vi.spyOn(player, "paused", "get").mockReturnValue(false);
+  speed.value = "1.75";
+  speed.dispatchEvent(new Event("change", { bubbles: true }));
+  expect(player.currentTime).toBe(3);
+  expect(player.paused).toBe(false);
+  expect(pause).not.toHaveBeenCalled();
+  expect(play).not.toHaveBeenCalled();
+  const other = find<HTMLButtonElement>('button[data-clip="6"]');
+  other.click();
+  await vi.waitFor(() =>
+    expect(preview).toHaveBeenLastCalledWith(expect.objectContaining({ id: 6 })),
+  );
+  player.playbackRate = 1;
+  player.dispatchEvent(new Event("loadedmetadata"));
+  expect(speed.value).toBe("1.75");
+  expect(player.playbackRate).toBe(1.75);
+});
+
 it("enables volume after a single drop loads and keeps it across clip changes", async () => {
   const volume = find<HTMLInputElement>(".gui-volume-slider");
   const mute = find<HTMLButtonElement>(".gui-volume button");
