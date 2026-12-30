@@ -51,10 +51,13 @@ if (options.has("preview")) {
     return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
   }
 
+  let previewUrl: URL | undefined;
   file.addEventListener("change", () => {
-    if (video.src) URL.revokeObjectURL(video.src);
     const selected = file.files?.[0];
-    if (selected) video.src = URL.createObjectURL(selected);
+    const url = selected ? new URL(URL.createObjectURL(selected)) : undefined;
+    if (previewUrl) URL.revokeObjectURL(previewUrl.href);
+    previewUrl = url?.protocol === "blob:" ? url : undefined;
+    if (previewUrl) video.src = previewUrl.href;
     else video.removeAttribute("src");
     video.load();
     updateControls();
