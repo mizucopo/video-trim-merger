@@ -255,30 +255,7 @@ impl Clip {
     }
 
     pub(crate) fn video_extradata(&self, operation: Option<&Operation>) -> Result<Vec<u8>, String> {
-        let index = self.video_index().to_string();
-        run_with_operation(
-            input_options(ffmpeg()?.args([
-                "-v",
-                "error",
-                "-nostdin",
-                &format!("-dump_attachment:{index}"),
-                "pipe:1",
-            ]))
-            .arg("-i")
-            .arg(&self.path)
-            .args([
-                "-map",
-                &format!("0:{index}"),
-                "-frames:v",
-                "0",
-                "-c",
-                "copy",
-                "-f",
-                "null",
-                "-",
-            ]),
-            operation,
-        )
+        video_extradata(&self.path, self.video_index(), operation)
     }
 
     pub(crate) fn verify(&self) -> Result<(), String> {
@@ -290,6 +267,36 @@ impl Clip {
     pub(crate) fn protected_features(&self) -> Vec<&'static str> {
         self.probe.protected_features(self.video())
     }
+}
+
+pub(crate) fn video_extradata(
+    path: &Path,
+    index: usize,
+    operation: Option<&Operation>,
+) -> Result<Vec<u8>, String> {
+    run_with_operation(
+        input_options(ffmpeg()?.args([
+            "-v",
+            "error",
+            "-nostdin",
+            &format!("-dump_attachment:{index}"),
+            "pipe:1",
+        ]))
+        .arg("-i")
+        .arg(path)
+        .args([
+            "-map",
+            &format!("0:{index}"),
+            "-frames:v",
+            "0",
+            "-c",
+            "copy",
+            "-f",
+            "null",
+            "-",
+        ]),
+        operation,
+    )
 }
 
 impl Probe {

@@ -4,6 +4,75 @@ use crate::operation::CANCELLED;
 use crate::render::tests::fixture;
 use crate::{ExportAttempt, ExportMethod, Pending};
 
+impl Video {
+    pub(in crate::render) fn broken_hevc_encoder() -> Self {
+        Self::Gpu(Hardware {
+            options: &["-missing_nvenc_option", "1"],
+            ..HEVC_NVENC
+        })
+    }
+
+    pub(in crate::render) fn lossy_hevc_encoder() -> Self {
+        Self::Gpu(Hardware {
+            options: &[
+                "-preset",
+                "p5",
+                "-tune",
+                "hq",
+                "-rc",
+                "constqp",
+                "-qp",
+                "18",
+                "-bf",
+                "0",
+                "-flags:v",
+                "+cgop",
+                "-bsf:v",
+                "dump_extra",
+            ],
+            ..HEVC_NVENC
+        })
+    }
+}
+
+#[test]
+fn hevc_never_retries_storage_or_copy_errors_or_probes_when_disabled() {
+    let stream = serde_json::json!({"codec_name":"hevc"});
+    for mode in [GpuMode::Off, GpuMode::Unavailable, GpuMode::Checking] {
+        let target = Target {
+            partial: Some(&stream),
+            in_band: true,
+            hevc_cuts: true,
+            ..PROBE_TARGET
+        };
+        let video = Video::select(mode, Some(target), &Operation::default(), &mut |_| {
+            panic!("unexpected probe")
+        })
+        .unwrap();
+        assert!(matches!(video, Video::Hevc));
+    }
+    let gpu = Video::Gpu(HEVC_NVENC);
+    let error = |s: &str| RenderError::process("ffmpeg", s.as_bytes(), Some(&gpu));
+    for log in [
+        "Unknown encoder 'hevc_nvenc'",
+        "[hevc_nvenc @ 1] OpenEncodeSessionEx failed",
+    ] {
+        assert!(HEVC_NVENC.fallback_reason(&error(log)).is_some());
+    }
+    for log in [
+        "No space left on device\n[hevc_nvenc @ 1] Error",
+        "Permission denied\nUnrecognized option 'tune'",
+        "[aac @ 1] Error",
+    ] {
+        assert!(matches!(error(log), RenderError::Stop(_)));
+    }
+    assert!(
+        HEVC_NVENC
+            .fallback_reason(&RenderError::Incompatible("copy".into()))
+            .is_none()
+    );
+}
+
 #[test]
 fn settings_show_the_specific_driver_error_or_timeout() {
     let diagnostic = media::command_error(
@@ -596,6 +665,7 @@ fn pending_or_failed_probes_only_affect_video_conversion() {
             fps: (30000, 1001),
             partial: None,
             in_band: false,
+            hevc_cuts: false,
         };
         let video = Video::select(mode, Some(target), &operation, &mut |_| {}).unwrap();
         assert!(matches!(video, Video::Fallback(_)));

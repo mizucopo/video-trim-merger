@@ -302,6 +302,7 @@ impl Encode {
             fps: self.fps,
             partial: None,
             in_band: false,
+            hevc_cuts: false,
         }
     }
 

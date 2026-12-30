@@ -197,12 +197,19 @@ impl Partial {
         checked: &mut CheckedParts,
     ) -> Result<(), RenderError> {
         let edits = plan.adopted_edits().collect::<Vec<_>>();
+        // The HEVC candidate is restricted to a single source. Copy-only
+        // parts have no prepared lead but still carry this source's IDRs.
+        let source_headers = if video.hevc_gpu() {
+            Some(splice::source_headers(&edits[0].clip, operation)?)
+        } else {
+            None
+        };
         let mut prepared = self
             .parts
             .iter()
             .map(|part| match &part.splice {
                 Some(section) => {
-                    section.prepare(edits[part.source], folder, operation, &mut progress)
+                    section.prepare(edits[part.source], folder, video, operation, &mut progress)
                 }
                 None => Ok(None),
             })
@@ -247,12 +254,12 @@ impl Partial {
             } else {
                 &mut copying
             };
+            let cut = prepared[index].take();
             if retained.is_none() {
-                let cut = prepared[index].take();
                 self.stage(
                     edit,
                     index,
-                    (&path, cut.as_ref().map(tempfile::TempDir::path)),
+                    (&path, cut.as_ref().map(splice::Prepared::path)),
                     video,
                     operation,
                     PartProgress {
@@ -273,6 +280,10 @@ impl Partial {
                     edit,
                     part,
                     &path,
+                    source_headers.as_ref().map(|source| splice::Headers {
+                        source,
+                        cut: cut.as_ref().and_then(|lead| lead.headers.as_ref()),
+                    }),
                     operation,
                     timed_progress(&mut progress, label, &detail, 0., part.duration),
                 )
@@ -328,6 +339,7 @@ impl Partial {
         edit: &Edit,
         part: &Part,
         path: &Path,
+        headers: Option<splice::Headers<'_>>,
         operation: Option<&Operation>,
         on_time: impl FnMut(f64),
     ) -> Result<Checked, RenderError> {
@@ -361,12 +373,15 @@ impl Partial {
             if track == 0
                 && let Some(section) = part.splice.as_ref()
             {
-                section
-                    .verify(path, &source_packets[0], actual, operation)
-                    .map_err(RenderError::Incompatible)?;
+                section.verify(
+                    path,
+                    &source_packets[0],
+                    actual,
+                    headers.as_ref(),
+                    operation,
+                )?;
             } else if track == 0 && self.in_band {
-                splice::verify_encoded(path, &self.video, actual, operation)
-                    .map_err(RenderError::Incompatible)?;
+                splice::verify_encoded(path, &self.video, actual, operation)?;
             } else if let Track::Copy(range) = action {
                 let original = source_packets[track]
                     .get(range.clone())

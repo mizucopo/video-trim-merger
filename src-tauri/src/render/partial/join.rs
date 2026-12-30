@@ -153,8 +153,7 @@ pub(super) fn verify(
         return Err(invalid());
     }
     if in_band {
-        splice::verify_encoded(&path, target, &staged[0], operation)
-            .map_err(RenderError::Incompatible)?;
+        splice::verify_encoded(&path, target, &staged[0], operation)?;
     }
     // A decoder can skip pictures and still exit successfully. Count frames
     // both in continuous playback and on a direct seek to the new GOP.

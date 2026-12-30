@@ -40,6 +40,12 @@ GPU のある環境で、CPU への切り替えを許さずに実際のハード
 VIDEO_TRIM_TEST_REQUIRE_GPU=1 cargo test --manifest-path src-tauri/Cargo.toml --lib gpu_export_preserves_approved_timeline_and_audio -- --ignored --nocapture
 ```
 
+Windows で HEVC の NVENC を検証するには、GPU が空いているときに次のコマンドを実行します。合成素材をアプリの保存処理に通し、CPU と GPU の処理時間、残した全フレームの SHA256、コピー区間、音声、画素が異なる場合の CPU への切り替えを確認します。独立した切り口は試験でのみ最大 2 本を並列に処理し、順序、キャンセル、エラー時の停止を確認します。通常の保存では 1 本ずつ処理します。
+
+```sh
+VIDEO_TRIM_TEST_REQUIRE_HEVC_NVENC=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture --test-threads=1 hevc_nvenc_export independent_hevc_cuts
+```
+
 macOS ARM64 では CI 固定版の 8.1.3-Jellyfin と Homebrew 版 9.1 で追加テストを確認しています。別の組み合わせを試すには、テスト専用の `VIDEO_TRIM_TEST_FFMPEG_DIR` に `ffmpeg` と `ffprobe` が入ったディレクトリを指定します。
 
 ```sh
