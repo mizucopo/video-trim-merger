@@ -24,6 +24,35 @@ const NVENC: Hardware = Hardware {
         "-preset", "p5", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-pix_fmt", "yuv420p",
     ],
 };
+// MP4 uses global headers. Repeat the encoder's VPS/SPS/PPS at IDRs
+// so a hev1 decoder can switch back and forth across a cut.
+pub(super) const HEVC_NVENC: Hardware = Hardware {
+    name: "hevc_nvenc",
+    quality: "lossless",
+    device: &[],
+    options: &[
+        "-preset",
+        "p5",
+        "-tune",
+        "lossless",
+        "-profile:v",
+        "main",
+        "-rc",
+        "constqp",
+        "-qp",
+        "0",
+        "-bf",
+        "0",
+        "-forced-idr",
+        "1",
+        "-flags:v",
+        "+cgop",
+        "-pix_fmt",
+        "yuv420p",
+        "-bsf:v",
+        "dump_extra",
+    ],
+};
 const QSV: Hardware = Hardware {
     name: "h264_qsv",
     quality: "ICQ 18",
@@ -88,6 +117,7 @@ pub(crate) enum GpuMode {
 pub(crate) enum Video {
     Copy,
     Hevc,
+    HevcFallback(String),
     Cpu,
     Gpu(Hardware),
     Fallback(String),
@@ -99,6 +129,7 @@ pub(crate) struct Target<'a> {
     pub(super) fps: (u32, u32),
     pub(super) partial: Option<&'a Value>,
     pub(super) in_band: bool,
+    pub(super) hevc_cuts: bool,
 }
 
 // There is no selected clip at startup or in settings. Recheck the actual
@@ -109,6 +140,7 @@ const PROBE_TARGET: Target<'static> = Target {
     fps: (30, 1),
     partial: None,
     in_band: false,
+    hevc_cuts: false,
 };
 
 fn probe_failure(error: String) -> String {
@@ -123,6 +155,10 @@ fn probe_failure(error: String) -> String {
 }
 
 impl Video {
+    pub(crate) fn hevc_gpu(&self) -> bool {
+        matches!(self, Self::Gpu(hw) if hw.hevc())
+    }
+
     pub(crate) fn available_encoder() -> Result<&'static str, String> {
         media::tools::Tool::Ffmpeg.version(None)?;
         match Self::select(
@@ -166,7 +202,18 @@ impl Video {
             return Ok(Self::Copy);
         };
         if target.partial.is_some_and(|s| s["codec_name"] == "hevc") {
-            return Ok(Self::Hevc);
+            if !cfg!(windows) || !matches!(gpu_mode, GpuMode::Enabled) || !target.hevc_cuts {
+                return Ok(Self::Hevc);
+            }
+            operation.check_cancelled()?;
+            progress(Progress::step("GPU支援をテスト中", HEVC_NVENC.name));
+            let probe = HEVC_NVENC.probe(output_command()?, &target, Some(operation));
+            operation.check_cancelled()?;
+            return Ok(if probe.is_ok() {
+                Self::Gpu(HEVC_NVENC)
+            } else {
+                Self::HevcFallback("HEVC の GPU 支援を確認できませんでした。".into())
+            });
         }
         if target.in_band {
             return Ok(Self::Cpu);
@@ -213,7 +260,7 @@ impl Video {
     pub(super) fn encoder_name(&self) -> &'static str {
         match self {
             Self::Copy => "copy",
-            Self::Hevc => "libx265",
+            Self::Hevc | Self::HevcFallback(_) => "libx265",
             Self::Cpu | Self::Fallback(_) => "libx264",
             Self::Gpu(hw) => hw.name,
         }
@@ -222,6 +269,8 @@ impl Video {
     pub(crate) fn description(&self) -> String {
         match self {
             Self::Hevc => "必要な映像区間を CPU（libx265、CRF 18）で HEVC に変換しました。".into(),
+            Self::HevcFallback(reason) => format!("{reason} {}", Self::Hevc.description()),
+            Self::Gpu(hw) if hw.hevc() => "切り口だけを GPU（hevc_nvenc、lossless）で HEVC に変換し、復号した画素の一致を確認しました。".into(),
             Self::Copy => "映像は無劣化でコピーしました。".into(),
             Self::Cpu => "映像を CPU（libx264、CRF 18）で再エンコードしました。".into(),
             Self::Gpu(hw) => format!(
@@ -237,7 +286,9 @@ impl Video {
     pub(crate) fn approval(&self, original: &Approval) -> Approval {
         let mut approval = original.clone();
         let detail = match self {
-            Self::Copy | Self::Hevc => return approval,
+            Self::Copy => return approval,
+            Self::Hevc | Self::HevcFallback(_) => "映像の変換には CPU（libx265、CRF 18）を使います。".into(),
+            Self::Gpu(hw) if hw.hevc() => "切り口に GPU（hevc_nvenc、lossless）を試します。容量が増えることがあります。処理や画素の照合に失敗した場合は同じ範囲を CPU（libx265、CRF 18）で変換します。".into(),
             Self::Cpu => "映像の再エンコードには CPU（libx264、CRF 18）を使います。".into(),
             Self::Fallback(reason) => {
                 format!("{reason} 映像には CPU（libx264、CRF 18）を使います。")
@@ -276,13 +327,22 @@ impl Video {
         match self {
             Self::Gpu(hw) => {
                 command.args(["-c:v", hw.name]).args(hw.options);
+                if hw.hevc() {
+                    partial::configure_color(
+                        command,
+                        partial.expect("only HEVC cuts use NVENC lossless"),
+                    );
+                    return;
+                }
             }
             Self::Cpu | Self::Fallback(_) => {
                 command.args([
                     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
                 ]);
             }
-            Self::Copy | Self::Hevc => unreachable!("only H.264 plans use this encoder"),
+            Self::Copy | Self::Hevc | Self::HevcFallback(_) => {
+                unreachable!("software HEVC is configured by splice")
+            }
         }
         if let Some(target) = partial {
             partial::configure_target(command, target);
@@ -402,6 +462,9 @@ impl RenderError {
         // can emit follow-on errors after the muxer stops accepting packets.
         let log = String::from_utf8_lossy(stderr).to_ascii_lowercase();
         let reason = media::command_error(tool, stderr);
+        if video.is_some_and(Video::hevc_gpu) && storage_error(&log) {
+            return Self::Stop(reason);
+        }
         // Driver setup can fail before the input or output is opened.
         if let Some(Video::Gpu(hw)) = video
             && (!hw.device.is_empty() && log.contains("init_hw_device")
@@ -481,6 +544,10 @@ fn storage_error(log: &str) -> bool {
 }
 
 impl Hardware {
+    pub(crate) fn hevc(&self) -> bool {
+        self.name == HEVC_NVENC.name
+    }
+
     // An encoder listed by -encoders may have no usable hardware at runtime.
     fn probe(
         self,
@@ -508,6 +575,9 @@ impl Hardware {
 
     pub(crate) fn fallback_reason(&self, error: &RenderError) -> Option<String> {
         let reason = match error {
+            RenderError::Hardware(_) if self.hevc() => {
+                "HEVC の変換または再生設定の確認に失敗しました。"
+            }
             RenderError::Hardware(_) => "映像のエンコードに失敗しました。",
             RenderError::Invalid(_) => "出力の形式または同期を検証できませんでした。",
             RenderError::Stop(_)

@@ -4,6 +4,10 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
+mod nvenc;
+pub(super) use nvenc::{candidate as nvenc_candidate, source_headers};
+#[cfg(test)]
+mod parallel_tests;
 
 #[derive(Clone, Copy)]
 enum Codec {
@@ -31,6 +35,22 @@ pub(super) struct Section {
     frames: Range<usize>,
     copy_from: usize,
     step: f64,
+}
+
+pub(super) struct Prepared {
+    folder: tempfile::TempDir,
+    pub(super) headers: Option<[Vec<u8>; 3]>,
+}
+
+pub(super) struct Headers<'a> {
+    pub(super) source: &'a [Vec<u8>; 3],
+    pub(super) cut: Option<&'a [Vec<u8>; 3]>,
+}
+
+impl Prepared {
+    pub(super) fn path(&self) -> &Path {
+        self.folder.path()
+    }
 }
 
 const UNSAFE: &str = "映像の切断位置、フレーム間隔または独立した再生開始位置を確認できません。";
@@ -96,7 +116,7 @@ impl Section {
         (self.frames.start < self.copy_from).then(|| {
             let encoder = match self.codec {
                 Codec::H264 => "H.264（libx264、CRF 18）",
-                Codec::Hevc => "HEVC（libx265、CRF 18）",
+                Codec::Hevc => "HEVC",
             };
             format!(
                 "映像の {:.6} ～ {:.6} 秒だけを {encoder}に変換します。",
@@ -120,10 +140,11 @@ impl Section {
         edit: &Edit,
         path: &Path,
         range: Range<usize>,
-        copy: bool,
+        encoder: Option<&Video>,
         operation: Option<&Operation>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), RenderError> {
+        let copy = encoder.is_none();
         let clip = &edit.clip;
         let mut command = output_command()?;
         let start = self.time(range.start);
@@ -162,6 +183,8 @@ impl Section {
                 Codec::Hevc => "hevc_mp4toannexb",
             };
             command.args(["-c:v", "copy", "-bsf:v", filter]);
+        } else if let Some(video) = encoder.filter(|v| v.hevc_gpu()) {
+            video.configure(&mut command, Some(clip.video()));
         } else {
             configure_encoder(&mut command, clip.video());
         }
@@ -193,13 +216,13 @@ impl Section {
         let method = match (copy, self.codec) {
             (true, _) => "copy",
             (false, Codec::H264) => "libx264",
-            (false, Codec::Hevc) => "libx265",
+            (false, Codec::Hevc) => encoder.unwrap().encoder_name(),
         };
         let timer = Timer::new("splice", method);
         run_with_progress(
             &mut command,
             operation,
-            None,
+            encoder.filter(|v| v.hevc_gpu()),
             timed_progress(progress, label, &clip.name, 0., self.time(range.len())),
         )?;
         timer.finish();
@@ -216,9 +239,10 @@ impl Section {
         &self,
         edit: &Edit,
         parent: &Path,
+        video: &Video,
         operation: Option<&Operation>,
         progress: &mut dyn FnMut(Progress),
-    ) -> Result<Option<tempfile::TempDir>, RenderError> {
+    ) -> Result<Option<Prepared>, RenderError> {
         check_cancelled(operation)?;
         let lead = self.frames.start..self.copy_from;
         if lead.is_empty() {
@@ -226,7 +250,7 @@ impl Section {
         }
         let prepared = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
         let cut = prepared.path().join("cut.mp4");
-        self.write_piece(edit, &cut, lead.clone(), false, operation, progress)?;
+        self.write_piece(edit, &cut, lead.clone(), Some(video), operation, progress)?;
         let packets = packet_tracks_with_progress(
             &cut,
             &[Some(0)],
@@ -247,17 +271,22 @@ impl Section {
                     || (p.length - self.step).abs() > TICK
             })
         {
-            return Err(RenderError::Incompatible(UNSAFE.into()));
+            return Err(cut_error(video, RenderError::Incompatible(UNSAFE.into())));
         }
         verify_encoded(&cut, edit.clip.video(), &packets[0], operation)
-            .map_err(RenderError::Incompatible)?;
+            .map_err(|reason| cut_error(video, reason))?;
+        let headers = if video.hevc_gpu() {
+            Some(nvenc::cut_headers(&edit.clip, &cut, operation)?)
+        } else {
+            None
+        };
         if self.copies() {
             let copy = prepared.path().join("copy.mp4");
             self.write_piece(
                 edit,
                 &copy,
                 self.copy_from..self.preview_end(),
-                true,
+                None,
                 operation,
                 progress,
             )?;
@@ -273,7 +302,10 @@ impl Section {
                 &edit.clip.name,
             )?;
         }
-        Ok(Some(prepared))
+        Ok(Some(Prepared {
+            folder: prepared,
+            headers,
+        }))
     }
 
     pub(super) fn stage(
@@ -295,7 +327,7 @@ impl Section {
             }
             let path = folder.join(name);
             if copy && (prepared.is_none() || self.preview_end() < self.frames.end) {
-                self.write_piece(edit, &path, range.clone(), true, operation, progress)?;
+                self.write_piece(edit, &path, range.clone(), None, operation, progress)?;
             } else {
                 let prepared = prepared.ok_or("変換済みの切り口を確認できません。")?;
                 fs::rename(prepared.join(name), path).map_err(|e| e.to_string())?;
@@ -315,10 +347,11 @@ impl Section {
         path: &Path,
         source: &[Packet],
         staged: &[Packet],
+        headers: Option<&Headers<'_>>,
         operation: Option<&Operation>,
-    ) -> Result<(), String> {
+    ) -> Result<(), RenderError> {
         if staged.len() != self.frames.len() {
-            return Err(UNSAFE.into());
+            return Err(RenderError::Incompatible(UNSAFE.into()));
         }
         let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
         for (i, packet) in self.frames.clone().zip(staged) {
@@ -330,18 +363,38 @@ impl Section {
                 || (copied && packet.key != original.key)
                 || (i == self.frames.start && !packet.key)
             {
-                return Err(UNSAFE.into());
+                return Err(RenderError::Incompatible(UNSAFE.into()));
             }
             if packet.key {
                 check_cancelled(operation)?;
-                check_headers(self.codec, &mut input, packet, copied.then_some(original))?;
+                let expected = match headers {
+                    None => None,
+                    Some(sets) if copied => Some(sets.source),
+                    Some(sets) => Some(sets.cut.ok_or("HEVC の切り口の再生設定がありません。")?),
+                };
+                check_headers(
+                    self.codec,
+                    &mut input,
+                    packet,
+                    copied.then_some(original),
+                    expected,
+                )?;
             } else if copied
                 && (packet.hash != original.hash || !packet.hash.starts_with("SHA256:"))
             {
-                return Err("コピーした映像が元のパケットと一致しません。".into());
+                return Err(RenderError::Incompatible(
+                    "コピーした映像が元のパケットと一致しません。".into(),
+                ));
             }
         }
         Ok(())
+    }
+}
+
+fn cut_error(video: &Video, error: RenderError) -> RenderError {
+    match error {
+        RenderError::Incompatible(reason) if video.hevc_gpu() => RenderError::Invalid(reason),
+        other => other,
     }
 }
 
@@ -382,15 +435,15 @@ pub(super) fn verify_encoded(
     target: &Value,
     staged: &[Packet],
     operation: Option<&Operation>,
-) -> Result<(), String> {
-    let codec = Codec::for_target(target)?;
+) -> Result<(), RenderError> {
+    let codec = Codec::for_target(target).map_err(RenderError::Incompatible)?;
     if !staged.first().is_some_and(|p| p.key) {
-        return Err(UNSAFE.into());
+        return Err(RenderError::Incompatible(UNSAFE.into()));
     }
     let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
     for packet in staged.iter().filter(|p| p.key) {
         check_cancelled(operation)?;
-        check_headers(codec, &mut input, packet, None)?;
+        check_headers(codec, &mut input, packet, None, None)?;
     }
     Ok(())
 }
@@ -402,38 +455,48 @@ fn check_headers(
     input: &mut fs::File,
     packet: &Packet,
     original: Option<&Packet>,
-) -> Result<(), String> {
-    let (pos, size) = packet.location.ok_or(UNSAFE)?;
+    expected: Option<&[Vec<u8>; 3]>,
+) -> Result<(), RenderError> {
+    let (pos, size) = packet
+        .location
+        .ok_or_else(|| RenderError::Incompatible(UNSAFE.into()))?;
     if size > 64 * 1024 * 1024 {
-        return Err(UNSAFE.into());
+        return Err(RenderError::Incompatible(UNSAFE.into()));
     }
     let mut bytes = vec![0; size];
     input
         .seek(SeekFrom::Start(pos))
         .and_then(|_| input.read_exact(&mut bytes))
         .map_err(|e| e.to_string())?;
-    verify_key(codec, &bytes, original)
+    verify_key(codec, &bytes, original, expected)
 }
 
-fn verify_key(codec: Codec, bytes: &[u8], original: Option<&Packet>) -> Result<(), String> {
+fn verify_key(
+    codec: Codec,
+    bytes: &[u8],
+    original: Option<&Packet>,
+    expected: Option<&[Vec<u8>; 3]>,
+) -> Result<(), RenderError> {
+    let invalid = || RenderError::Incompatible(UNSAFE.into());
     let size = bytes.len();
     let mut remaining = bytes;
     // VPS (HEVC only), SPS, PPS.
     let mut headers = [matches!(codec, Codec::H264), false, false];
+    let mut config_mismatch = false;
     let mut first_header = None;
     loop {
-        let (len, body) = remaining.split_first_chunk::<4>().ok_or(UNSAFE)?;
+        let (len, body) = remaining.split_first_chunk::<4>().ok_or_else(invalid)?;
         let (nal, rest) = body
             .split_at_checked(u32::from_be_bytes(*len) as usize)
-            .ok_or(UNSAFE)?;
-        let first = *nal.first().ok_or(UNSAFE)?;
+            .ok_or_else(invalid)?;
+        let first = *nal.first().ok_or_else(invalid)?;
         if first & 0x80 != 0 {
-            return Err(UNSAFE.into());
+            return Err(invalid());
         }
         let kind = match codec {
             Codec::H264 if nal.len() >= 2 => first & 31,
             Codec::Hevc if nal.len() >= 3 => (first >> 1) & 63,
-            _ => return Err(UNSAFE.into()),
+            _ => return Err(invalid()),
         };
         let header = match (codec, kind) {
             (Codec::H264, 7 | 8) => Some(kind - 6),
@@ -441,25 +504,29 @@ fn verify_key(codec: Codec, bytes: &[u8], original: Option<&Packet>) -> Result<(
             (Codec::H264, 6 | 9) | (Codec::Hevc, 35 | 39) => None, // SEI or AUD
             (Codec::H264, 5) if first & 0x60 != 0 => break,
             (Codec::Hevc, 19 | 20) => break,
-            _ => return Err(UNSAFE.into()),
+            _ => return Err(invalid()),
         };
         if let Some(index) = header {
+            let index = usize::from(index);
+            if let Some(sets) = expected {
+                config_mismatch |= headers[index] || nal != sets[index];
+            }
             first_header.get_or_insert(size - remaining.len());
-            headers[usize::from(index)] = true;
+            headers[index] = true;
         }
         remaining = rest;
     }
     if !headers.iter().all(|&x| x) {
-        return Err(UNSAFE.into());
+        return Err(invalid());
     }
     if let Some(source) = original {
         // An H.264 packet can start with an original SEI or AUD before
         // the inserted SPS/PPS. Preserve this prefix in the hash as well.
-        let (_, original_size) = source.location.ok_or(UNSAFE)?;
-        let begin = first_header.ok_or(UNSAFE)?;
-        let added = size.checked_sub(original_size).ok_or(UNSAFE)?;
+        let (_, original_size) = source.location.ok_or_else(invalid)?;
+        let begin = first_header.ok_or_else(invalid)?;
+        let added = size.checked_sub(original_size).ok_or_else(invalid)?;
         if added > size - remaining.len() - begin {
-            return Err(UNSAFE.into());
+            return Err(invalid());
         }
         use std::fmt::Write;
         let mut hash = String::from("SHA256:");
@@ -470,8 +537,17 @@ fn verify_key(codec: Codec, bytes: &[u8], original: Option<&Packet>) -> Result<(
             write!(hash, "{byte:02x}").unwrap();
         }
         if hash != source.hash {
-            return Err("キーフレームを元の映像と照合できません。".into());
+            return Err(RenderError::Incompatible(
+                "キーフレームを元の映像と照合できません。".into(),
+            ));
         }
+    }
+    // Never let an NVENC-only check mask a broken copy. A mismatch
+    // limited to the inserted sets can still use the original CPU plan.
+    if config_mismatch {
+        return Err(RenderError::Hardware(
+            "HEVC のキーフレームと再生設定が一致しません。".into(),
+        ));
     }
     Ok(())
 }
@@ -535,8 +611,15 @@ mod tests {
                 let section = sections(edit, &packets[0]).unwrap().pop().unwrap();
                 assert_eq!(section.copy_from, 30);
                 let mut events = Vec::new();
+                let video = if codec == "libx265" {
+                    Video::Hevc
+                } else {
+                    Video::Cpu
+                };
                 let prepared = section
-                    .prepare(edit, input.path(), None, &mut |event| events.push(event))
+                    .prepare(edit, input.path(), &video, None, &mut |event| {
+                        events.push(event)
+                    })
                     .unwrap()
                     .unwrap();
                 assert!(events.iter().any(|event| matches!(event,
@@ -587,34 +670,90 @@ mod tests {
     #[test]
     fn requires_in_band_parameter_sets_and_an_idr() {
         let valid = avc(&[0x67, 0x68, 0x65]);
-        verify_key(Codec::H264, &valid, None).unwrap();
+        verify_key(Codec::H264, &valid, None, None).unwrap();
         for bytes in [
             avc(&[0x67, 0x65]),
             avc(&[0x68, 0x65]),
             avc(&[0x67, 0x68, 0x41]),
             valid[..valid.len() - 1].to_vec(),
         ] {
-            assert!(verify_key(Codec::H264, &bytes, None).is_err());
+            assert!(verify_key(Codec::H264, &bytes, None, None).is_err());
         }
         let hevc = [32, 33, 34, 20]
             .into_iter()
             .flat_map(|kind| [0, 0, 0, 3, kind << 1, 1, 0x80])
             .collect::<Vec<u8>>();
-        verify_key(Codec::Hevc, &hevc, None).unwrap();
-        assert!(verify_key(Codec::Hevc, &hevc[7..], None).is_err());
+        let sets = [32, 33, 34].map(|kind| vec![kind << 1, 1, 0x80]);
+        verify_key(Codec::Hevc, &hevc, None, Some(&sets)).unwrap();
+        assert!(verify_key(Codec::Hevc, &hevc[7..], None, None).is_err());
+        for index in [6, 13, 20] {
+            let mut changed = hevc.clone();
+            changed[index] ^= 1;
+            assert!(matches!(
+                verify_key(Codec::Hevc, &changed, None, Some(&sets)),
+                Err(RenderError::Hardware(_))
+            ));
+        }
+        let mut cra = hevc;
+        cra[25] = 21 << 1;
+        assert!(verify_key(Codec::Hevc, &cra, None, Some(&sets)).is_err());
+    }
+
+    #[test]
+    fn copy_only_part_checks_injected_sets_without_masking_payload_damage() {
+        let sets = [32, 33, 34].map(|kind| vec![kind << 1, 1, 0x80]);
+        let mut bytes = [32, 33, 34, 19]
+            .into_iter()
+            .flat_map(|kind| [0, 0, 0, 3, kind << 1, 1, 0x80])
+            .collect::<Vec<u8>>();
+        let source = Packet {
+            location: Some((0, 7)),
+            hash: hvc1::hash(&bytes[21..]),
+            key: true,
+            discard: false,
+            pts: 0.,
+            length: 0.04,
+            skip_samples: 0,
+        };
+        let staged = Packet {
+            location: Some((0, bytes.len())),
+            ..source.clone()
+        };
+        let section = Section {
+            codec: Codec::Hevc,
+            frames: 0..1,
+            copy_from: 0,
+            step: 0.04,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("part.mp4");
+        let headers = Headers {
+            source: &sets,
+            cut: None,
+        };
+        let check = |data: &[u8]| {
+            fs::write(&path, data).unwrap();
+            section.verify(
+                &path,
+                std::slice::from_ref(&source),
+                std::slice::from_ref(&staged),
+                Some(&headers),
+                None,
+            )
+        };
+        check(&bytes).unwrap();
+        bytes[6] ^= 1;
+        assert!(matches!(check(&bytes), Err(RenderError::Hardware(_))));
+        bytes[27] ^= 1;
+        assert!(matches!(check(&bytes), Err(RenderError::Incompatible(_))));
     }
 
     #[test]
     fn copied_h264_hash_includes_the_sei_before_the_injected_headers() {
-        use std::fmt::Write;
         let source = avc(&[0x06, 0x65]);
-        let mut hash = String::from("SHA256:");
-        for byte in Sha256::digest(&source) {
-            write!(hash, "{byte:02x}").unwrap();
-        }
         let packet = Packet {
             location: Some((0, source.len())),
-            hash,
+            hash: hvc1::hash(&source),
             key: true,
             discard: false,
             pts: 0.0,
@@ -622,11 +761,11 @@ mod tests {
             skip_samples: 0,
         };
         let staged = avc(&[0x06, 0x67, 0x68, 0x65]);
-        verify_key(Codec::H264, &staged, Some(&packet)).unwrap();
+        verify_key(Codec::H264, &staged, Some(&packet), None).unwrap();
         for index in [5, staged.len() - 1] {
             let mut changed = staged.clone();
             changed[index] ^= 1;
-            assert!(verify_key(Codec::H264, &changed, Some(&packet)).is_err());
+            assert!(verify_key(Codec::H264, &changed, Some(&packet), None).is_err());
         }
     }
 }

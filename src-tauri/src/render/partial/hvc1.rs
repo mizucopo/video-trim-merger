@@ -4,7 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     let mut value = String::from("SHA256:");
     for byte in Sha256::digest(bytes) {
         write!(value, "{byte:02x}").unwrap();
@@ -13,7 +13,43 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 pub(super) fn muxed_hash(mut config: Vec<u8>, source_hash: &str) -> Option<String> {
-    if config.len() < 23 || config[0] != 1 || hash(&config) != source_hash {
+    visit(&mut config, source_hash, |_, _| Some(()))?;
+    Some(hash(&config))
+}
+
+// hev1 can change parameter sets at an IDR. For NVENC accept just one
+// unambiguous set of each kind and match the in-band NALs byte for byte.
+pub(super) fn parameter_sets(mut config: Vec<u8>, source_hash: &str) -> Option<[Vec<u8>; 3]> {
+    // Main, 4:2:0, 8-bit luma and chroma, four-byte NAL lengths.
+    if config.len() < 23
+        || config[1] & 31 != 1
+        || config[16] & 3 != 1
+        || config[17] & 7 != 0
+        || config[18] & 7 != 0
+        || config[21] & 3 != 3
+    {
+        return None;
+    }
+    let mut sets = [const { Vec::new() }; 3];
+    visit(&mut config, source_hash, |kind, nal| {
+        if (32..=34).contains(&kind) {
+            let set = &mut sets[usize::from(kind - 32)];
+            if !set.is_empty() || nal.len() < 3 || nal[1] != 1 {
+                return None;
+            }
+            set.extend_from_slice(nal);
+        }
+        Some(())
+    })?;
+    Some(sets)
+}
+
+fn visit(
+    config: &mut [u8],
+    source_hash: &str,
+    mut on_nal: impl FnMut(u8, &[u8]) -> Option<()>,
+) -> Option<()> {
+    if config.len() < 23 || config[0] != 1 || hash(config) != source_hash {
         return None;
     }
     config[13] |= 0xf0;
@@ -42,16 +78,38 @@ pub(super) fn muxed_hash(mut config: Vec<u8>, source_hash: &str) -> Option<Strin
             if nal.len() < 2 || nal[0] >> 1 != kind {
                 return None;
             }
+            on_nal(kind, nal)?;
             rest = remaining;
         }
         arrays = rest;
     }
-    (arrays.is_empty() && present.iter().all(|&found| found)).then(|| hash(&config))
+    (arrays.is_empty() && present.iter().all(|&found| found)).then_some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requires_unambiguous_main_8_bit_sets_and_the_original_hash() {
+        let mut config = vec![0; 23];
+        for (i, v) in [(0, 1), (1, 1), (16, 1), (21, 3), (22, 3)] {
+            config[i] = v;
+        }
+        for kind in [32, 33, 34] {
+            config.extend([kind, 0, 1, 0, 3, kind << 1, 1, 42]);
+        }
+        assert!(parameter_sets(config.clone(), &hash(&config)).is_some());
+        assert!(parameter_sets(config.clone(), "wrong").is_none());
+        for (i, v) in [(1, 2), (16, 3), (17, 2), (18, 2), (21, 1), (22, 2), (25, 0)] {
+            let mut invalid = config.clone();
+            invalid[i] = v;
+            assert!(parameter_sets(invalid.clone(), &hash(&invalid)).is_none());
+        }
+        config[22] += 1;
+        config.extend_from_within(23..31);
+        assert!(parameter_sets(config.clone(), &hash(&config)).is_none());
+    }
 
     #[test]
     fn only_normalizes_reserved_bits_and_parameter_array_flags() {

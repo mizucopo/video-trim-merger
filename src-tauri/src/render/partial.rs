@@ -26,6 +26,7 @@ pub(crate) struct Partial {
     parts: Vec<Part>,
     inputs: Vec<Input>,
     in_band: bool,
+    hevc_cuts: bool,
 }
 
 struct AudioTarget {
@@ -356,6 +357,12 @@ impl Partial {
         } else {
             None
         };
+        let hevc_cuts = in_band
+            && sources.len() == 1
+            && steps[0].is_some()
+            && first.edit.video_damage.is_empty()
+            && first.input.suffix.is_none()
+            && splice::nvenc_candidate(video, &parts);
         Ok(Self {
             approval: (!changes.is_empty()).then_some(Approval {
                 kind: if copy_only { "exclude" } else { "partial" },
@@ -370,6 +377,7 @@ impl Partial {
             audio,
             parts,
             in_band,
+            hevc_cuts,
             inputs: sources.into_iter().map(|s| s.input).collect(),
         })
     }
@@ -749,6 +757,7 @@ impl Partial {
                 fps: target_fps(&self.video).unwrap(),
                 partial: Some(&self.video),
                 in_band: self.in_band,
+                hevc_cuts: self.hevc_cuts,
             })
     }
 
@@ -983,6 +992,20 @@ impl Partial {
             &mut progress,
         )?;
         self.check_streams(&output, false)?;
+        if video.hevc_gpu() {
+            let mut start = 0.;
+            for part in &self.parts {
+                let section = part.splice.as_ref().ok_or("HEVC の切り口がありません。")?;
+                section.verify_pixels(
+                    &edits[part.source].clip,
+                    &path,
+                    start,
+                    operation,
+                    &mut progress,
+                )?;
+                start += part.duration;
+            }
+        }
         for (track, stream) in staged_audio_format.iter().enumerate() {
             if !self.continuous(track)
                 && !equal_stream(stream, &output.streams[track + 1], AUDIO_FIELDS)
@@ -1305,7 +1328,7 @@ pub(super) fn configure_target(command: &mut Command, target: &Value) {
     configure_color(command, target);
 }
 
-fn configure_color(command: &mut Command, target: &Value) {
+pub(super) fn configure_color(command: &mut Command, target: &Value) {
     for (key, arg) in [
         ("color_range", "-color_range"),
         ("color_space", "-colorspace"),

@@ -1,6 +1,209 @@
 use super::*;
 use crate::ExportMethod;
 
+#[test]
+#[ignore = "requires local FFmpeg with HEVC and AAC encoders"]
+fn hevc_driver_failure_retries_only_the_original_cuts() {
+    let input = tempfile::tempdir().unwrap();
+    fixture(&input.path().join("source.mp4"), &[]);
+    let mut plan = cut(input.path(), &[(1.2, 1.7)]);
+    let op = Operation::default();
+    let render = ExportMethod::after_copy(&mut plan, "cut".into(), &op, &mut |_| {}).unwrap();
+    assert!(matches!(
+        render
+            .select_video(GpuMode::Enabled, &op, &mut |_| {})
+            .unwrap(),
+        Video::Hevc
+    ));
+    let pending = crate::Pending {
+        plan,
+        destination: crate::Destination::confirmed(&input.path().join("result.mp4"), None).unwrap(),
+        render,
+        gpu_mode: GpuMode::Enabled,
+        video: Video::broken_hevc_encoder(),
+    };
+    let mut state = crate::AppState {
+        pending: Some((pending, Default::default(), Default::default())),
+        ..Default::default()
+    };
+    let mut retries = 0;
+    let result = state
+        .export_video(&op, false, true, |p| {
+            if matches!(
+                p,
+                Progress::Step {
+                    label: "CPUへの切り替えを準備中",
+                    ..
+                }
+            ) {
+                retries += 1;
+            }
+        })
+        .unwrap();
+    let crate::ExportResult::Saved {
+        path,
+        record,
+        video_processing,
+        ..
+    } = result
+    else {
+        panic!("the CPU retry must keep the HEVC plan");
+    };
+    assert_eq!(retries, 1);
+    assert!(video_processing.contains("libx265") && !video_processing.contains("libx264"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&record).unwrap()["mode"],
+        "partialReencode"
+    );
+    assert_eq!(
+        media::probe(&path).unwrap().streams[0]["codec_name"],
+        "hevc"
+    );
+    verify_audio(&path, 0.5, 199 * 960);
+}
+
+#[test]
+#[ignore = "set VIDEO_TRIM_TEST_REQUIRE_HEVC_NVENC=1 on a Windows NVENC host"]
+fn hevc_nvenc_export_matches_source_pixels_and_cpu_audio() {
+    if std::env::var("VIDEO_TRIM_TEST_REQUIRE_HEVC_NVENC").as_deref() != Ok("1") {
+        return;
+    }
+    let input = tempfile::tempdir().unwrap();
+    let source = input.path().join("source.mp4");
+    media::run(output_command().unwrap().args([
+        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=25:duration=4.48",
+        "-itsoffset", "0.021333", "-f", "lavfi", "-i", "sine=frequency=530:sample_rate=48000:duration=4.48",
+        "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+        "pools=3:frame-threads=2:log-level=error:open-gop=0:bframes=0:scenecut=0:keyint=80:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        "-c:a", "aac", "-ac", "2", "-tag:v", "hvc1", "-use_editlist", "0",
+    ]).arg(&source)).unwrap();
+    let original = fs::read(&source).unwrap();
+    let packets = packet_tracks(&source, &[Some(0)], true, None).unwrap();
+    assert!(packets[0][80].key);
+    let save = |mode: GpuMode, name: &str, inject_loss: bool| {
+        let output = tempfile::tempdir().unwrap();
+        let mut plan = cut(input.path(), &[(0.32, 0.64)]);
+        let op = Operation::default();
+        let timer = std::time::Instant::now();
+        let render = ExportMethod::prepare(&mut plan, &op, &mut |_| {}).unwrap();
+        let video = render.select_video(mode, &op, &mut |_| {}).unwrap();
+        assert!(matches!(video, Video::Copy));
+        let pending = crate::Pending {
+            plan,
+            destination: crate::Destination::confirmed(&output.path().join("result.mp4"), None)
+                .unwrap(),
+            render,
+            gpu_mode: mode,
+            video,
+        };
+        let log = timing::Log::new(Some(output.path()));
+        let mut state = crate::AppState {
+            pending: Some((pending, Default::default(), log)),
+            ..Default::default()
+        };
+        let crate::ExportResult::Retry { retry, .. } =
+            state.export_video(&op, false, false, |_| {}).unwrap()
+        else {
+            panic!("expected a partial approval")
+        };
+        assert!(retry.is_partial_reencode(), "{}", retry.reason);
+        let selected = &mut state.pending.as_mut().unwrap().0.video;
+        assert_eq!(selected.encoder_name(), name, "{selected:?}");
+        assert!(retry.changes.iter().any(|line| line.contains(name)));
+        if inject_loss {
+            *selected = Video::lossy_hevc_encoder();
+        }
+        let mut compared = false;
+        let result = state
+            .export_video(&Operation::default(), false, true, |p| {
+                compared |= matches!(
+                    p,
+                    Progress::Step {
+                        label: "切り口の画素を照合中",
+                        ..
+                    }
+                );
+            })
+            .unwrap();
+        eprintln!(
+            "{name} (loss injected: {inject_loss}) prepare + export: {:?}",
+            timer.elapsed()
+        );
+        let trace = fs::read_to_string(output.path().join("export-timing.log")).unwrap();
+        for line in trace.lines().filter(|s| s.starts_with("stage=splice ")) {
+            eprintln!("{line}");
+        }
+        let crate::ExportResult::Saved {
+            path,
+            record,
+            video_processing,
+            ..
+        } = result
+        else {
+            panic!("save failed")
+        };
+        assert_eq!(compared, name == "hevc_nvenc");
+        let saved = if inject_loss { "libx265" } else { name };
+        assert!(video_processing.contains(saved), "{video_processing}");
+        assert!(trace.contains(&format!("stage=splice method={name}")));
+        assert!(trace.contains(&format!("stage=splice method={saved}")));
+        assert_eq!(
+            trace.matches("stage=render_attempt").count(),
+            if inject_loss { 3 } else { 2 }
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&record).unwrap()["mode"],
+            "partialReencode"
+        );
+        let probe = media::probe(&path).unwrap();
+        assert!(splice::matches(
+            &media::probe(&source).unwrap().streams[0],
+            &probe.streams[0]
+        ));
+        let actual = packet_tracks(&path, &[Some(0), Some(1)], true, None).unwrap();
+        assert_eq!(actual[0].len(), 104);
+        for (i, frame) in actual[0].iter().enumerate() {
+            assert!((frame.pts - i as f64 / 25.).abs() < TICK);
+            if !(8..72).contains(&i) && !frame.key {
+                assert_eq!(frame.hash, packets[0][if i < 8 { i } else { i + 8 }].hash);
+            }
+        }
+        if saved == "hevc_nvenc" {
+            let digest = |path: &Path, filter: &str| {
+                media::run(output_command().unwrap().arg("-i").arg(path).args([
+                    "-map",
+                    "0:v:0",
+                    "-vf",
+                    filter,
+                    "-fps_mode",
+                    "passthrough",
+                    "-f",
+                    "hash",
+                    "-hash",
+                    "sha256",
+                    "-",
+                ]))
+                .unwrap()
+            };
+            let hash = digest(&path, "null");
+            eprintln!("kept pixels: {}", String::from_utf8_lossy(&hash));
+            assert_eq!(hash, digest(&source, "select='not(between(n,8,15))'"));
+        }
+        assert_eq!(fs::read(&source).unwrap(), original);
+        (verify_audio(&path, 0.32, 104 * 1920), actual)
+    };
+    let (cpu, a) = save(GpuMode::Off, "libx265", false);
+    let (gpu, b) = save(GpuMode::Enabled, "hevc_nvenc", false);
+    assert!(cpu == gpu);
+    verify_packets(&a[1], &b[1], 0.).unwrap();
+    verify_packets(&a[0][..8], &b[0][..8], 0.).unwrap();
+    verify_packets(&a[0][72..], &b[0][72..], 0.).unwrap();
+    let (retry, c) = save(GpuMode::Enabled, "hevc_nvenc", true);
+    assert!(cpu == retry);
+    verify_packets(&a[0][..8], &c[0][..8], 0.).unwrap();
+    verify_packets(&a[0][72..], &c[0][72..], 0.).unwrap();
+}
+
 fn fixture(path: &Path, broken: &[usize]) {
     media::run(
         output_command()

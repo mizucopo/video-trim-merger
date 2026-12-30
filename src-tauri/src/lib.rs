@@ -278,6 +278,17 @@ impl Pending {
                 verify_sources(&self.plan, &mut report)?;
                 report(Progress::step("保存先を確認中", ""));
                 self.destination.check()?;
+                if hw.hevc() {
+                    // Rebuild the same cuts from source. Never mix candidate
+                    // packets into the CPU retry or disable H.264 acceleration.
+                    checked = render::CheckedParts::default();
+                    if let Some(gpu) = gpu {
+                        close_staging(gpu)?;
+                    }
+                    report(Progress::step("CPUへの切り替えを準備中", &reason));
+                    self.video = Video::HevcFallback(reason);
+                    continue;
+                }
                 if let Some(gpu) = gpu {
                     report(Progress::step("CPUへの切り替えを準備中", &reason));
                     let reused = checked.retain_for_retry(gpu.path(), &folder)?;
@@ -313,7 +324,8 @@ impl Pending {
             if let Some(gpu) = gpu {
                 close_staging(gpu)?;
             }
-            if matches!(error, RenderError::Stop(_))
+            if self.video.hevc_gpu()
+                || matches!(error, RenderError::Stop(_))
                 || matches!(self.render, ExportMethod::Encode(_))
             {
                 return Err(error.message());
