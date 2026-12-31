@@ -17,9 +17,65 @@
         gap: var(--gui-space);
       }
 
-      .file .gui-volume {
+      .preview video {
+        width: 100%;
+        max-height: 35vh;
+        background: var(--gui-text);
+      }
+
+      .preview input {
+        min-width: 0;
+        max-width: 100%;
+      }
+
+      .transport {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--gui-gap);
+        font-variant-numeric: tabular-nums;
+      }
+
+      #seek {
+        flex: 1 1 96px;
+        accent-color: var(--gui-primary);
+      }
+
+      .transport .gui-volume {
         width: min(100%, 192px);
-        margin-inline-start: auto;
+      }
+
+      .speed {
+        position: relative;
+      }
+
+      .speed select {
+        appearance: none;
+        padding: 2px 24px 2px var(--gui-gap);
+        border: 1px solid var(--gui-control-line);
+        border-radius: 5px;
+        background: var(--gui-background);
+        color: var(--gui-text);
+        font: var(--gui-control) / 1.25 var(--gui-font);
+      }
+
+      .speed select:disabled {
+        opacity: 1;
+        border-color: var(--gui-line);
+        background: var(--gui-surface);
+        color: var(--gui-disabled);
+      }
+
+      .speed svg {
+        position: absolute;
+        right: var(--gui-gap);
+        top: 50%;
+        transform: translateY(-50%);
+        pointer-events: none;
+      }
+
+      .speed select:disabled + svg {
+        color: var(--gui-disabled);
       }
 
       .wave {
@@ -91,6 +147,30 @@
         </div>
       </section>
     </main>
+
+    <template id="preview">
+      <section class="gui-section preview">
+        <h2 class="gui-heading">動画プレビュー</h2>
+        <input type="file" accept="video/*" aria-label="動画を選択" />
+        <video playsinline></video>
+        <div class="transport">
+          <button type="button" class="gui-button" id="play" disabled>再生</button>
+          <input type="range" id="seek" aria-label="再生位置" step="any" value="0" disabled />
+          <span id="time">0:00 / 0:00</span>
+          <div class="speed">
+            <select aria-label="再生速度" disabled></select>
+            <svg width="10" height="14" viewBox="0 0 10 14" aria-hidden="true">
+              <path
+                d="M1 5l4-4 4 4M1 9l4 4 4-4"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+              />
+            </svg>
+          </div>
+        </div>
+      </section>
+    </template>
 
     <div class="gui-sections" id="settings">
       <section class="gui-section">

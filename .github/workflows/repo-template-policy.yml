@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   resolve-policy-prs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 3
     permissions:
       pull-requests: read
