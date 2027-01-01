@@ -3180,8 +3180,11 @@ def verify_unprepared_attempts(gh, run_id, attempt):
     )
 
 
-CANDIDATE_RETRIES = 6
-CANDIDATE_RETRY_SECONDS = 5
+# CodeQL on the numbered SHA can take over eight minutes. Limit both elapsed
+# time (including Git and API checks) and the number of full revalidations.
+CANDIDATE_WAIT_SECONDS = 10 * 60
+CANDIDATE_RETRY_SECONDS = 15
+CANDIDATE_RETRIES = CANDIDATE_WAIT_SECONDS // CANDIDATE_RETRY_SECONDS
 CANDIDATE_ACTIVE_STATUSES = ("queued", "in_progress", "waiting", "requested", "pending")
 
 
@@ -3345,15 +3348,22 @@ def cleanup_candidate(git, gh):
     release_id = verify_candidate_publication(git, gh, record, oid, plan)
     if not remote_ref(git, ref):
         return
+    deadline = time.monotonic() + CANDIDATE_WAIT_SECONDS
+    expired = (
+        f"Release candidate check exceeded {CANDIDATE_WAIT_SECONDS}s, keeping {ref}"
+    )
     for retry in range(CANDIDATE_RETRIES + 1):
         check_cleanup_run(gh, record, oid, plan)
         idle = check_candidate_users(gh, ref, commit)
         check_candidate_refs(git, ref, record, oid)
+        remaining = deadline - time.monotonic()
         if idle:
+            require(remaining >= 0, expired)
             break
         require(
-            retry < CANDIDATE_RETRIES,
-            f"Release candidate still in use after {retry} retries, keeping {ref}",
+            retry < CANDIDATE_RETRIES and remaining >= CANDIDATE_RETRY_SECONDS,
+            "Release candidate still in use, no retries left within "
+            f"{CANDIDATE_WAIT_SECONDS}s, keeping {ref}",
         )
         print(
             f"Release candidate in use, retrying in {CANDIDATE_RETRY_SECONDS}s "
@@ -3361,6 +3371,7 @@ def cleanup_candidate(git, gh):
             flush=True,
         )
         time.sleep(CANDIDATE_RETRY_SECONDS)
+        require(time.monotonic() <= deadline, expired)
         require(
             verify_candidate_publication(git, gh, record, oid, plan) == release_id,
             "Published release changed while waiting for candidate runs",
